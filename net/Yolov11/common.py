@@ -745,7 +745,7 @@ class SAB(nn.Module):
         bias: bool = False,
         reduction: int = 2,
         kv_dim: Optional[int] = None,
-        gamma_init: float = 0.1,
+        gamma_init: float = 0.2,
     ):
         super().__init__()
         inner_dim = max(dim // max(reduction, 1), num_heads)
