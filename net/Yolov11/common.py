@@ -821,7 +821,7 @@ class SAB(nn.Module):
         bias: bool = False,
         reduction: int = 2,
         kv_dim: Optional[int] = None,
-        gamma_init: float = 0.2,
+        gamma_init: float = 0.1,
         use_spatial_gate: bool = True,
         spatial_kernel: int = 7,
         spatial_hidden: int = 8,
