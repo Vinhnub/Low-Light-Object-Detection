@@ -12,13 +12,13 @@ scales: # model compound scaling constants, i.e. 'model=yolo11n.yaml' will call 
   l: [1.00, 1.00, 512] # summary: 357 layers, 25372160 parameters, 25372144 gradients, 87.6 GFLOPs
   x: [1.00, 1.50, 512] # summary: 357 layers, 56966176 parameters, 56966160 gradients, 196.0 GFLOPs
 
-# YOLO11 backbone (with P2/4 160x160 pure SAB, no Edge)
+# YOLO11 backbone (with P2/4 160x160 pure SAB gamma=0.1, no Edge)
 backbone:
   # [from, repeats, module, args]
   - [-1, 1, Conv, [64, 3, 2]] # 0-P1/2
   - [-1, 1, Conv, [128, 3, 2]] # 1-P2/4
   - [-1, 2, C3k2, [256, False, 0.25]] # 2-P2/4
-  - [-1, 1, SAB, [4, False, 2]] # 3-P2/4 (160x160 Pure Transposed SAB, gamma=0.2, no Edge)
+  - [-1, 1, SAB, [4, False, 2]] # 3-P2/4 (160x160 Pure Transposed SAB, gamma=0.1, no Edge)
   - [-1, 1, Conv, [256, 3, 2]] # 4-P3/8
   - [-1, 2, C3k2, [512, False, 0.25]] # 5-P3/8
   - [-1, 1, Conv, [512, 3, 2]] # 6-P4/16
@@ -28,22 +28,23 @@ backbone:
   - [-1, 1, SPPF, [1024, 5]] # 10
   - [-1, 2, C2PSA, [1024]] # 11
 
-# YOLO11 head (standard FPN+PAN)
+# YOLO11 head (FPN+PAN with lossless SPD-P2 -> N3 bridge & widened N3)
 head:
   - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 12
   - [[-1, 7], 1, Concat, [1]] # 13 cat backbone P4
   - [-1, 2, C3k2, [512, False]] # 14
 
   - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 15
-  - [[-1, 5], 1, Concat, [1]] # 16 cat backbone P3
-  - [-1, 2, C3k2, [256, False]] # 17 (P3/8-small)
+  - [3, 1, SPDP2Bridge, [256]] # 16 lossless SPD-P2 (L03 SAB 160->80) + CA
+  - [[15, 5, -1], 1, Concat, [1]] # 17 cat FPN-P4 + backbone P3 + SPD-P2
+  - [-1, 2, C3k2, [384, False]] # 18 (N3/8-small, widened 256->384)
 
-  - [-1, 1, Conv, [256, 3, 2]] # 18
-  - [[-1, 14], 1, Concat, [1]] # 19 cat head P4
-  - [-1, 2, C3k2, [512, False]] # 20 (P4/16-medium)
+  - [-1, 1, Conv, [256, 3, 2]] # 19 downsample N3 (384->256 to preserve N4/N5 COCO weights)
+  - [[-1, 14], 1, Concat, [1]] # 20 cat head P4
+  - [-1, 2, C3k2, [512, False]] # 21 (N4/16-medium)
 
-  - [-1, 1, Conv, [512, 3, 2]] # 21
-  - [[-1, 11], 1, Concat, [1]] # 22 cat head P5
-  - [-1, 2, C3k2, [1024, True]] # 23 (P5/32-large)
+  - [-1, 1, Conv, [512, 3, 2]] # 22
+  - [[-1, 11], 1, Concat, [1]] # 23 cat head P5
+  - [-1, 2, C3k2, [1024, True]] # 24 (N5/32-large)
 
-  - [[17, 20, 23], 1, Detect, [nc]] # 24 Detect(P3, P4, P5)
+  - [[18, 21, 24], 1, Detect, [nc]] # 25 Detect(N3, N4, N5)

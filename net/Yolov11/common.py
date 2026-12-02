@@ -248,6 +248,44 @@ class ChannelAttention(nn.Module):
         return x * self.act(self.fc(self.pool(x)))
 
 
+class SPDP2Bridge(nn.Module):
+    """
+    Lossless Space-to-Depth (SPD) bridge from Backbone P2-SAB (160x160) to Neck N3 (80x80).
+
+    Rearranges all 4 spatial 2x2 sub-phases of P2 (C1, H, W) into channels (4*C1, H/2, W/2)
+    without discarding pixels (avoiding strided Conv loss on thin/small objects), compresses via
+    1x1 Conv+BN+SiLU to C2, and applies ChannelAttention to filter low-light ISO noise across
+    spatial sub-phases.
+    """
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        k: int = 1,
+        act: Union[bool, nn.Module] = True,
+    ):
+        super().__init__()
+        self.conv = Conv(c1 * 4, c2, k=k, s=1, act=act)
+        self.ca = ChannelAttention(c2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h, w = x.shape[-2], x.shape[-1]
+        h2, w2 = (h // 2) * 2, (w // 2) * 2
+        if h2 != h or w2 != w:
+            x = x[..., :h2, :w2]
+        x_spd = torch.cat(
+            (
+                x[..., ::2, ::2],
+                x[..., 1::2, ::2],
+                x[..., ::2, 1::2],
+                x[..., 1::2, 1::2],
+            ),
+            dim=1,
+        )
+        return self.ca(self.conv(x_spd))
+
+
 class SpatialAttention(nn.Module):
     """Spatial-attention module for feature recalibration."""
 
@@ -745,7 +783,7 @@ class SAB(nn.Module):
         bias: bool = False,
         reduction: int = 2,
         kv_dim: Optional[int] = None,
-        gamma_init: float = 0.2,
+        gamma_init: float = 0.1,
     ):
         super().__init__()
         inner_dim = max(dim // max(reduction, 1), num_heads)

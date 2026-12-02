@@ -56,6 +56,7 @@ from .common import (
     Proto,
     PSABlock,
     SCDown,
+    SPDP2Bridge,
 )
 from .utils import (
     dist2bbox,
@@ -100,7 +101,7 @@ def get_yolov11_cfg_dict(
             [-1, 1, "Conv", [64, 3, 2]],               # 0-P1/2
             [-1, 1, "Conv", [128, 3, 2]],              # 1-P2/4
             [-1, 2, "C3k2", [256, False, 0.25]],       # 2-P2/4
-            [-1, 1, "SAB", [4, False, 2]],             # 3-P2/4 (160x160 Pure Transposed SAB, gamma=0.2, no Edge)
+            [-1, 1, "SAB", [4, False, 2]],             # 3-P2/4 (160x160 Pure Transposed SAB, gamma=0.1, no Edge)
             [-1, 1, "Conv", [256, 3, 2]],              # 4-P3/8
             [-1, 2, "C3k2", [512, False, 0.25]],       # 5-P3/8
             [-1, 1, "Conv", [512, 3, 2]],              # 6-P4/16
@@ -115,15 +116,16 @@ def get_yolov11_cfg_dict(
             [[-1, 7], 1, "Concat", [1]],                   # 13 cat backbone P4
             [-1, 2, "C3k2", [512, False]],                 # 14
             [-1, 1, "nn.Upsample", [None, 2, "nearest"]],  # 15
-            [[-1, 5], 1, "Concat", [1]],                   # 16 cat backbone P3
-            [-1, 2, "C3k2", [256, False]],                 # 17 (P3/8-small)
-            [-1, 1, "Conv", [256, 3, 2]],                  # 18
-            [[-1, 14], 1, "Concat", [1]],                  # 19 cat head P4
-            [-1, 2, "C3k2", [512, False]],                 # 20 (P4/16-medium)
-            [-1, 1, "Conv", [512, 3, 2]],                  # 21
-            [[-1, 11], 1, "Concat", [1]],                  # 22 cat head P5
-            [-1, 2, "C3k2", [1024, True]],                 # 23 (P5/32-large)
-            [[17, 20, 23], 1, "Detect", ["nc"]],           # 24 Detect(P3, P4, P5)
+            [3, 1, "SPDP2Bridge", [256]],                  # 16 lossless SPD-P2 (L03 SAB 160->80) + CA
+            [[15, 5, -1], 1, "Concat", [1]],               # 17 cat FPN-P4 + backbone P3 + SPD-P2
+            [-1, 2, "C3k2", [384, False]],                 # 18 (N3/8-small, widened 256->384)
+            [-1, 1, "Conv", [256, 3, 2]],                  # 19 downsample N3 (384->256 to preserve N4/N5 COCO weights)
+            [[-1, 14], 1, "Concat", [1]],                  # 20 cat head P4
+            [-1, 2, "C3k2", [512, False]],                 # 21 (N4/16-medium)
+            [-1, 1, "Conv", [512, 3, 2]],                  # 22
+            [[-1, 11], 1, "Concat", [1]],                  # 23 cat head P5
+            [-1, 2, "C3k2", [1024, True]],                 # 24 (N5/32-large)
+            [[18, 21, 24], 1, "Detect", ["nc"]],           # 25 Detect(N3, N4, N5)
         ],
     }
 
@@ -593,6 +595,7 @@ def parse_model(
             DWConvTranspose2d,
             C3x,
             SCDown,
+            SPDP2Bridge,
             CBAM,
         }
     )
@@ -639,6 +642,7 @@ def parse_model(
         "PSABlock": PSABlock,
         "C2PSA": C2PSA,
         "SCDown": SCDown,
+        "SPDP2Bridge": SPDP2Bridge,
         "CBAM": CBAM,
         "SAB": SAB,
         "EdgeSAB": EdgeSAB,
@@ -1008,8 +1012,8 @@ class ClassificationModel(BaseModel):
 
 class YOLOv11Backbone(nn.Module):
     """
-    Explicit YOLOv11 Backbone (Conv + C3k2 + SPPF + C2PSA).
-    Returns multi-scale feature maps (P3/8, P4/16, P5/32).
+    Explicit YOLOv11 Backbone (Conv + C3k2 + P2-SAB + SPPF + C2PSA).
+    Returns multi-scale feature maps (P2/4, P3/8, P4/16, P5/32) so Neck can fuse SPD-P2 -> N3.
     """
 
     def __init__(
@@ -1024,7 +1028,7 @@ class YOLOv11Backbone(nn.Module):
         c = lambda x: make_divisible(min(x, max_channels) * width_multiple, 8)
         d = lambda n: max(round(n * depth_multiple), 1)
 
-        self.out_channels = (c(512), c(512), c(1024))
+        self.out_channels = (c(256), c(512), c(512), c(1024))
 
         # Layer 0: P1/2
         self.stem = Conv(in_channels, c(64), k=3, s=2)
@@ -1034,9 +1038,9 @@ class YOLOv11Backbone(nn.Module):
             Conv(c(64), c(128), k=3, s=2),
             C3k2(c(128), c(256), n=d(2), c3k=c3k_override, e=0.25),
         )
-        # Layer 3: P2/4 (160x160) Pure Transposed Self-Attention (no Edge)
+        # Layer 3: P2/4 (160x160) Pure Transposed Self-Attention (gamma=0.1, no Edge)
         self.attn_p2 = SAB(
-            c(256), num_heads=4, bias=False, reduction=2, gamma_init=0.2
+            c(256), num_heads=4, bias=False, reduction=2, gamma_init=0.1
         )
 
         # Layer 4-5: P3/8
@@ -1061,25 +1065,25 @@ class YOLOv11Backbone(nn.Module):
 
     def forward(
         self, x: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)                          # P1/2
         x = self.stage1(x)                        # P2/4
-        x = self.attn_p2(x)                       # P2/4 Pure SAB
-        p3 = self.stage2(x)                       # P3/8
+        p2 = self.attn_p2(x)                      # P2/4 Pure SAB
+        p3 = self.stage2(p2)                      # P3/8
         p4 = self.stage3(p3)                      # P4/16
         p5 = self.stage4(p4)                      # P5/32
-        return p3, p4, p5
+        return p2, p3, p4, p5
 
 
 class YOLOv11Neck(nn.Module):
     """
-    Explicit FPN + PAN Neck of YOLOv11 using C3k2 blocks.
-    Takes (P3, P4, P5) from YOLOv11Backbone and outputs fused [N3, N4, N5].
+    Explicit FPN + PAN Neck of YOLOv11 with lossless SPD-P2 -> N3 bridge and widened N3.
+    Takes (P2, P3, P4, P5) [or legacy (P3, P4, P5)] from YOLOv11Backbone and outputs [N3, N4, N5].
     """
 
     def __init__(
         self,
-        in_channels: Tuple[int, int, int] = (256, 256, 512),
+        in_channels: Tuple[int, ...] = (128, 256, 256, 512),
         depth_multiple: float = 0.50,
         width_multiple: float = 0.50,
         max_channels: int = 1024,
@@ -1087,14 +1091,26 @@ class YOLOv11Neck(nn.Module):
         num_heads: int = 4,
     ):
         super().__init__()
-        c3, c4, c5 = in_channels
         c = lambda x: make_divisible(min(x, max_channels) * width_multiple, 8)
         d = lambda n: max(round(n * depth_multiple), 1)
 
         c4_fpn = c(512)
-        c3_out = c(256)
+        c3_down = c(256)
         c4_out = c(512)
         c5_out = c(1024)
+
+        if len(in_channels) == 4:
+            c2, c3, c4, c5 = in_channels
+            c_spd = c(256)
+            c3_out = c(384)
+            self.spd_p2: Optional[nn.Module] = SPDP2Bridge(c2, c_spd)
+            n3_in = c4_fpn + c3 + c_spd
+        else:
+            c3, c4, c5 = in_channels
+            c3_out = c(256)
+            self.spd_p2 = None
+            n3_in = c4_fpn + c3
+
         self.out_channels = (c3_out, c4_out, c5_out)
 
         # Top-down FPN pathway
@@ -1102,24 +1118,31 @@ class YOLOv11Neck(nn.Module):
         self.c3k2_p4 = C3k2(c5 + c4, c4_fpn, n=d(2), c3k=c3k_override)  # Layer 14
 
         self.upsample2 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 15
-        self.c3k2_p3 = C3k2(c4_fpn + c3, c3_out, n=d(2), c3k=c3k_override)  # Layer 17 (N3/8)
+        self.c3k2_p3 = C3k2(n3_in, c3_out, n=d(2), c3k=c3k_override)  # Layer 18 (N3/8)
 
         # Bottom-up PAN pathway
-        self.down_p3 = Conv(c3_out, c3_out, k=3, s=2)  # Layer 18
-        self.c3k2_n4 = C3k2(c3_out + c4_fpn, c4_out, n=d(2), c3k=c3k_override)  # Layer 20 (N4/16)
+        self.down_p3 = Conv(c3_out, c3_down, k=3, s=2)  # Layer 19
+        self.c3k2_n4 = C3k2(c3_down + c4_fpn, c4_out, n=d(2), c3k=c3k_override)  # Layer 21 (N4/16)
 
-        self.down_p4 = Conv(c4_out, c4_out, k=3, s=2)  # Layer 21
-        self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 23 (N5/32)
+        self.down_p4 = Conv(c4_out, c4_out, k=3, s=2)  # Layer 22
+        self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 24 (N5/32)
 
     def forward(
         self,
-        features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        features: Tuple[torch.Tensor, ...],
     ) -> List[torch.Tensor]:
-        p3, p4, p5 = features
+        if len(features) == 4:
+            p2, p3, p4, p5 = features
+        else:
+            p2 = None
+            p3, p4, p5 = features
 
         # Top-down FPN
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
-        n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        if self.spd_p2 is not None and p2 is not None:
+            n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3, self.spd_p2(p2)], dim=1))
+        else:
+            n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
@@ -1210,8 +1233,8 @@ class YOLOv11(nn.Module):
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
-        neck_feats = self.neck((p3, p4, p5))
+        backbone_feats = self.backbone(x)
+        neck_feats = self.neck(backbone_feats)
         return self.head(neck_feats)
 
     def fuse(self):

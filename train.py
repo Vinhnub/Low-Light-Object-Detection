@@ -517,7 +517,7 @@ def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
 
     if not trainable:
         for mod in target.modules():
-            if type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor"}:
+            if type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor", "SPDP2Bridge"}:
                 for p in mod.parameters():
                     p.requires_grad = True
         if hasattr(raw_net, "edge_extractor") and raw_net.edge_extractor is not None:
