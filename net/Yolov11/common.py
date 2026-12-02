@@ -733,20 +733,25 @@ class C2PSA(nn.Module):
 
 class ContrastSpatialGate(nn.Module):
     """
-    Lightweight illumination-invariant local-contrast spatial gate for P2-SAB (Option 1C-PreQK).
+    Anti-saturation illumination-invariant spatial gate for P2-SAB (Option 1C-PreQK v2).
 
-    Computes 3 zero-parameter spatial descriptors from feature maps in FP32:
-      1. Weber-Log compressed channel peak: `log1p(ReLU(max_c(x)))` — compresses glare spikes.
-      2. Asinh local contrast: `asinh(mean_c(x) - AvgPool_kxk(mean_c(x)))` — cancels flat dark
-         background and uniform glare interiors while highlighting small-object silhouettes.
-      3. Log cross-channel dispersion: `log1p(sqrt(var_c(x) + eps))` — separates structured edges
-         from uniform low-light noise or saturated glare.
+    Computes 3 zero-parameter, spatially normalized cues from feature maps in FP32:
+      1. Thresholded Glare Excess: `log1p(ReLU(zscore(log1p(ReLU(max_c(x)))) - glare_z_thr))`
+         — activates exclusively on outlier glare highlights (e.g. streetlights / water glare),
+         staying ~0 on normal dark objects and small foreground targets.
+      2. Spatially standardized local contrast: `zscore(asinh(mean_c(x) - AvgPool_kxk(mean_c(x))))`
+         — cancels flat dark background and uniform glare interiors while elevating small objects.
+      3. Spatially standardized cross-channel dispersion: `zscore(log1p(sqrt(var_c(x) + eps)))`
+         — negative on uniform dark/glare regions, positive on structured object boundaries.
 
-    A tiny 2-layer nonlinear spatial head (`Conv kxk -> SiLU -> Conv 1x1`, ~1.2K params) outputs:
+    A tiny 2-layer normalized head (`Conv kxk -> GroupNorm -> SiLU -> Conv 1x1(bias=False)`, ~1.2K
+    params) predicts zero-mean, smoothly bounded spatial logits (`max_logit * tanh(z_zm / max_logit)`):
       - `m_qk`  in `(qk_floor, 1.0)`: applied to Q and K BEFORE L2-normalization and Q @ K^T so
         glare highlights cannot hijack transposed channel self-attention.
-      - `m_out` in `(0.0, 2.0)`: applied to projected SAB output before `gamma * out` to suppress
-        glare/background residual while amplifying dim small-object boundaries (upper-bounded at 2.0).
+      - `m_out` in `(0.0, 2.0)`: applied to projected SAB output before `gamma * out`. Zero-mean
+        spatial centering pins the spatial average of `m_out` near `1.0`, making global saturation
+        (and unintended inflation of `gamma`) mathematically impossible while enforcing selective
+        suppression of dark background / glare noise whenever foreground is amplified.
 
     Zero-initializing `conv2` ensures exact identity with baseline SAB at epoch 0
     (`m_qk` spatially uniform -> identity under `F.normalize`; `m_out == 1.0` everywhere).
@@ -757,6 +762,8 @@ class ContrastSpatialGate(nn.Module):
         kernel_size: int = 7,
         hidden_dim: int = 8,
         qk_floor: float = 0.05,
+        glare_z_thr: float = 1.5,
+        max_logit: float = 2.5,
         eps: float = 1e-5,
     ):
         super().__init__()
@@ -764,6 +771,8 @@ class ContrastSpatialGate(nn.Module):
         self.kernel_size = int(kernel_size)
         self.hidden_dim = int(hidden_dim)
         self.qk_floor = float(qk_floor)
+        self.glare_z_thr = float(glare_z_thr)
+        self.max_logit = float(max_logit)
         self.eps = float(eps)
 
         self.conv1 = nn.Conv2d(
@@ -771,19 +780,30 @@ class ContrastSpatialGate(nn.Module):
             self.hidden_dim,
             kernel_size=self.kernel_size,
             padding=self.kernel_size // 2,
-            bias=True,
+            bias=False,
         )
+        num_groups = 2 if self.hidden_dim % 2 == 0 else 1
+        self.norm = nn.GroupNorm(num_groups=num_groups, num_channels=self.hidden_dim)
         self.act = nn.SiLU(inplace=True)
-        self.conv2 = nn.Conv2d(self.hidden_dim, 2, kernel_size=1, bias=True)
+        # bias=False because zero-mean spatial centering cancels spatial bias (keeps DDP 100% clean)
+        self.conv2 = nn.Conv2d(self.hidden_dim, 2, kernel_size=1, bias=False)
 
         # Exact identity initialization at epoch 0
         nn.init.zeros_(self.conv2.weight)
-        nn.init.zeros_(self.conv2.bias)
+
+    def _spatial_zscore(self, t: torch.Tensor) -> torch.Tensor:
+        """Per-image zero-mean, unit-std normalization over `(H, W)` in FP32."""
+        mean = t.mean(dim=(-2, -1), keepdim=True)
+        var = (t - mean).pow(2).mean(dim=(-2, -1), keepdim=True)
+        return (t - mean) / torch.sqrt(var + self.eps)
 
     def extract_descriptors(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute 3-channel illumination-invariant spatial descriptors `(B, 3, H, W)` in FP32."""
+        """Compute 3-channel spatially normalized anti-glare & contrast descriptors `(B, 3, H, W)` in FP32."""
         x_f = x.float()
-        f_log = torch.log1p(F.relu(x_f.amax(dim=1, keepdim=True)))
+        # 1. Glare Excess: activates only on outlier bright peaks (> glare_z_thr std above scene)
+        peak_log = torch.log1p(F.relu(x_f.amax(dim=1, keepdim=True)))
+        f_glare = torch.log1p(F.relu(self._spatial_zscore(peak_log) - self.glare_z_thr))
+        # 2. Spatially standardized local contrast (center vs kxk neighborhood)
         mu_c = x_f.mean(dim=1, keepdim=True)
         local_bg = F.avg_pool2d(
             mu_c,
@@ -792,15 +812,21 @@ class ContrastSpatialGate(nn.Module):
             padding=self.kernel_size // 2,
             count_include_pad=False,
         )
-        f_contrast = torch.asinh(mu_c - local_bg)
-        f_std = torch.log1p(
+        f_contrast = self._spatial_zscore(torch.asinh(mu_c - local_bg))
+        # 3. Spatially standardized cross-channel dispersion
+        ch_std = torch.log1p(
             torch.sqrt(x_f.var(dim=1, unbiased=False, keepdim=True) + self.eps)
         )
-        return torch.cat((f_log, f_contrast, f_std), dim=1)
+        f_std = self._spatial_zscore(ch_std)
+        return torch.cat((f_glare, f_contrast, f_std), dim=1)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         desc = self.extract_descriptors(x).to(dtype=self.conv1.weight.dtype)
-        logits = self.conv2(self.act(self.conv1(desc))).float()
+        h = self.act(self.norm(self.conv1(desc)))
+        logits = self.conv2(h).float()
+        # Zero-mean spatial centering + smooth logit bound prevents global sigmoid saturation
+        logits = logits - logits.mean(dim=(-2, -1), keepdim=True)
+        logits = self.max_logit * torch.tanh(logits / self.max_logit)
         s_qk, s_out = logits.chunk(2, dim=1)
         m_qk = self.qk_floor + (1.0 - self.qk_floor) * torch.sigmoid(s_qk)
         m_out = 2.0 * torch.sigmoid(s_out)
@@ -809,8 +835,8 @@ class ContrastSpatialGate(nn.Module):
 
 class SAB(nn.Module):
     """
-    Transposed Channel Self-Attention Block (MDTA-style) with Contrast-Aware Pre-QK & Output
-    Spatial Gating (Option 1C-PreQK) and residual gating (`x + gamma * (out * m_out)`).
+    Transposed Channel Self-Attention Block (MDTA-style) with Anti-Saturation Contrast-Aware
+    Pre-QK & Output Spatial Gating (Option 1C-PreQK v2) and residual gating (`x + gamma * (out * m_out)`).
     Supports Self-Attention (`y=None`) and Cross-Attention (`y` or `[x, y]`).
     """
 

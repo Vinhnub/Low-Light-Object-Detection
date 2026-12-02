@@ -1484,31 +1484,31 @@ def build_p2_sab_figure(
             m_qk_t, m_out_t = sg(x_pre)
             m_qk_np = m_qk_t[0, 0].detach().float().cpu().numpy()
             m_out_np = m_out_t[0, 0].detach().float().cpu().numpy()
-            contrast_np = np.abs(desc[0, 1].detach().float().cpu().numpy())
+            glare_np = desc[0, 0].detach().float().cpu().numpy()
         ov_mqk, _, _ = render_views_for_map(
             ref_panel, m_qk_np, lb_size, crop_box, colormap_id, alpha=0.55, clip_percentile=100.0
         )
         ov_mout, _, _ = render_views_for_map(
             ref_panel, m_out_np, lb_size, crop_box, colormap_id, alpha=0.55, clip_percentile=100.0
         )
-        ov_contrast, _, _ = render_views_for_map(
-            ref_panel, contrast_np, lb_size, crop_box, colormap_id, alpha=0.55, clip_percentile=clip_pct
+        ov_glare, _, _ = render_views_for_map(
+            ref_panel, glare_np, lb_size, crop_box, colormap_id, alpha=0.55, clip_percentile=clip_pct
         )
         tiles = [
             make_labeled_tile(ov_pre, f"1. Pre-SAB (L{rec_pre['layer_idx']:02d} C3k2)", f"160x160 | L2={proj_pre['l2_mean']:.4f} | Max={proj_pre['max_val']:.2f}", STAGE_ACCENT_BGR["p2"]),
-            make_labeled_tile(ov_mqk, "2. Pre-QK Mask M_qk (1C)", f"min={m_qk_np.min():.3f} | mean={m_qk_np.mean():.3f} | max={m_qk_np.max():.3f}", (80, 220, 255)),
-            make_labeled_tile(ov_mout, "3. Output Gate M_out (1C)", f"min={m_out_np.min():.3f} | mean={m_out_np.mean():.3f} | max={m_out_np.max():.3f}", (100, 255, 180)),
+            make_labeled_tile(ov_mqk, "2. Pre-QK Mask M_qk (1C v2)", f"min={m_qk_np.min():.3f} | mean={m_qk_np.mean():.3f} | max={m_qk_np.max():.3f}", (80, 220, 255)),
+            make_labeled_tile(ov_mout, "3. Output Gate M_out (1C v2)", f"min={m_out_np.min():.3f} | mean={m_out_np.mean():.3f} | max={m_out_np.max():.3f}", (100, 255, 180)),
             make_labeled_tile(ov_post, f"4. Post-SAB (L{rec_post['layer_idx']:02d} SAB)", f"160x160 | L2={proj_post['l2_mean']:.4f} | gamma={g_p2:.3f}", STAGE_ACCENT_BGR["p2_edge"]),
             make_labeled_tile(ov_delta, "5. P2-SAB Residual |L03 - L02|", f"160x160 | Mean Delta L2={float(delta_l2.mean()):.4f}", (60, 220, 255)),
-            make_labeled_tile(ov_contrast, "6. Local Contrast |asinh|", f"160x160 | mean={float(contrast_np.mean()):.4f} | max={float(contrast_np.max()):.2f}", (255, 180, 90)),
+            make_labeled_tile(ov_glare, "6. Glare Excess Cue (z>1.5)", f"160x160 | mean={float(glare_np.mean()):.4f} | max={float(glare_np.max()):.2f}", (255, 180, 90)),
             make_labeled_tile(nat_pre, "7. Pre-SAB Native 160x160", f"Sparsity={proj_pre['sparsity']:.1f}%", STAGE_ACCENT_BGR["p2"]),
             make_labeled_tile(nat_post, "8. Post-SAB Native 160x160", f"Sparsity={proj_post['sparsity']:.1f}%", STAGE_ACCENT_BGR["p2_edge"]),
         ]
         return assemble_grid(
             tiles,
             ncols=4,
-            banner_title=f"Backbone P2 Contrast-Gated Pre-QK SAB (1C, 160x160) — {model_title}",
-            banner_sub="Row 1: Pre-SAB -> Pre-QK Mask M_qk -> Output Gate M_out -> Post-SAB | Row 2: Delta -> Contrast -> Native Grids",
+            banner_title=f"Backbone P2 Anti-Saturation Pre-QK SAB (1C v2, 160x160) — {model_title}",
+            banner_sub="Row 1: Pre-SAB -> Pre-QK Mask M_qk -> Output Gate M_out -> Post-SAB | Row 2: Delta -> Glare Excess -> Native Grids",
             colormap_id=colormap_id,
         )
 

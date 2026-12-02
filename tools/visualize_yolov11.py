@@ -1312,23 +1312,33 @@ def trace_edgesab_module(
         elif getattr(mod, "spatial_gate", None) is not None:
             sg = mod.spatial_gate
             desc = sg.extract_descriptors(x)
-            h1 = F.silu(
-                F.conv2d(
-                    desc,
-                    sg.conv1.weight.float(),
-                    sg.conv1.bias.float() if sg.conv1.bias is not None else None,
-                    padding=sg.conv1.padding,
-                )
+            h1 = F.conv2d(
+                desc,
+                sg.conv1.weight.float(),
+                sg.conv1.bias.float() if sg.conv1.bias is not None else None,
+                padding=sg.conv1.padding,
             )
+            if hasattr(sg, "norm") and sg.norm is not None:
+                h1 = F.group_norm(
+                    h1,
+                    sg.norm.num_groups,
+                    sg.norm.weight.float() if sg.norm.weight is not None else None,
+                    sg.norm.bias.float() if sg.norm.bias is not None else None,
+                    sg.norm.eps,
+                )
+            h1 = F.silu(h1)
             sg_logits = F.conv2d(
                 h1,
                 sg.conv2.weight.float(),
                 sg.conv2.bias.float() if sg.conv2.bias is not None else None,
             )
+            if hasattr(sg, "max_logit"):
+                sg_logits = sg_logits - sg_logits.mean(dim=(-2, -1), keepdim=True)
+                sg_logits = float(sg.max_logit) * torch.tanh(sg_logits / float(sg.max_logit))
             s_qk, s_out = sg_logits.chunk(2, dim=1)
             edge_weight = sg.qk_floor + (1.0 - sg.qk_floor) * torch.sigmoid(s_qk)
             spatial_m_out = 2.0 * torch.sigmoid(s_out)
-            edge_scaled = desc[:, 1:2]  # local-contrast (asinh) descriptor for visualization
+            edge_scaled = desc[:, 0:1] if hasattr(sg, "glare_z_thr") else desc[:, 1:2]
             q = q_raw * edge_weight
             k = k_raw * edge_weight
         else:

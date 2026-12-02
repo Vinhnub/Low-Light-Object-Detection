@@ -641,7 +641,10 @@ if __name__ == "__main__":
             f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "
             f"neg_blur_tau: {opt.neg_blur_tau} (alpha={opt.neg_blur_alpha}, warmup={opt.blur_warmup_epochs})\n"
         )
-        f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
+        f.write(
+            f"mosaic: {opt.mosaic} | gamma: {opt.gamma} "
+            f"(range=[{opt.start_gamma}, {opt.end_gamma}])\n\n"
+        )
         f.write(
             f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
         )

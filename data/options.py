@@ -482,8 +482,18 @@ def option():
         default=False,
         help="Apply random gamma curve augmentation for low-light generalization",
     )
-    parser.add_argument("--start_gamma", type=int, default=60)
-    parser.add_argument("--end_gamma", type=int, default=120)
+    parser.add_argument(
+        "--start_gamma",
+        type=int,
+        default=60,
+        help="Lower bound of single float32 GPU gamma x100 (<100 brightens; default: 60 -> 0.60)",
+    )
+    parser.add_argument(
+        "--end_gamma",
+        type=int,
+        default=155,
+        help="Upper bound of single float32 GPU gamma x100 (>100 darkens for extreme low-light; default: 155 -> 1.55)",
+    )
 
     # 6. Gradient & Evaluation / NMS settings
     parser.add_argument(
