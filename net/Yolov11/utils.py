@@ -174,6 +174,7 @@ def _register_ultralytics_unpickle_aliases() -> None:
         "C3k",
         "C3k2",
         "C3x",
+        "ContrastSpatialGate",
         "SAB",
         "DFL",
         "EdgeSAB",

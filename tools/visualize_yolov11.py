@@ -1297,6 +1297,7 @@ def trace_edgesab_module(
 
         edge_scaled: Optional[torch.Tensor] = None
         edge_weight: Optional[torch.Tensor] = None
+        spatial_m_out: Optional[torch.Tensor] = None
         if edge_map is not None and hasattr(mod, "edge_scale"):
             em = edge_map.detach().float().to(dev)
             if em.shape[-2:] != (h, w):
@@ -1306,6 +1307,28 @@ def trace_edgesab_module(
             else:
                 edge_scaled = em
             edge_weight = 1.0 + mod.edge_scale.float() * edge_scaled
+            q = q_raw * edge_weight
+            k = k_raw * edge_weight
+        elif getattr(mod, "spatial_gate", None) is not None:
+            sg = mod.spatial_gate
+            desc = sg.extract_descriptors(x)
+            h1 = F.silu(
+                F.conv2d(
+                    desc,
+                    sg.conv1.weight.float(),
+                    sg.conv1.bias.float() if sg.conv1.bias is not None else None,
+                    padding=sg.conv1.padding,
+                )
+            )
+            sg_logits = F.conv2d(
+                h1,
+                sg.conv2.weight.float(),
+                sg.conv2.bias.float() if sg.conv2.bias is not None else None,
+            )
+            s_qk, s_out = sg_logits.chunk(2, dim=1)
+            edge_weight = sg.qk_floor + (1.0 - sg.qk_floor) * torch.sigmoid(s_qk)
+            spatial_m_out = 2.0 * torch.sigmoid(s_out)
+            edge_scaled = desc[:, 1:2]  # local-contrast (asinh) descriptor for visualization
             q = q_raw * edge_weight
             k = k_raw * edge_weight
         else:
@@ -1361,6 +1384,9 @@ def trace_edgesab_module(
                 groups=eg_mod.wide_dwconv.groups,
             )
             edge_gate_t = torch.sigmoid(eg_feat + eg_wide)
+            out_gated = out_pre_gate * edge_gate_t
+        elif spatial_m_out is not None:
+            edge_gate_t = spatial_m_out
             out_gated = out_pre_gate * edge_gate_t
         else:
             edge_gate_t = torch.ones_like(out_pre_gate)

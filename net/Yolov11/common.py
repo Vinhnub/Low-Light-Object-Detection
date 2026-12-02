@@ -731,11 +731,87 @@ class C2PSA(nn.Module):
         return self.cv2(torch.cat((a, b), 1))
 
 
+class ContrastSpatialGate(nn.Module):
+    """
+    Lightweight illumination-invariant local-contrast spatial gate for P2-SAB (Option 1C-PreQK).
+
+    Computes 3 zero-parameter spatial descriptors from feature maps in FP32:
+      1. Weber-Log compressed channel peak: `log1p(ReLU(max_c(x)))` — compresses glare spikes.
+      2. Asinh local contrast: `asinh(mean_c(x) - AvgPool_kxk(mean_c(x)))` — cancels flat dark
+         background and uniform glare interiors while highlighting small-object silhouettes.
+      3. Log cross-channel dispersion: `log1p(sqrt(var_c(x) + eps))` — separates structured edges
+         from uniform low-light noise or saturated glare.
+
+    A tiny 2-layer nonlinear spatial head (`Conv kxk -> SiLU -> Conv 1x1`, ~1.2K params) outputs:
+      - `m_qk`  in `(qk_floor, 1.0)`: applied to Q and K BEFORE L2-normalization and Q @ K^T so
+        glare highlights cannot hijack transposed channel self-attention.
+      - `m_out` in `(0.0, 2.0)`: applied to projected SAB output before `gamma * out` to suppress
+        glare/background residual while amplifying dim small-object boundaries (upper-bounded at 2.0).
+
+    Zero-initializing `conv2` ensures exact identity with baseline SAB at epoch 0
+    (`m_qk` spatially uniform -> identity under `F.normalize`; `m_out == 1.0` everywhere).
+    """
+
+    def __init__(
+        self,
+        kernel_size: int = 7,
+        hidden_dim: int = 8,
+        qk_floor: float = 0.05,
+        eps: float = 1e-5,
+    ):
+        super().__init__()
+        assert kernel_size % 2 == 1 and kernel_size >= 3, "kernel_size must be odd >= 3"
+        self.kernel_size = int(kernel_size)
+        self.hidden_dim = int(hidden_dim)
+        self.qk_floor = float(qk_floor)
+        self.eps = float(eps)
+
+        self.conv1 = nn.Conv2d(
+            3,
+            self.hidden_dim,
+            kernel_size=self.kernel_size,
+            padding=self.kernel_size // 2,
+            bias=True,
+        )
+        self.act = nn.SiLU(inplace=True)
+        self.conv2 = nn.Conv2d(self.hidden_dim, 2, kernel_size=1, bias=True)
+
+        # Exact identity initialization at epoch 0
+        nn.init.zeros_(self.conv2.weight)
+        nn.init.zeros_(self.conv2.bias)
+
+    def extract_descriptors(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute 3-channel illumination-invariant spatial descriptors `(B, 3, H, W)` in FP32."""
+        x_f = x.float()
+        f_log = torch.log1p(F.relu(x_f.amax(dim=1, keepdim=True)))
+        mu_c = x_f.mean(dim=1, keepdim=True)
+        local_bg = F.avg_pool2d(
+            mu_c,
+            kernel_size=self.kernel_size,
+            stride=1,
+            padding=self.kernel_size // 2,
+            count_include_pad=False,
+        )
+        f_contrast = torch.asinh(mu_c - local_bg)
+        f_std = torch.log1p(
+            torch.sqrt(x_f.var(dim=1, unbiased=False, keepdim=True) + self.eps)
+        )
+        return torch.cat((f_log, f_contrast, f_std), dim=1)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        desc = self.extract_descriptors(x).to(dtype=self.conv1.weight.dtype)
+        logits = self.conv2(self.act(self.conv1(desc))).float()
+        s_qk, s_out = logits.chunk(2, dim=1)
+        m_qk = self.qk_floor + (1.0 - self.qk_floor) * torch.sigmoid(s_qk)
+        m_out = 2.0 * torch.sigmoid(s_out)
+        return m_qk, m_out
+
+
 class SAB(nn.Module):
     """
-    Transposed Channel Self-Attention Block (MDTA-style)
-    with residual gating (`x + gamma * out`). Supports Self-Attention (`y=None`)
-    and Cross-Attention (`y` or `[x, y]`).
+    Transposed Channel Self-Attention Block (MDTA-style) with Contrast-Aware Pre-QK & Output
+    Spatial Gating (Option 1C-PreQK) and residual gating (`x + gamma * (out * m_out)`).
+    Supports Self-Attention (`y=None`) and Cross-Attention (`y` or `[x, y]`).
     """
 
     def __init__(
@@ -746,6 +822,9 @@ class SAB(nn.Module):
         reduction: int = 2,
         kv_dim: Optional[int] = None,
         gamma_init: float = 0.2,
+        use_spatial_gate: bool = True,
+        spatial_kernel: int = 7,
+        spatial_hidden: int = 8,
     ):
         super().__init__()
         inner_dim = max(dim // max(reduction, 1), num_heads)
@@ -759,6 +838,7 @@ class SAB(nn.Module):
         self.inner_dim = inner_dim
         self.num_heads = num_heads
         self.head_dim = inner_dim // num_heads
+        self.use_spatial_gate = bool(use_spatial_gate)
         self.temperature = nn.Parameter(torch.ones(num_heads, 1, 1))
         self.gamma = nn.Parameter(torch.full((1, dim, 1, 1), float(gamma_init)))
 
@@ -775,6 +855,11 @@ class SAB(nn.Module):
             padding=1,
             groups=inner_dim * 2,
             bias=bias,
+        )
+        self.spatial_gate = (
+            ContrastSpatialGate(kernel_size=spatial_kernel, hidden_dim=spatial_hidden)
+            if self.use_spatial_gate
+            else None
         )
         self.ffn_gate = nn.Sequential(
             nn.Conv2d(
@@ -802,20 +887,33 @@ class SAB(nn.Module):
         kv = self.kv_dwconv(self.kv(y))
         k, v = kv.chunk(2, dim=1)
 
-        q = q.reshape(b, self.num_heads, self.head_dim, h * w)
-        k = k.reshape(b, self.num_heads, self.head_dim, h * w)
-        v = v.reshape(b, self.num_heads, self.head_dim, h * w)
+        if self.spatial_gate is not None:
+            m_qk, m_out = self.spatial_gate(x)
+            # Pre-QK spatial modulation in FP32 before L2-normalization suppresses glare hijacking in Q @ K^T
+            q_f = q.float() * m_qk
+            k_f = k.float() * m_qk
+        else:
+            m_out = None
+            q_f = q.float()
+            k_f = k.float()
+
+        q_f = q_f.reshape(b, self.num_heads, self.head_dim, h * w)
+        k_f = k_f.reshape(b, self.num_heads, self.head_dim, h * w)
+        v_f = v.float().reshape(b, self.num_heads, self.head_dim, h * w)
 
         # Normalize in FP32 to prevent FP16 overflow when summing squares over H*W
-        q_norm = F.normalize(q.float(), dim=-1, eps=1e-6)
-        k_norm = F.normalize(k.float(), dim=-1, eps=1e-6)
+        q_norm = F.normalize(q_f, dim=-1, eps=1e-6)
+        k_norm = F.normalize(k_f, dim=-1, eps=1e-6)
 
         attn = (q_norm @ k_norm.transpose(-2, -1)) * self.temperature.float()
         attn = F.softmax(attn, dim=-1)
 
-        out = (attn @ v.float()).to(x.dtype).reshape(b, self.inner_dim, h, w)
+        out = (attn @ v_f).to(x.dtype).reshape(b, self.inner_dim, h, w)
         out = out * self.ffn_gate(out)
         out = self.project_out(out)
+
+        if m_out is not None:
+            out = out * m_out.to(dtype=out.dtype)
 
         return x + self.gamma * out
 
