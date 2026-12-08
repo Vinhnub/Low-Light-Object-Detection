@@ -106,6 +106,18 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    prior_cfg = None
+    if isinstance(ckpt_meta, dict):
+        if "prior_cfg" in ckpt_meta and isinstance(ckpt_meta["prior_cfg"], dict):
+            prior_cfg = ckpt_meta["prior_cfg"]
+        elif "state_dict" in ckpt_meta and isinstance(ckpt_meta["state_dict"], dict):
+            has_adapter = any(k.startswith("physics_adapter.") for k in ckpt_meta["state_dict"].keys())
+            if not has_adapter:
+                prior_cfg = {"use_physics_prior": False}
+        elif "model" in ckpt_meta:
+            # Official Ultralytics .pt checkpoint without side-adapter
+            prior_cfg = {"use_physics_prior": False}
+
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +125,7 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        prior_cfg=prior_cfg,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)

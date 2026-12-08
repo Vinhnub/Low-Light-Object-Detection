@@ -115,21 +115,28 @@ class CosineAnnealingRestartCyclicLR(_LRScheduler):
         current_weight = self.restart_weights[idx]
         nearest_restart = 0 if idx == 0 else self.cumulative_period[idx - 1]
         current_period = self.periods[idx]
-        eta_min = self.eta_mins[idx]
+        eta_min_cfg = self.eta_mins[idx]
 
-        return [
-            eta_min
-            + current_weight
-            * 0.5
-            * (base_lr - eta_min)
-            * (
-                1
-                + math.cos(
-                    math.pi * ((self.last_epoch - nearest_restart) / current_period)
+        lrs = []
+        for i, base_lr in enumerate(self.base_lrs):
+            eta_min = (
+                eta_min_cfg[i]
+                if isinstance(eta_min_cfg, (list, tuple))
+                else eta_min_cfg
+            )
+            lrs.append(
+                eta_min
+                + current_weight
+                * 0.5
+                * (base_lr - eta_min)
+                * (
+                    1
+                    + math.cos(
+                        math.pi * ((self.last_epoch - nearest_restart) / current_period)
+                    )
                 )
             )
-            for base_lr in self.base_lrs
-        ]
+        return lrs
 
 
 class CosineAnnealingRestartLR(_LRScheduler):
@@ -160,16 +167,23 @@ class CosineAnnealingRestartLR(_LRScheduler):
         nearest_restart = 0 if idx == 0 else self.cumulative_period[idx - 1]
         current_period = self.periods[idx]
 
-        return [
-            self.eta_min
-            + current_weight
-            * 0.5
-            * (base_lr - self.eta_min)
-            * (
-                1
-                + math.cos(
-                    math.pi * ((self.last_epoch - nearest_restart) / current_period)
+        lrs = []
+        for i, base_lr in enumerate(self.base_lrs):
+            eta_min = (
+                self.eta_min[i]
+                if isinstance(self.eta_min, (list, tuple))
+                else self.eta_min
+            )
+            lrs.append(
+                eta_min
+                + current_weight
+                * 0.5
+                * (base_lr - eta_min)
+                * (
+                    1
+                    + math.cos(
+                        math.pi * ((self.last_epoch - nearest_restart) / current_period)
+                    )
                 )
             )
-            for base_lr in self.base_lrs
-        ]
+        return lrs

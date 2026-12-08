@@ -204,8 +204,121 @@ def save_training_visual_sample(img_tensor, targets_tensor, class_names, save_di
     cv2.imwrite(os.path.join(save_dir, "test.png"), pred_img)
 
 
-def train(epoch: int, local_rank: int):
+def get_prior_cfg() -> dict:
+    """Build Parallel Physics-Prior Side-Adapter config dictionary from CLI options."""
+    return {
+        "use_physics_prior": bool(opt.use_physics_prior),
+        "use_illum": bool(opt.use_illum),
+        "use_edge": bool(opt.use_edge),
+        "use_bg_gate": bool(opt.use_bg_gate),
+        "use_boundary": bool(opt.use_boundary),
+        "side_base": opt.side_base,
+    }
+
+
+def apply_lowlight_gpu_augment(imgs: torch.Tensor) -> torch.Tensor:
+    """Apply float32 GPU per-image random gamma curve and optional low-light ISO noise."""
+    if opt.gamma:
+        low = min(opt.start_gamma, opt.end_gamma) / 100.0
+        high = max(opt.start_gamma, opt.end_gamma) / 100.0
+        if opt.per_image_gamma:
+            b = imgs.shape[0]
+            gammas = torch.empty((b, 1, 1, 1), device=imgs.device, dtype=torch.float32).uniform_(
+                low, high
+            )
+            imgs = imgs.clamp(1e-6, 1.0).pow(gammas)
+        else:
+            gamma = random.uniform(low, high)
+            imgs = imgs.clamp(1e-6, 1.0).pow(gamma)
+
+    if opt.dark_noise_prob > 0.0 and opt.dark_noise_std > 0.0:
+        b = imgs.shape[0]
+        apply_mask = (
+            torch.rand((b, 1, 1, 1), device=imgs.device) < float(opt.dark_noise_prob)
+        ).float()
+        if apply_mask.any():
+            sigma = (
+                torch.empty((b, 1, 1, 1), device=imgs.device, dtype=torch.float32).uniform_(
+                    0.2 * opt.dark_noise_std, opt.dark_noise_std
+                )
+                * apply_mask
+            )
+            noise = torch.randn_like(imgs) * sigma * torch.sqrt(imgs.clamp(0.05, 1.0))
+            imgs = (imgs + noise).clamp_(0.0, 1.0)
+    return imgs
+
+
+def _get_backbone_target(raw_net: torch.nn.Module):
+    if hasattr(raw_net, "backbone"):
+        return raw_net.backbone
+    if hasattr(raw_net, "model") and isinstance(raw_net.model, torch.nn.Sequential):
+        n_backbone = (
+            len(raw_net.yaml["backbone"])
+            if hasattr(raw_net, "yaml") and isinstance(raw_net.yaml, dict) and "backbone" in raw_net.yaml
+            else 11
+        )
+        return raw_net.model[:n_backbone]
+    return None
+
+
+def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
+    """
+    Freeze or unfreeze pretrained COCO backbone parameters for staged fine-tuning.
+    Always keeps newly added Physics-Prior Side-Adapter (`is_new_module=True` / `physics_adapter`)
+    trainable so it learns cleanly from epoch 1 while pretrained backbone weights are protected.
+    """
+    raw_net = get_model_module(net)
+    target = _get_backbone_target(raw_net)
+    if target is None:
+        return
+    for p in target.parameters():
+        p.requires_grad = trainable
+
+    if not trainable:
+        for mod in target.modules():
+            if getattr(mod, "is_new_module", False):
+                for p in mod.parameters():
+                    p.requires_grad = True
+        if getattr(raw_net, "physics_adapter", None) is not None:
+            for p in raw_net.physics_adapter.parameters():
+                p.requires_grad = True
+
+
+def keep_frozen_backbone_bn_eval(net: torch.nn.Module, backbone_frozen: bool) -> None:
+    """Lock BatchNorm running stats inside the frozen COCO backbone during staged warmup."""
+    if not backbone_frozen:
+        return
+    raw_net = get_model_module(net)
+    target = _get_backbone_target(raw_net)
+    if target is None:
+        return
+    for mod in target.modules():
+        if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm):
+            mod.eval()
+
+
+def wrap_ddp(net: torch.nn.Module, local_rank: int) -> torch.nn.Module:
+    """Wrap a model with DistributedDataParallel when distributed training is initialized."""
+    if not dist.is_initialized():
+        return net
+    ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if opt.gpu_mode else {}
+    return DDP(net, find_unused_parameters=False, **ddp_kwargs)
+
+
+def sync_backbone_freeze_state(trainable: bool, local_rank: int) -> None:
+    """Toggle backbone trainability and refresh DDP buckets safely across ranks."""
+    global model
+    raw_net = get_model_module(model)
+    set_backbone_trainable(raw_net, trainable)
+    if dist.is_initialized():
+        model = None
+        dist.barrier()
+        model = wrap_ddp(raw_net, local_rank)
+
+
+def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     model.train()
+    keep_frozen_backbone_bn_eval(model, backbone_frozen)
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
             if is_master():
@@ -215,6 +328,7 @@ def train(epoch: int, local_rank: int):
     device = torch.device(f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
+    aux_loss_acc = 0.0
     pic_cnt = 0
     pic_last_10 = 0
 
@@ -249,10 +363,7 @@ def train(epoch: int, local_rank: int):
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
 
-        # Random gamma illumination curve
-        if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
+        imgs = apply_lowlight_gpu_augment(imgs)
 
         optimizer.zero_grad(set_to_none=True)
 
@@ -282,33 +393,39 @@ def train(epoch: int, local_rank: int):
 
         loss_items_acc += loss_items
         loss_items_last10 += loss_items
+        aux_loss_acc += getattr(criterion, "last_aux_loss", 0.0)
         iter_cnt += 1
         pic_cnt += 1
         pic_last_10 += 1
 
         if is_master() and hasattr(data_iterator, "set_postfix") and (iter_cnt % 10 == 0 or iter_cnt == train_len):
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / pic_cnt).detach().cpu().tolist()
-            data_iterator.set_postfix(
-                {
-                    "Total": f"{lbox_avg + lobj_avg + lcls_avg:.4f}",
-                    "Box": f"{lbox_avg:.4f}",
-                    aux_label: f"{lobj_avg:.4f}",
-                    "Cls": f"{lcls_avg:.4f}",
-                    "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
-                }
-            )
+            laux_avg = aux_loss_acc / pic_cnt
+            postfix = {
+                "Total": f"{lbox_avg + lobj_avg + lcls_avg + laux_avg:.4f}",
+                "Box": f"{lbox_avg:.4f}",
+                aux_label: f"{lobj_avg:.4f}",
+                "Cls": f"{lcls_avg:.4f}",
+                "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
+            }
+            if laux_avg > 0.0:
+                postfix["Prior"] = f"{laux_avg:.4f}"
+            data_iterator.set_postfix(postfix)
 
         if iter_cnt == train_len and is_master():
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
-            last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
+            laux_avg = aux_loss_acc / max(1, pic_cnt)
+            last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item() + laux_avg
+            prior_str = f" | PriorAux: {laux_avg:.4f}" if laux_avg > 0.0 else ""
             print(
-                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f} || lr={:.8f}.".format(
+                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
                     last10_avg,
                     lbox_avg,
                     aux_label,
                     lobj_avg,
                     lcls_avg,
+                    prior_str,
                     optimizer.param_groups[0]["lr"],
                 )
             )
@@ -327,12 +444,14 @@ def train(epoch: int, local_rank: int):
     lbox_mean, lobj_mean, lcls_mean = (
         (loss_items_acc / pic_cnt).detach().cpu().tolist() if pic_cnt > 0 else [0.0, 0.0, 0.0]
     )
-    total_mean = lbox_mean + lobj_mean + lcls_mean
+    laux_mean = aux_loss_acc / pic_cnt if pic_cnt > 0 else 0.0
+    total_mean = lbox_mean + lobj_mean + lcls_mean + laux_mean
     detailed_losses = {
         "total": total_mean,
         "box": lbox_mean,
         "obj": lobj_mean,
         "cls": lcls_mean,
+        "prior_aux": laux_mean,
     }
     return total_mean * pic_cnt, pic_cnt, detailed_losses
 
@@ -349,10 +468,13 @@ def checkpoint(epoch: int, lr=None, tag=None):
     current_lr = lr if lr is not None else optimizer.param_groups[0]["lr"]
     raw_m = get_model_module(model)
     eval_m = ema.ema if (ema is not None) else raw_m
+    adapter = getattr(raw_m, "physics_adapter", None)
+    saved_prior_cfg = adapter.get_config() if adapter is not None else {"use_physics_prior": False}
     checkpoint_dict = {
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "prior_cfg": saved_prior_cfg,
         "state_dict": eval_m.state_dict(),
         "model_state_dict": raw_m.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -497,9 +619,13 @@ def load_datasets():
 
 
 def build_model(local_rank: int, num_classes: int):
+    prior_cfg = get_prior_cfg()
     if is_master():
         print(
-            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})"
+            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
+            f"physics_prior={prior_cfg['use_physics_prior']} "
+            f"[illum={prior_cfg['use_illum']}, edge={prior_cfg['use_edge']}, "
+            f"bg={prior_cfg['use_bg_gate']}, bnd={prior_cfg['use_boundary']}])"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -509,6 +635,7 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        prior_cfg=prior_cfg,
     )
 
     if opt.gpu_mode:
@@ -550,12 +677,7 @@ def build_model(local_rank: int, num_classes: int):
         #     net = torch.nn.SyncBatchNorm.convert_sync_batchnorm(net).to(local_rank)
         if is_master():
             print(f"===> Sử dụng DistributedDataParallel (DDP) trên {get_world_size()} GPUs!")
-        net = DDP(
-            net,
-            device_ids=[local_rank],
-            output_device=local_rank,
-            find_unused_parameters=False,
-        )
+        net = wrap_ddp(net, local_rank)
 
     return net, checkpoint_data
 
@@ -568,8 +690,13 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        backbone_lr_mult=opt.backbone_lr_mult,
+        new_lr_mult=opt.new_lr_mult,
         verbose=is_master(),
     )
+    per_group_eta_min = [pg["lr"] * opt.lrf for pg in optimizer.param_groups]
+    per_group_cyc_min_1 = [pg["lr"] * 0.1 for pg in optimizer.param_groups]
+    per_group_cyc_min_2 = [pg["lr"] * 1e-4 for pg in optimizer.param_groups]
 
     if opt.cos_restart_cyclic:
         if opt.start_warmup and opt.warmup_epochs > 0 and opt.start_epoch == 0:
@@ -580,7 +707,7 @@ def make_scheduler(lr=None):
                     max(1, (opt.nEpochs * 3) // 4),
                 ],
                 restart_weights=[1, 1],
-                eta_mins=[train_lr * 0.1, train_lr * 1e-4],
+                eta_mins=[per_group_cyc_min_1, per_group_cyc_min_2],
             )
             scheduler = GradualWarmupScheduler(
                 optimizer,
@@ -597,7 +724,7 @@ def make_scheduler(lr=None):
                     max(1, remaining_epochs - (remaining_epochs // 4)),
                 ],
                 restart_weights=[1, 1],
-                eta_mins=[train_lr * 0.1, train_lr * 1e-4],
+                eta_mins=[per_group_cyc_min_1, per_group_cyc_min_2],
             )
     elif opt.cos_restart:
         if opt.start_warmup and opt.warmup_epochs > 0 and opt.start_epoch == 0:
@@ -605,7 +732,7 @@ def make_scheduler(lr=None):
                 optimizer=optimizer,
                 periods=[max(1, opt.nEpochs - opt.warmup_epochs)],
                 restart_weights=[1],
-                eta_min=train_lr * opt.lrf,
+                eta_min=per_group_eta_min,
             )
             scheduler = GradualWarmupScheduler(
                 optimizer,
@@ -619,7 +746,7 @@ def make_scheduler(lr=None):
                 optimizer=optimizer,
                 periods=[remaining_epochs],
                 restart_weights=[1],
-                eta_min=train_lr * opt.lrf,
+                eta_min=per_group_eta_min,
             )
     else:
         raise Exception("should choose a scheduler (--cos_restart or --cos_restart_cyclic)")
@@ -675,7 +802,7 @@ if __name__ == "__main__":
             optimizer.load_state_dict(checkpoint_data["optimizer"])
             target_lr = resume_lr if resume_lr is not None else opt.lr
             for param_group in optimizer.param_groups:
-                param_group["lr"] = target_lr
+                param_group["lr"] = target_lr * float(param_group.get("lr_mult", 1.0))
             if is_master():
                 print("===> Đã khôi phục trạng thái optimizer từ checkpoint")
         except Exception as e:
@@ -735,8 +862,21 @@ if __name__ == "__main__":
             f.write(f"iou_type: {opt.iou_type}\n")
             f.write(f"box_weight: {opt.box_weight}\n")
             f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
-            f.write(f"cls_weight: {opt.cls_weight}\n")
-            f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
+            f.write(f"cls_weight: {opt.cls_weight} | label_smoothing: {opt.label_smoothing}\n")
+            f.write(
+                f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
+                f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | "
+                f"aux_fg={opt.prior_aux_fg_weight} | aux_bnd={opt.prior_aux_bnd_weight}\n"
+            )
+            f.write(
+                f"staged_finetune: freeze_epochs={opt.freeze_epochs} (unfreeze_warmup={opt.unfreeze_warmup_epochs}) | "
+                f"diff_lr: backbone={opt.backbone_lr_mult}x, new={opt.new_lr_mult}x\n"
+            )
+            f.write(
+                f"mosaic: {opt.mosaic} | gamma: {opt.gamma} "
+                f"(range=[{opt.start_gamma}, {opt.end_gamma}], per_img={opt.per_image_gamma}) | "
+                f"dark_noise: p={opt.dark_noise_prob}, std={opt.dark_noise_std}\n\n"
+            )
             f.write(
                 f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
             )
@@ -764,9 +904,42 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
+    backbone_frozen = False
+    if opt.freeze_epochs > 0 and start_epoch < opt.freeze_epochs:
+        sync_backbone_freeze_state(False, local_rank)
+        backbone_frozen = True
+        if is_master():
+            print(
+                f"===> [Staged Fine-Tuning] Đóng băng COCO Backbone (giữ BN eval) trong "
+                f"{opt.freeze_epochs} epochs đầu; mở khóa Side-Adapter + Neck + Head."
+            )
+
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
+        if backbone_frozen and epoch > opt.freeze_epochs:
+            sync_backbone_freeze_state(True, local_rank)
+            backbone_frozen = False
+            if is_master():
+                print(
+                    f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
+                    f"(backbone_lr_mult={opt.backbone_lr_mult}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                )
+
+        # Gentle ramp-up for backbone LR right after unfreezing (stateless, never mutates base_lrs)
+        if (
+            not backbone_frozen
+            and opt.freeze_epochs > 0
+            and opt.unfreeze_warmup_epochs > 0
+            and opt.freeze_epochs < epoch <= opt.freeze_epochs + opt.unfreeze_warmup_epochs
+        ):
+            ramp = float(epoch - opt.freeze_epochs) / float(opt.unfreeze_warmup_epochs + 1)
+            for pg in optimizer.param_groups:
+                if pg.get("tier") == "backbone":
+                    pg["lr"] = pg["lr"] * ramp
+
         current_lr = optimizer.param_groups[0]["lr"]
-        epoch_loss, pic_num, detailed_losses = train(epoch, local_rank)
+        epoch_loss, pic_num, detailed_losses = train(
+            epoch, local_rank, backbone_frozen=backbone_frozen
+        )
         scheduler.step()
         if hasattr(criterion, "update"):
             criterion.update()

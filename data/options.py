@@ -161,6 +161,80 @@ def option():
         default=False,
         help="turn True to train with warmup",
     )
+    parser.add_argument(
+        "--freeze_epochs",
+        type=int,
+        default=15,
+        help="Initial epochs to freeze pretrained COCO backbone while training Side-Adapter, Neck & Head (default: 15, 0 disables)",
+    )
+    parser.add_argument(
+        "--unfreeze_warmup_epochs",
+        type=int,
+        default=3,
+        help="Ramp-up epochs for backbone LR right after unfreezing (default: 3)",
+    )
+    parser.add_argument(
+        "--backbone_lr_mult",
+        type=float,
+        default=0.25,
+        help="Differential LR multiplier for pretrained COCO backbone when unfrozen (default: 0.25)",
+    )
+    parser.add_argument(
+        "--new_lr_mult",
+        type=float,
+        default=3.0,
+        help="Differential LR multiplier for newly added Physics-Prior Side-Adapter & final cls conv (default: 3.0)",
+    )
+
+    # 2b. Parallel Physics-Prior Side-Adapter (ControlNet-Style) settings & ablation toggles
+    parser.add_argument(
+        "--use_physics_prior",
+        type=_str2bool,
+        default=True,
+        help="Enable ControlNet-style Parallel Physics-Prior Side-Adapter on YOLOv11 (False = pure YOLOv11 baseline)",
+    )
+    parser.add_argument(
+        "--use_illum",
+        type=_str2bool,
+        default=True,
+        help="Enable Module 1: Multi-Scale Retinex Illumination Prior",
+    )
+    parser.add_argument(
+        "--use_edge",
+        type=_str2bool,
+        default=True,
+        help="Enable Module 2: Darkness-Adaptive 2D Haar Wavelet Edge Extractor",
+    )
+    parser.add_argument(
+        "--use_bg_gate",
+        type=_str2bool,
+        default=True,
+        help="Enable Module 3: Top-Down Semantic Foreground/Background Suppression Gate",
+    )
+    parser.add_argument(
+        "--use_boundary",
+        type=_str2bool,
+        default=True,
+        help="Enable Module 4: Decoupled Axial Boundary Box Injector for Detect.cv2",
+    )
+    parser.add_argument(
+        "--side_base",
+        type=int,
+        default=None,
+        help="Optional base channel width for Parallel Physics-Prior side pyramid (default: auto by model scale, 32 for yolov11s)",
+    )
+    parser.add_argument(
+        "--prior_aux_fg_weight",
+        type=float,
+        default=0.15,
+        help="Train-only auxiliary FG/BG mask supervision weight for BG gate (default: 0.15, 0 disables)",
+    )
+    parser.add_argument(
+        "--prior_aux_bnd_weight",
+        type=float,
+        default=0.15,
+        help="Train-only auxiliary box-boundary ring supervision weight for boundary injector (default: 0.15, 0 disables)",
+    )
 
     # 3. Dataset paths & Selection
     parser.add_argument(
@@ -420,10 +494,38 @@ def option():
         "--gamma",
         type=_str2bool,
         default=False,
-        help="Apply random gamma curve augmentation for low-light generalization",
+        help="Apply random gamma curve augmentation in float32 GPU tensor space for low-light generalization",
     )
-    parser.add_argument("--start_gamma", type=int, default=60)
-    parser.add_argument("--end_gamma", type=int, default=120)
+    parser.add_argument(
+        "--start_gamma",
+        type=int,
+        default=60,
+        help="Lower bound of float32 GPU gamma x100 (<100 brightens; default: 60 -> 0.60)",
+    )
+    parser.add_argument(
+        "--end_gamma",
+        type=int,
+        default=160,
+        help="Upper bound of float32 GPU gamma x100 (>100 darkens for extreme low-light; default: 160 -> 1.60)",
+    )
+    parser.add_argument(
+        "--per_image_gamma",
+        type=_str2bool,
+        default=True,
+        help="Sample an independent random gamma per image in each batch instead of one batch-wide scalar (default: True)",
+    )
+    parser.add_argument(
+        "--dark_noise_prob",
+        type=float,
+        default=0.25,
+        help="Probability of injecting light low-light ISO Gaussian+shot noise per image on GPU (default: 0.25, 0 disables)",
+    )
+    parser.add_argument(
+        "--dark_noise_std",
+        type=float,
+        default=0.02,
+        help="Max std for low-light ISO noise augmentation on [0, 1] float32 images (default: 0.02)",
+    )
 
     # 6. Gradient & Evaluation / NMS settings
     parser.add_argument(

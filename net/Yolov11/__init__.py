@@ -12,6 +12,7 @@ Submodules:
 
 from .common import (
     Attention,
+    AxialBoundaryBoxInjector,
     Bottleneck,
     BottleneckCSP,
     C1,
@@ -37,16 +38,21 @@ from .common import (
     Focus,
     GhostBottleneck,
     GhostConv,
+    HaarNoiseGatedEdge,
     LightConv,
     PSA,
     PSABlock,
+    ParallelPhysicsPriorAdapter,
     Proto,
+    RetinexIlluminationPrior,
     SCDown,
+    SemanticBGSuppressionGate,
     SpatialAttention,
     SPP,
     SPPF,
     TransformerBlock,
     TransformerLayer,
+    ZeroControlInjector,
     autopad,
 )
 from .utils import (
@@ -142,6 +148,13 @@ __all__ = [
     "TransformerLayer",
     "TransformerBlock",
     "C3TR",
+    # Parallel Physics-Prior Side-Adapter blocks
+    "RetinexIlluminationPrior",
+    "HaarNoiseGatedEdge",
+    "ZeroControlInjector",
+    "SemanticBGSuppressionGate",
+    "AxialBoundaryBoxInjector",
+    "ParallelPhysicsPriorAdapter",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

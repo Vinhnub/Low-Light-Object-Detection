@@ -80,43 +80,120 @@ def smart_optimizer(
     lr: float = 1e-4,
     momentum: float = 0.937,
     decay: float = 5e-5,
+    backbone_lr_mult: float = 1.0,
+    new_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics 3-group smart optimizer:
-      - g0: Normalization weights (no weight_decay)
-      - g1: Conv / Linear weights (with weight_decay)
-      - g2: Biases (no weight_decay)
+    Ultralytics smart optimizer with optional 3-tier Differential Learning Rates:
+      - `neck_head`: Pretrained Neck & Head parameters (`lr * 1.0`)
+      - `backbone`: Pretrained Backbone parameters (`lr * backbone_lr_mult`)
+      - `new`: Newly added modules (`is_new_module=True` / `physics_adapter.*`) and final
+               classification conv (`cv3.*.2.*`) (`lr * new_lr_mult`)
+
+    Each tier is cleanly split into weight-decay (Conv/Linear weights) and no-decay
+    (Norm weights, biases, and standalone `nn.Parameter` attributes).
     """
-    g = [], [], []
-    bn = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
-    for v in de_parallel(model).modules():
+    raw_model = de_parallel(model)
+    use_diff_lr = (
+        abs(float(backbone_lr_mult) - 1.0) > 1e-9
+        or abs(float(new_lr_mult) - 1.0) > 1e-9
+    )
+
+    # Identify backbone layer count on sequential DetectionModel
+    n_backbone = 11
+    if hasattr(raw_model, "yaml") and isinstance(raw_model.yaml, dict) and "backbone" in raw_model.yaml:
+        n_backbone = len(raw_model.yaml["backbone"])
+
+    # Collect parameter IDs belonging to newly added modules
+    new_param_ids = set()
+    for mod in raw_model.modules():
+        if getattr(mod, "is_new_module", False):
+            for p in mod.parameters():
+                new_param_ids.add(id(p))
+
+    # Map every parameter to (tier, apply_decay)
+    bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
+    no_decay_ids = set()
+    decay_ids = set()
+    for v in raw_model.modules():
         if hasattr(v, "bias") and isinstance(v.bias, nn.Parameter):
-            g[2].append(v.bias)
-        if isinstance(v, bn):
-            g[0].append(v.weight)
+            no_decay_ids.add(id(v.bias))
+        if isinstance(v, bn_types):
+            if hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
+                no_decay_ids.add(id(v.weight))
         elif hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
-            g[1].append(v.weight)
+            decay_ids.add(id(v.weight))
+
+    def _classify_tier(param_name: str, param: nn.Parameter) -> str:
+        if not use_diff_lr:
+            return "neck_head"
+        if id(param) in new_param_ids or param_name.startswith("physics_adapter."):
+            return "new"
+        # Final classification prediction layer in Detect head (re-initialized for custom nc)
+        if ".cv3." in param_name and ".2." in param_name:
+            return "new"
+        if param_name.startswith("backbone."):
+            return "backbone"
+        if param_name.startswith("model."):
+            parts = param_name.split(".")
+            if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) < n_backbone:
+                return "backbone"
+        return "neck_head"
+
+    tier_mults = {
+        "neck_head": 1.0,
+        "backbone": float(backbone_lr_mult),
+        "new": float(new_lr_mult),
+    }
+    buckets: Dict[Tuple[str, bool], List[nn.Parameter]] = {}
+    for pname, p in raw_model.named_parameters():
+        tier = _classify_tier(pname, p)
+        apply_wd = (id(p) in decay_ids) and (id(p) not in no_decay_ids)
+        buckets.setdefault((tier, apply_wd), []).append(p)
+
+    # Order groups so group[0] is always the base `neck_head` tier for clean LR logging
+    ordered_keys = [
+        ("neck_head", False),
+        ("neck_head", True),
+        ("backbone", False),
+        ("backbone", True),
+        ("new", False),
+        ("new", True),
+    ]
+    param_groups = []
+    for key in ordered_keys:
+        params = buckets.get(key, [])
+        if not params:
+            continue
+        tier, apply_wd = key
+        mult = tier_mults[tier]
+        param_groups.append(
+            {
+                "params": params,
+                "lr": lr * mult,
+                "weight_decay": decay if apply_wd else 0.0,
+                "tier": tier,
+                "lr_mult": mult,
+            }
+        )
 
     opt_name = name.upper()
     if opt_name == "ADAM":
-        optimizer = torch.optim.Adam(g[2], lr=lr, betas=(momentum, 0.999))
+        optimizer = torch.optim.Adam(param_groups, lr=lr, betas=(momentum, 0.999))
     elif opt_name == "ADAMW":
-        optimizer = torch.optim.AdamW(
-            g[2], lr=lr, betas=(momentum, 0.999), weight_decay=0.0
-        )
+        optimizer = torch.optim.AdamW(param_groups, lr=lr, betas=(momentum, 0.999))
     elif opt_name == "SGD":
-        optimizer = torch.optim.SGD(g[2], lr=lr, momentum=momentum, nesterov=True)
+        optimizer = torch.optim.SGD(param_groups, lr=lr, momentum=momentum, nesterov=True)
     else:
         raise NotImplementedError(f"Optimizer {name} not implemented.")
 
-    optimizer.add_param_group({"params": g[1], "weight_decay": decay})
-    optimizer.add_param_group({"params": g[0], "weight_decay": 0.0})
     if verbose:
-        print(
-            f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}) with parameter groups: "
-            f"{len(g[0])} weight(decay=0.0), {len(g[1])} weight(decay={decay}), {len(g[2])} bias(decay=0.0)"
+        summary = ", ".join(
+            f"{pg['tier']}({'wd' if pg['weight_decay'] > 0 else 'no_wd'}:{len(pg['params'])}, lr={pg['lr']:.2e})"
+            for pg in optimizer.param_groups
         )
+        print(f"===> Optimizer: {type(optimizer).__name__}(base_lr={lr}, momentum={momentum}) | groups: [{summary}]")
     return optimizer
 
 
@@ -173,6 +250,12 @@ def _register_ultralytics_unpickle_aliases() -> None:
         "PSA",
         "PSABlock",
         "Proto",
+        "RetinexIlluminationPrior",
+        "HaarNoiseGatedEdge",
+        "ZeroControlInjector",
+        "SemanticBGSuppressionGate",
+        "AxialBoundaryBoxInjector",
+        "ParallelPhysicsPriorAdapter",
         "SCDown",
         "SPP",
         "SPPF",
@@ -330,9 +413,19 @@ def load_yolov11_checkpoint(
 
     target_model.load_state_dict(filtered_state_dict, strict=False)
     if verbose:
-        print(
-            f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}'"
-        )
+        adapter_total = sum(1 for k in model_dict if k.startswith("physics_adapter."))
+        adapter_loaded = sum(1 for k in filtered_state_dict if k.startswith("physics_adapter."))
+        base_total = len(model_dict) - adapter_total
+        base_loaded = len(filtered_state_dict) - adapter_loaded
+        if adapter_total > 0:
+            print(
+                f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}' "
+                f"(base YOLOv11: {base_loaded}/{base_total} | physics_adapter: {adapter_loaded}/{adapter_total})"
+            )
+        else:
+            print(
+                f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}'"
+            )
     return checkpoint_data if isinstance(checkpoint_data, dict) else None
 
 
