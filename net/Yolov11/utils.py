@@ -81,12 +81,13 @@ def smart_optimizer(
     momentum: float = 0.937,
     decay: float = 5e-5,
     backbone_lr_mult: float = 1.0,
+    neck_lr_mult: float = 1.0,
     new_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
     Ultralytics smart optimizer with optional 3-tier Differential Learning Rates:
-      - `neck_head`: Pretrained Neck & Head parameters (`lr * 1.0`)
+      - `neck_head`: Pretrained Neck & Head parameters (`lr * neck_lr_mult`)
       - `backbone`: Pretrained Backbone parameters (`lr * backbone_lr_mult`)
       - `new`: Newly added modules (`is_new_module=True` / `physics_adapter.*`) and final
                classification conv (`cv3.*.2.*`) (`lr * new_lr_mult`)
@@ -97,6 +98,7 @@ def smart_optimizer(
     raw_model = de_parallel(model)
     use_diff_lr = (
         abs(float(backbone_lr_mult) - 1.0) > 1e-9
+        or abs(float(neck_lr_mult) - 1.0) > 1e-9
         or abs(float(new_lr_mult) - 1.0) > 1e-9
     )
 
@@ -142,7 +144,7 @@ def smart_optimizer(
         return "neck_head"
 
     tier_mults = {
-        "neck_head": 1.0,
+        "neck_head": float(neck_lr_mult),
         "backbone": float(backbone_lr_mult),
         "new": float(new_lr_mult),
     }

@@ -164,26 +164,38 @@ def option():
     parser.add_argument(
         "--freeze_epochs",
         type=int,
-        default=15,
-        help="Initial epochs to freeze pretrained COCO backbone while training Side-Adapter, Neck & Head (default: 15, 0 disables)",
+        default=10,
+        help="Initial epochs to freeze pretrained COCO backbone while training Side-Adapter, Neck & Head (default: 10, 0 disables)",
+    )
+    parser.add_argument(
+        "--freeze_backbone_bn",
+        type=_str2bool,
+        default=True,
+        help="Keep pretrained COCO Backbone BatchNorm layers in .eval() mode even after unfreezing Conv weights (prevents small-batch Mosaic BN shock, default: True)",
     )
     parser.add_argument(
         "--unfreeze_warmup_epochs",
         type=int,
-        default=3,
-        help="Ramp-up epochs for backbone LR right after unfreezing (default: 3)",
+        default=5,
+        help="Ramp-up epochs for backbone LR right after unfreezing (default: 5)",
     )
     parser.add_argument(
         "--backbone_lr_mult",
         type=float,
-        default=0.25,
-        help="Differential LR multiplier for pretrained COCO backbone when unfrozen (default: 0.25)",
+        default=0.15,
+        help="Differential LR multiplier for pretrained COCO backbone when unfrozen (default: 0.15)",
+    )
+    parser.add_argument(
+        "--neck_lr_mult",
+        type=float,
+        default=0.5,
+        help="Differential LR multiplier for pretrained COCO Neck & Head (default: 0.5)",
     )
     parser.add_argument(
         "--new_lr_mult",
         type=float,
-        default=3.0,
-        help="Differential LR multiplier for newly added Physics-Prior Side-Adapter & final cls conv (default: 3.0)",
+        default=2.5,
+        help="Differential LR multiplier for newly added Physics-Prior Side-Adapter & final cls conv (default: 2.5)",
     )
 
     # 2b. Parallel Physics-Prior Side-Adapter (ControlNet-Style) settings & ablation toggles
@@ -234,6 +246,30 @@ def option():
         type=float,
         default=0.15,
         help="Train-only auxiliary box-boundary ring supervision weight for boundary injector (default: 0.15, 0 disables)",
+    )
+    parser.add_argument(
+        "--prior_aux_anneal",
+        type=_str2bool,
+        default=True,
+        help="Cosine-anneal Physics-Prior auxiliary loss weights from 1.0 -> min_ratio to prevent late-epoch GT-mask overfitting (default: True)",
+    )
+    parser.add_argument(
+        "--prior_aux_anneal_epochs",
+        type=int,
+        default=35,
+        help="Epochs over which auxiliary loss weight decays to min_ratio (default: 35)",
+    )
+    parser.add_argument(
+        "--prior_aux_min_ratio",
+        type=float,
+        default=0.10,
+        help="Minimum floor ratio of auxiliary loss weight after annealing (default: 0.10)",
+    )
+    parser.add_argument(
+        "--prior_aux_neg_blur_tau",
+        type=float,
+        default=0.70,
+        help="Forgive high-confidence unlabeled dark objects (prob >= tau) in FG/BG aux mask loss (>=1.0 disables, default: 0.70)",
     )
 
     # 3. Dataset paths & Selection
@@ -411,14 +447,68 @@ def option():
         "--label_smoothing",
         type=float,
         default=0.0,
-        help="Label smoothing epsilon for classification BCE (default: 0.0)",
+        help="Label smoothing epsilon for foreground classification BCE (default: 0.0, 0.05 recommended for noisy GT)",
+    )
+    parser.add_argument(
+        "--cls_pw",
+        type=float,
+        default=1.0,
+        help="Positive class weight in BCE (>1.0 penalizes false negatives more to boost recall, default: 1.0)",
+    )
+    parser.add_argument(
+        "--rce_weight",
+        type=float,
+        default=0.0,
+        help="Symmetric BCE Reverse Cross-Entropy weight |p - y| for noisy class labels (default: 0.0)",
+    )
+    parser.add_argument(
+        "--neg_margin",
+        type=float,
+        default=0.0,
+        help="Asymmetric probability margin shift on background negatives p_m = max(p - m, 0) (default: 0.0, 0.04 recommended)",
+    )
+    parser.add_argument(
+        "--neg_gamma",
+        type=float,
+        default=0.0,
+        help="Asymmetric negative focusing exponent on background negatives (default: 0.0, 1.0 recommended)",
+    )
+    parser.add_argument(
+        "--neg_blur_tau",
+        type=float,
+        default=1.0,
+        help="High-confidence negative suppression threshold tau (>=1.0 disables, 0.70 forgives missing dark annotations)",
+    )
+    parser.add_argument(
+        "--neg_blur_alpha",
+        type=float,
+        default=0.10,
+        help="Exponential decay temperature alpha for high-confidence negative blur exp(-(p - tau)/alpha) (default: 0.10)",
+    )
+    parser.add_argument(
+        "--blur_warmup_epochs",
+        type=int,
+        default=15,
+        help="Initial warmup epochs before enabling high-confidence negative blur (default: 15)",
     )
     parser.add_argument(
         "--iou_type",
         type=str,
         default="ciou",
-        choices=["ciou", "diou", "giou", "eiou", "siou"],
-        help="IoU loss formulation for bounding box regression (default: ciou)",
+        choices=["ciou", "diou", "giou", "eiou", "siou", "wiou"],
+        help="IoU loss formulation for bounding box regression: ciou/diou/giou/eiou/siou/wiou (default: ciou)",
+    )
+    parser.add_argument(
+        "--wiou_alpha",
+        type=float,
+        default=1.9,
+        help="Wise-IoU v3 non-monotonic focusing alpha parameter (default: 1.9)",
+    )
+    parser.add_argument(
+        "--wiou_delta",
+        type=float,
+        default=3.0,
+        help="Wise-IoU v3 outlier threshold delta for suppressing noisy GT boxes (default: 3.0)",
     )
 
     # 5. Data Augmentation & Low-Light Enhancement Curve settings

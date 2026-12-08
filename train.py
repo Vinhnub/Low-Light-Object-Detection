@@ -1,6 +1,6 @@
 import os
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 # Limit CPU threads per process so DataLoader workers do not oversubscribe CPU cores
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -248,7 +248,7 @@ def keep_frozen_backbone_bn_eval(net: torch.nn.Module, backbone_frozen: bool) ->
 
 def train(epoch, backbone_frozen: bool = False):
     model.train()
-    keep_frozen_backbone_bn_eval(model, backbone_frozen)
+    keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
     # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
@@ -544,6 +544,7 @@ def make_scheduler(lr=None):
         momentum=opt.momentum,
         decay=opt.weight_decay,
         backbone_lr_mult=opt.backbone_lr_mult,
+        neck_lr_mult=opt.neck_lr_mult,
         new_lr_mult=opt.new_lr_mult,
         verbose=True,
     )
@@ -713,15 +714,25 @@ if __name__ == "__main__":
         f.write(f"iou_type: {opt.iou_type}\n")
         f.write(f"box_weight: {opt.box_weight}\n")
         f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
-        f.write(f"cls_weight: {opt.cls_weight} | label_smoothing: {opt.label_smoothing}\n")
+        f.write(
+            f"cls_weight: {opt.cls_weight} | cls_pw: {opt.cls_pw} | "
+            f"label_smoothing: {opt.label_smoothing} | rce_weight: {opt.rce_weight}\n"
+        )
+        f.write(
+            f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "
+            f"neg_blur_tau: {opt.neg_blur_tau} (alpha={opt.neg_blur_alpha}, warmup={opt.blur_warmup_epochs})\n"
+        )
         f.write(
             f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
             f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | "
-            f"aux_fg={opt.prior_aux_fg_weight} | aux_bnd={opt.prior_aux_bnd_weight}\n"
+            f"aux_fg={opt.prior_aux_fg_weight} | aux_bnd={opt.prior_aux_bnd_weight} "
+            f"(anneal={opt.prior_aux_anneal}@{opt.prior_aux_anneal_epochs}ep->{opt.prior_aux_min_ratio}, "
+            f"aux_blur_tau={opt.prior_aux_neg_blur_tau})\n"
         )
         f.write(
-            f"staged_finetune: freeze_epochs={opt.freeze_epochs} (unfreeze_warmup={opt.unfreeze_warmup_epochs}) | "
-            f"diff_lr: backbone={opt.backbone_lr_mult}x, new={opt.new_lr_mult}x\n"
+            f"staged_finetune: freeze_epochs={opt.freeze_epochs} (freeze_bb_bn={opt.freeze_backbone_bn}, "
+            f"unfreeze_warmup={opt.unfreeze_warmup_epochs}) | "
+            f"diff_lr: backbone={opt.backbone_lr_mult}x, neck={opt.neck_lr_mult}x, new={opt.new_lr_mult}x\n"
         )
         f.write(
             f"mosaic: {opt.mosaic} | gamma: {opt.gamma} "
@@ -755,6 +766,15 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
+    if (
+        opt.freeze_backbone_bn
+        and not opt.resume
+        and opt.start_epoch == 0
+        and str(opt.pretrained).lower() in {"none", "false", "no", ""}
+    ):
+        opt.freeze_backbone_bn = False
+        print("===> [Warn] Training from scratch (--pretrained none): auto-disabling --freeze_backbone_bn.")
+
     backbone_frozen = False
     if opt.freeze_epochs > 0 and start_epoch < opt.freeze_epochs:
         set_backbone_trainable(model, False)
@@ -770,7 +790,8 @@ if __name__ == "__main__":
             backbone_frozen = False
             print(
                 f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
-                f"(backbone_lr_mult={opt.backbone_lr_mult}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                f"(backbone_lr_mult={opt.backbone_lr_mult}, freeze_bb_bn={opt.freeze_backbone_bn}, "
+                f"warmup={opt.unfreeze_warmup_epochs} ep)."
             )
 
         if (
@@ -784,7 +805,9 @@ if __name__ == "__main__":
                 if pg.get("tier") == "backbone":
                     pg["lr"] = pg["lr"] * ramp
 
-        current_lr = optimizer.param_groups[0]["lr"]
+        current_lr = optimizer.param_groups[0]["lr"] / max(
+            float(optimizer.param_groups[0].get("lr_mult", 1.0)), 1e-8
+        )
         epoch_loss, pic_num, detailed_losses = train(epoch, backbone_frozen=backbone_frozen)
         scheduler.step()
         if hasattr(criterion, "update"):
