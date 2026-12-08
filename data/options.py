@@ -266,10 +266,10 @@ def option():
         help="Minimum floor ratio of auxiliary loss weight after annealing (default: 0.10)",
     )
     parser.add_argument(
-        "--prior_aux_neg_blur_tau",
+        "--prior_aux_tversky_alpha",
         type=float,
-        default=0.70,
-        help="Forgive high-confidence unlabeled dark objects (prob >= tau) in FG/BG aux mask loss (>=1.0 disables, default: 0.70)",
+        default=0.25,
+        help="Recall-first Asymmetric Tversky FP weight for FG/BG aux mask (beta = 1 - alpha; default: 0.25 -> 3:1 FN:FP priority)",
     )
 
     # 3. Dataset paths & Selection
@@ -447,68 +447,32 @@ def option():
         "--label_smoothing",
         type=float,
         default=0.0,
-        help="Label smoothing epsilon for foreground classification BCE (default: 0.0, 0.05 recommended for noisy GT)",
+        help="Label smoothing epsilon for foreground classification BCE (default: 0.0, 0.05 recommended)",
     )
     parser.add_argument(
-        "--cls_pw",
+        "--use_vfl",
+        type=_str2bool,
+        default=True,
+        help="Use Quality-Aware VarifocalBCELoss (CVPR 2021) for YOLOv11 classification (False = standard BCE)",
+    )
+    parser.add_argument(
+        "--vfl_alpha",
+        type=float,
+        default=0.75,
+        help="Varifocal background modulating alpha (default: 0.75)",
+    )
+    parser.add_argument(
+        "--vfl_gamma",
         type=float,
         default=1.0,
-        help="Positive class weight in BCE (>1.0 penalizes false negatives more to boost recall, default: 1.0)",
-    )
-    parser.add_argument(
-        "--rce_weight",
-        type=float,
-        default=0.0,
-        help="Symmetric BCE Reverse Cross-Entropy weight |p - y| for noisy class labels (default: 0.0)",
-    )
-    parser.add_argument(
-        "--neg_margin",
-        type=float,
-        default=0.0,
-        help="Asymmetric probability margin shift on background negatives p_m = max(p - m, 0) (default: 0.0, 0.04 recommended)",
-    )
-    parser.add_argument(
-        "--neg_gamma",
-        type=float,
-        default=0.0,
-        help="Asymmetric negative focusing exponent on background negatives (default: 0.0, 1.0 recommended)",
-    )
-    parser.add_argument(
-        "--neg_blur_tau",
-        type=float,
-        default=1.0,
-        help="High-confidence negative suppression threshold tau (>=1.0 disables, 0.70 forgives missing dark annotations)",
-    )
-    parser.add_argument(
-        "--neg_blur_alpha",
-        type=float,
-        default=0.10,
-        help="Exponential decay temperature alpha for high-confidence negative blur exp(-(p - tau)/alpha) (default: 0.10)",
-    )
-    parser.add_argument(
-        "--blur_warmup_epochs",
-        type=int,
-        default=15,
-        help="Initial warmup epochs before enabling high-confidence negative blur (default: 15)",
+        help="Varifocal background focusing gamma (default: 1.0)",
     )
     parser.add_argument(
         "--iou_type",
         type=str,
         default="ciou",
-        choices=["ciou", "diou", "giou", "eiou", "siou", "wiou"],
-        help="IoU loss formulation for bounding box regression: ciou/diou/giou/eiou/siou/wiou (default: ciou)",
-    )
-    parser.add_argument(
-        "--wiou_alpha",
-        type=float,
-        default=1.9,
-        help="Wise-IoU v3 non-monotonic focusing alpha parameter (default: 1.9)",
-    )
-    parser.add_argument(
-        "--wiou_delta",
-        type=float,
-        default=3.0,
-        help="Wise-IoU v3 outlier threshold delta for suppressing noisy GT boxes (default: 3.0)",
+        choices=["ciou", "diou", "giou", "eiou", "siou"],
+        help="IoU loss formulation for bounding box regression (default: ciou)",
     )
 
     # 5. Data Augmentation & Low-Light Enhancement Curve settings

@@ -18,9 +18,9 @@ import torch.nn.functional as F
 
 from loss.loss_utils import (
     BCEBlurWithLogitsLoss,
-    BlurredAsymmetricBCELoss,
     FocalLoss,
     QFocalLoss,
+    VarifocalBCELoss,
     bbox_iou,
     smooth_BCE,
 )
@@ -39,27 +39,21 @@ DEFAULT_HYP: Dict[str, float] = {
     "label_smoothing": 0.0, # label smoothing epsilon
 }
 
-# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + Group 1 + Parallel Physics-Prior Aux)
+# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + VFL + Parallel Physics-Prior Aux)
 DEFAULT_V11_HYP: Dict[str, float] = {
-    "box": 7.5,                     # box loss gain
-    "cls": 0.5,                     # cls loss gain
-    "dfl": 1.5,                     # dfl / l1 box regression loss gain
-    "cls_pw": 1.0,                  # cls positive_weight (>1.0 boosts recall)
-    "label_smoothing": 0.0,         # foreground classification label smoothing epsilon
-    "rce_weight": 0.0,              # Symmetric BCE Reverse Cross-Entropy weight
-    "neg_margin": 0.0,              # Asymmetric probability margin shift on background
-    "neg_gamma": 0.0,               # Asymmetric negative focusing exponent
-    "neg_blur_tau": 1.0,            # High-confidence negative blur threshold (>=1.0 disables)
-    "neg_blur_alpha": 0.10,         # High-confidence negative blur decay temperature
-    "blur_warmup_epochs": 15.0,     # Warmup epochs before activating high-conf negative blur
-    "wiou_alpha": 1.9,              # Wise-IoU v3 alpha
-    "wiou_delta": 3.0,              # Wise-IoU v3 delta
-    "prior_aux_fg_weight": 0.15,    # train-only FG/BG mask supervision weight for BG gate
-    "prior_aux_bnd_weight": 0.15,   # train-only boundary ring supervision weight for box boundary injector
-    "prior_aux_anneal": 1.0,        # 1.0 enables cosine annealing of aux loss weight (prevents noisy-mask overfit)
-    "prior_aux_anneal_epochs": 35.0,# epochs over which aux loss weight cosine-decays to min_ratio
-    "prior_aux_min_ratio": 0.10,    # final floor ratio of aux loss weight after annealing
-    "prior_aux_neg_blur_tau": 0.70, # forgive high-conf unlabeled dark objects in FG/BG aux mask (>=1.0 disables)
+    "box": 7.5,                      # box loss gain
+    "cls": 0.5,                      # cls loss gain
+    "dfl": 1.5,                      # dfl / l1 box regression loss gain
+    "label_smoothing": 0.0,          # foreground classification label smoothing epsilon
+    "use_vfl": 1.0,                  # 1.0 enables Quality-Aware VarifocalBCELoss (0.0 = standard BCE)
+    "vfl_alpha": 0.75,               # Varifocal background scaling alpha
+    "vfl_gamma": 1.0,                # Varifocal background focusing gamma
+    "prior_aux_fg_weight": 0.15,     # train-only FG/BG mask supervision weight for BG gate
+    "prior_aux_bnd_weight": 0.15,    # train-only boundary ring supervision weight for box boundary injector
+    "prior_aux_anneal": 1.0,         # 1.0 enables cosine annealing of aux loss weight
+    "prior_aux_anneal_epochs": 35.0, # epochs over which aux loss weight cosine-decays to min_ratio
+    "prior_aux_min_ratio": 0.10,     # final floor ratio of aux loss weight after annealing
+    "prior_aux_tversky_alpha": 0.25, # Recall-first Asymmetric Tversky FP weight for FG/BG (beta = 1 - alpha)
 }
 
 
@@ -81,27 +75,21 @@ def _get_detect_head(model: nn.Module) -> nn.Module:
 
 
 def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[str, float]:
-    """Extract YOLOv11/YOLOv26 loss gains, Group 1 noise-tolerant params, and Physics-Prior aux weights."""
+    """Extract YOLOv11/YOLOv26 loss gains, VFL params, and Parallel Physics-Prior aux weights."""
     h = dict(DEFAULT_V11_HYP)
     if hyp is None:
         return h
     extra_keys = (
-        "cls_pw",
         "label_smoothing",
-        "rce_weight",
-        "neg_margin",
-        "neg_gamma",
-        "neg_blur_tau",
-        "neg_blur_alpha",
-        "blur_warmup_epochs",
-        "wiou_alpha",
-        "wiou_delta",
+        "use_vfl",
+        "vfl_alpha",
+        "vfl_gamma",
         "prior_aux_fg_weight",
         "prior_aux_bnd_weight",
         "prior_aux_anneal",
         "prior_aux_anneal_epochs",
         "prior_aux_min_ratio",
-        "prior_aux_neg_blur_tau",
+        "prior_aux_tversky_alpha",
     )
     if isinstance(hyp, dict):
         for k in ("box", "cls", "dfl", *extra_keys):
@@ -129,18 +117,19 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
 
 class PhysicsPriorAuxLoss(nn.Module):
     """
-    Train-Only Noise-Tolerant & Annealed Dense Auxiliary Supervision for Parallel Physics-Prior
-    Side-Adapter (zero inference cost).
+    Train-Only Recall-First Asymmetric Tversky + Cosine-Annealed Auxiliary Supervision for
+    Parallel Physics-Prior Side-Adapter (zero inference cost).
 
     Synthesizes vectorized ground-truth targets directly from detection bounding boxes at each
     pyramid scale (`P3/8, P4/16, P5/32`):
       1. Foreground / Background Binary Mask (`gt_fg`) -> supervises `SemanticBGSuppressionGate`
-         with optional high-confidence negative forgiveness (`neg_blur_tau`) so unlabeled dark
-         objects in ExDark/DarkFace are not suppressed.
-      2. Box-Boundary Ring Mask (`gt_bnd`) -> supervises `AxialBoundaryBoxInjector`.
+         with Recall-first Asymmetric Tversky Loss (`alpha=0.25, beta=0.75`) so missed dark objects
+         are penalized 3x more than background false positives (naturally resistant to missing GT).
+      2. Box-Boundary Ring Mask (`gt_bnd`) -> supervises `AxialBoundaryBoxInjector` with
+         Boundary Tversky (`alpha=0.40, beta=0.60`).
 
-    Supports cosine weight annealing (`anneal=True`) so strong early supervision overcomes the
-    Zero-Conv cold start while decaying smoothly to `min_ratio` so Detection Loss drives final mAP.
+    Cosine weight annealing (`1.0 -> min_ratio` over `anneal_epochs`) gives strong early gradient
+    flow to warm up Zero-Conv adapters while letting Detection Loss dominate final mAP.
     """
 
     def __init__(
@@ -151,9 +140,7 @@ class PhysicsPriorAuxLoss(nn.Module):
         anneal: bool = True,
         anneal_epochs: int = 35,
         min_ratio: float = 0.10,
-        neg_blur_tau: float = 0.70,
-        neg_blur_alpha: float = 0.15,
-        neg_blur_warmup: int = 5,
+        tversky_alpha: float = 0.25,
     ):
         super().__init__()
         self.fg_weight = float(fg_weight)
@@ -162,9 +149,10 @@ class PhysicsPriorAuxLoss(nn.Module):
         self.anneal = bool(anneal)
         self.anneal_epochs = max(int(anneal_epochs), 1)
         self.min_ratio = float(min_ratio)
-        self.neg_blur_tau = float(neg_blur_tau)
-        self.neg_blur_alpha = max(float(neg_blur_alpha), 1e-4)
-        self.neg_blur_warmup = max(int(neg_blur_warmup), 0)
+        self.fg_alpha = float(min(max(tversky_alpha, 0.05), 0.95))
+        self.fg_beta = 1.0 - self.fg_alpha
+        self.bnd_alpha = 0.40
+        self.bnd_beta = 0.60
         self.completed_epochs: int = 0
 
     def update(self) -> None:
@@ -261,35 +249,22 @@ class PhysicsPriorAuxLoss(nn.Module):
 
         return fg_out, bnd_out
 
-    def _bce_dice_loss(
-        self,
+    @staticmethod
+    def _bce_tversky_loss(
         logits: torch.Tensor,
         target: torch.Tensor,
-        forgive_bg: bool = False,
+        alpha: float = 0.25,
+        beta: float = 0.75,
     ) -> torch.Tensor:
+        """Combined BCE + Recall-First Asymmetric Tversky Loss in FP32."""
         logit_f = logits.float()
+        bce = F.binary_cross_entropy_with_logits(logit_f, target, reduction="mean")
         prob = torch.sigmoid(logit_f)
-        bce_map = F.binary_cross_entropy_with_logits(logit_f, target, reduction="none")
-
-        if (
-            forgive_bg
-            and self.neg_blur_tau < 1.0
-            and self.completed_epochs >= self.neg_blur_warmup
-        ):
-            with torch.no_grad():
-                excess = (prob - self.neg_blur_tau).clamp(min=0.0)
-                w_bg = torch.exp(-excess / self.neg_blur_alpha)
-                pixel_w = torch.where(target > 0.5, torch.ones_like(w_bg), w_bg)
-            bce = (bce_map * pixel_w).mean()
-            prob_eff = torch.where(target > 0.5, prob, prob * w_bg)
-        else:
-            bce = bce_map.mean()
-            prob_eff = prob
-
-        inter = (prob_eff * target).sum(dim=(1, 2, 3))
-        denom = prob_eff.sum(dim=(1, 2, 3)) + target.sum(dim=(1, 2, 3))
-        dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
-        return 0.5 * bce + 0.5 * dice.mean()
+        tp = (prob * target).sum(dim=(1, 2, 3))
+        fp = (prob * (1.0 - target)).sum(dim=(1, 2, 3))
+        fn = ((1.0 - prob) * target).sum(dim=(1, 2, 3))
+        tversky = 1.0 - (tp + 1.0) / (tp + alpha * fp + beta * fn + 1.0)
+        return 0.35 * bce + 0.65 * tversky.mean()
 
     def forward(
         self,
@@ -329,12 +304,12 @@ class PhysicsPriorAuxLoss(nn.Module):
                 need_bnd=(bnd_l is not None),
             )
             if fg_l is not None and gt_fg is not None:
-                total = total + (self.fg_weight * anneal_mult * sw) * self._bce_dice_loss(
-                    fg_l, gt_fg, forgive_bg=True
+                total = total + (self.fg_weight * anneal_mult * sw) * self._bce_tversky_loss(
+                    fg_l, gt_fg, alpha=self.fg_alpha, beta=self.fg_beta
                 )
             if bnd_l is not None and gt_bnd is not None:
-                total = total + (self.bnd_weight * anneal_mult * sw) * self._bce_dice_loss(
-                    bnd_l, gt_bnd, forgive_bg=False
+                total = total + (self.bnd_weight * anneal_mult * sw) * self._bce_tversky_loss(
+                    bnd_l, gt_bnd, alpha=self.bnd_alpha, beta=self.bnd_beta
                 )
 
         return total.squeeze(0)
@@ -861,22 +836,13 @@ class DFLoss(nn.Module):
 
 
 class BboxLoss(nn.Module):
-    """Bounding Box IoU/WIoU + DFL (YOLOv11) / normalized L1 (YOLOv26 `reg_max=1`) loss."""
+    """Bounding Box CIoU + DFL (YOLOv11) / normalized L1 (YOLOv26 `reg_max=1`) loss."""
 
-    def __init__(
-        self,
-        reg_max: int = 16,
-        iou_type: str = "ciou",
-        wiou_alpha: float = 1.9,
-        wiou_delta: float = 3.0,
-    ):
+    def __init__(self, reg_max: int = 16, iou_type: str = "ciou"):
         super().__init__()
         self.reg_max = reg_max
         self.iou_type = iou_type.lower()
-        self.wiou_alpha = float(wiou_alpha)
-        self.wiou_delta = float(wiou_delta)
         self.dfl_loss = DFLoss(reg_max) if reg_max > 1 else None
-        self.register_buffer("wiou_iou_mean", torch.tensor(1.0), persistent=False)
 
     def forward(
         self,
@@ -900,11 +866,6 @@ class BboxLoss(nn.Module):
             GIoU=(self.iou_type == "giou"),
             EIoU=(self.iou_type == "eiou"),
             SIoU=(self.iou_type == "siou"),
-            WIoU=(self.iou_type == "wiou"),
-            wiou_iou_mean=self.wiou_iou_mean if self.iou_type == "wiou" else None,
-            update_wiou_mean=(self.training and self.iou_type == "wiou"),
-            wiou_alpha=self.wiou_alpha,
-            wiou_delta=self.wiou_delta,
         )
         loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
 
@@ -969,23 +930,23 @@ class YOLOv11DetectionLoss(nn.Module):
         self.hyp = _resolve_v11_hyp(hyp)
         self.label_smoothing = float(self.hyp.get("label_smoothing", 0.0))
         self.cp, self.cn = smooth_BCE(eps=self.label_smoothing)
-        self.bce = BlurredAsymmetricBCELoss(
-            pos_weight=self.hyp.get("cls_pw", 1.0),
-            rce_weight=self.hyp.get("rce_weight", 0.0),
-            neg_margin=self.hyp.get("neg_margin", 0.0),
-            neg_gamma=self.hyp.get("neg_gamma", 0.0),
-            neg_blur_tau=self.hyp.get("neg_blur_tau", 1.0),
-            neg_blur_alpha=self.hyp.get("neg_blur_alpha", 0.10),
-            blur_warmup_epochs=int(self.hyp.get("blur_warmup_epochs", 15)),
-            reduction="none",
-        ).to(device)
+        self.use_vfl = bool(self.hyp.get("use_vfl", 1.0) > 0.5)
+        self.bce = (
+            VarifocalBCELoss(
+                alpha=self.hyp.get("vfl_alpha", 0.75),
+                gamma=self.hyp.get("vfl_gamma", 1.0),
+                reduction="none",
+            )
+            if self.use_vfl
+            else nn.BCEWithLogitsLoss(reduction="none")
+        )
         self.prior_aux_loss = PhysicsPriorAuxLoss(
             fg_weight=self.hyp.get("prior_aux_fg_weight", 0.15),
             bnd_weight=self.hyp.get("prior_aux_bnd_weight", 0.15),
             anneal=bool(self.hyp.get("prior_aux_anneal", 1.0) > 0.5),
             anneal_epochs=int(self.hyp.get("prior_aux_anneal_epochs", 35)),
             min_ratio=float(self.hyp.get("prior_aux_min_ratio", 0.10)),
-            neg_blur_tau=float(self.hyp.get("prior_aux_neg_blur_tau", 0.70)),
+            tversky_alpha=float(self.hyp.get("prior_aux_tversky_alpha", 0.25)),
         )
         self.last_aux_loss: float = 0.0
         self.stride = m.stride.to(device)
@@ -1004,25 +965,18 @@ class YOLOv11DetectionLoss(nn.Module):
             beta=6.0,
             topk2=tal_topk2,
         )
-        self.bbox_loss = BboxLoss(
-            m.reg_max,
-            iou_type=iou_type,
-            wiou_alpha=self.hyp.get("wiou_alpha", 1.9),
-            wiou_delta=self.hyp.get("wiou_delta", 3.0),
-        ).to(device)
+        self.bbox_loss = BboxLoss(m.reg_max, iou_type=iou_type).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
         self.updates = 0
 
     def update(self) -> None:
-        """Advance epoch counter once per epoch for warmup-gated negative blur & aux annealing."""
+        """Advance epoch counter once per epoch for PhysicsPriorAuxLoss cosine annealing."""
         self.updates += 1
-        self.bce.update()
         self.prior_aux_loss.update()
 
     def sync_updates(self, completed_epochs: int) -> None:
         """Synchronize epoch counter when resuming from an existing epoch."""
         self.updates = max(int(completed_epochs), 0)
-        self.bce.sync_updates(completed_epochs)
         self.prior_aux_loss.sync_updates(completed_epochs)
 
     def preprocess(
@@ -1120,10 +1074,13 @@ class YOLOv11DetectionLoss(nn.Module):
                 cls_targets = target_scores * self.cp
         else:
             cls_targets = target_scores
-        loss[1] = (
-            self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask).sum()
-            / target_scores_sum
-        )
+        if isinstance(self.bce, VarifocalBCELoss):
+            loss[1] = (
+                self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask).sum()
+                / target_scores_sum
+            )
+        else:
+            loss[1] = self.bce(pred_scores, cls_targets.to(dtype)).sum() / target_scores_sum
 
         # Box & DFL/L1 loss
         if fg_mask.sum():

@@ -699,6 +699,15 @@ if __name__ == "__main__":
     os.makedirs("./results/training", exist_ok=True)
     os.makedirs(opt.save_folder, exist_ok=True)
 
+    if (
+        opt.freeze_backbone_bn
+        and not opt.resume
+        and opt.start_epoch == 0
+        and str(opt.pretrained).lower() in {"none", "false", "no", ""}
+    ):
+        opt.freeze_backbone_bn = False
+        print("===> [Warn] Training from scratch (--pretrained none): auto-disabling --freeze_backbone_bn.")
+
     now = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     metrics_md_path = f"./results/training/metrics{now}.md"
     aux_header = getattr(criterion, "loss_names", ("box", "obj", "cls"))[1].capitalize()
@@ -715,19 +724,15 @@ if __name__ == "__main__":
         f.write(f"box_weight: {opt.box_weight}\n")
         f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
         f.write(
-            f"cls_weight: {opt.cls_weight} | cls_pw: {opt.cls_pw} | "
-            f"label_smoothing: {opt.label_smoothing} | rce_weight: {opt.rce_weight}\n"
-        )
-        f.write(
-            f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "
-            f"neg_blur_tau: {opt.neg_blur_tau} (alpha={opt.neg_blur_alpha}, warmup={opt.blur_warmup_epochs})\n"
+            f"cls_weight: {opt.cls_weight} | label_smoothing: {opt.label_smoothing} | "
+            f"vfl: {opt.use_vfl} (alpha={opt.vfl_alpha}, gamma={opt.vfl_gamma})\n"
         )
         f.write(
             f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
             f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | "
             f"aux_fg={opt.prior_aux_fg_weight} | aux_bnd={opt.prior_aux_bnd_weight} "
             f"(anneal={opt.prior_aux_anneal}@{opt.prior_aux_anneal_epochs}ep->{opt.prior_aux_min_ratio}, "
-            f"aux_blur_tau={opt.prior_aux_neg_blur_tau})\n"
+            f"tversky_alpha={opt.prior_aux_tversky_alpha})\n"
         )
         f.write(
             f"staged_finetune: freeze_epochs={opt.freeze_epochs} (freeze_bb_bn={opt.freeze_backbone_bn}, "
@@ -765,15 +770,6 @@ if __name__ == "__main__":
     else:
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
-
-    if (
-        opt.freeze_backbone_bn
-        and not opt.resume
-        and opt.start_epoch == 0
-        and str(opt.pretrained).lower() in {"none", "false", "no", ""}
-    ):
-        opt.freeze_backbone_bn = False
-        print("===> [Warn] Training from scratch (--pretrained none): auto-disabling --freeze_backbone_bn.")
 
     backbone_frozen = False
     if opt.freeze_epochs > 0 and start_epoch < opt.freeze_epochs:

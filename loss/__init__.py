@@ -5,9 +5,9 @@ Unified exports for YOLOv5, YOLOv11, and YOLOv26 detection losses & utilities.
 
 from loss.loss_utils import (
     BCEBlurWithLogitsLoss,
-    BlurredAsymmetricBCELoss,
     FocalLoss,
     QFocalLoss,
+    VarifocalBCELoss,
     bbox_iou,
     smooth_BCE,
 )
@@ -52,5 +52,5 @@ __all__ = [
     "FocalLoss",
     "QFocalLoss",
     "BCEBlurWithLogitsLoss",
-    "BlurredAsymmetricBCELoss",
+    "VarifocalBCELoss",
 ]
