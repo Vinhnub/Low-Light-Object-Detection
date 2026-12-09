@@ -69,8 +69,7 @@ from net import (  # noqa: E402
     load_yolo_checkpoint,
     non_max_suppression,
 )
-from net.Yolov5.utils import scale_boxes  # noqa: E402
-from net.Yolov11.utils import _register_ultralytics_unpickle_aliases  # noqa: E402
+from net.Yolov11.utils import _register_ultralytics_unpickle_aliases, scale_boxes  # noqa: E402
 
 
 # Semantic annotations for standard 25-layer YOLOv5 (v6.0 / v7.0)
@@ -100,6 +99,34 @@ YOLOV5_LAYER_META: Dict[int, Tuple[str, str]] = {
     22: ("PAN_Neck", "L22_PAN_Concat_P5"),
     23: ("PAN_HeadIn", "L23_NeckOut_N5_P5_32"),
     24: ("Head", "L24_Detect_P3_P4_P5"),
+}
+
+# Semantic annotations for standard 24-layer YOLOv11 (`model.0..23`)
+YOLOV11_LAYER_META: Dict[int, Tuple[str, str]] = {
+    0: ("Backbone", "L00_Stem_Conv3x3_P1_2"),
+    1: ("Backbone", "L01_Conv3x3_P2_4"),
+    2: ("Backbone", "L02_C3k2_P2_4"),
+    3: ("Backbone", "L03_Conv3x3_P3_8"),
+    4: ("Backbone", "L04_C3k2_P3_8_SkipP3"),
+    5: ("Backbone", "L05_Conv3x3_P4_16"),
+    6: ("Backbone", "L06_C3k2_P4_16_SkipP4"),
+    7: ("Backbone", "L07_Conv3x3_P5_32"),
+    8: ("Backbone", "L08_C3k2_P5_32"),
+    9: ("Backbone", "L09_SPPF_P5_32"),
+    10: ("Backbone", "L10_C2PSA_P5_32_SkipP5"),
+    11: ("FPN_Neck", "L11_FPN_Upsample_P5"),
+    12: ("FPN_Neck", "L12_FPN_Concat_P4"),
+    13: ("FPN_Neck", "L13_FPN_C3k2_P4"),
+    14: ("FPN_Neck", "L14_FPN_Upsample_P4"),
+    15: ("FPN_Neck", "L15_FPN_Concat_P3"),
+    16: ("PAN_HeadIn", "L16_NeckOut_N3_P3_8"),
+    17: ("PAN_Neck", "L17_PAN_Down_N3"),
+    18: ("PAN_Neck", "L18_PAN_Concat_P4"),
+    19: ("PAN_HeadIn", "L19_NeckOut_N4_P4_16"),
+    20: ("PAN_Neck", "L20_PAN_Down_N4"),
+    21: ("PAN_Neck", "L21_PAN_Concat_P5"),
+    22: ("PAN_HeadIn", "L22_NeckOut_N5_P5_32"),
+    23: ("Head", "L23_Detect_P3_P4_P5"),
 }
 
 COLORMAP_TABLE: Dict[str, int] = {
@@ -273,9 +300,12 @@ def parse_args() -> argparse.Namespace:
 # ==================================================================================================
 
 def resolve_device(device_arg: str) -> torch.device:
-    if device_arg.lower() == "auto":
+    dev = device_arg.strip()
+    if dev.lower() == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device_arg)
+    if dev.isdigit():
+        return torch.device(f"cuda:{dev}")
+    return torch.device(dev)
 
 
 def resolve_class_names(classes_arg: str, nc: int) -> List[str]:
@@ -318,15 +348,15 @@ def detect_is_modular_ckpt(ckpt_meta: Any) -> bool:
     return False
 
 
-def load_trained_yolov5(
+def load_trained_model(
     weights_path: str,
     model_override: str = "",
     cfg_override: str = "",
     nc_override: Optional[int] = None,
     modular_override: Optional[bool] = None,
     device: torch.device = torch.device("cpu"),
-) -> Tuple[nn.Module, str, int, Dict[str, Any]]:
-    """Build YOLOv5 architecture matching the checkpoint and load trained weights."""
+) -> Tuple[nn.Module, str, str, int, Dict[str, Any]]:
+    """Build YOLOv5 or YOLOv11 architecture matching the checkpoint and load trained weights."""
     if not os.path.exists(weights_path):
         raise FileNotFoundError(f"Weights file not found: {weights_path}")
 
@@ -334,11 +364,12 @@ def load_trained_yolov5(
     ckpt_meta = torch.load(weights_path, map_location="cpu", weights_only=False)
 
     model_name = model_override.strip().lower() if model_override.strip() else (
-        infer_model_from_checkpoint(ckpt_meta, fallback_path=weights_path) or "yolov5s"
+        infer_model_from_checkpoint(ckpt_meta, fallback_path=weights_path) or "yolov11s"
     )
-    if get_model_family(model_name) != "yolov5":
+    family = get_model_family(model_name)
+    if family not in {"yolov5", "yolov11"}:
         raise ValueError(
-            f"This tool visualizes YOLOv5 architectures, but checkpoint/model resolved to '{model_name}'."
+            f"Unsupported model family '{family}' for '{model_name}' (supported: yolov5, yolov11)."
         )
 
     nc = nc_override
@@ -354,12 +385,23 @@ def load_trained_yolov5(
     is_modular = detect_is_modular_ckpt(ckpt_meta) if modular_override is None else bool(modular_override)
     cfg_path = cfg_override if (cfg_override and os.path.exists(cfg_override)) else None
 
+    prior_cfg: Optional[Dict[str, Any]] = None
+    if family == "yolov11" and isinstance(ckpt_meta, dict):
+        if isinstance(ckpt_meta.get("prior_cfg"), dict):
+            prior_cfg = dict(ckpt_meta["prior_cfg"])
+        elif isinstance(ckpt_meta.get("state_dict"), dict):
+            if not any(k.startswith("physics_adapter.") for k in ckpt_meta["state_dict"].keys()):
+                prior_cfg = {"use_physics_prior": False}
+        elif "model" in ckpt_meta:
+            prior_cfg = {"use_physics_prior": False}
+
     model = build_yolo_model(
         model_name=model_name,
         num_classes=nc,
         in_channels=3,
         cfg=cfg_path,
         modular=is_modular,
+        prior_cfg=prior_cfg if family == "yolov11" else None,
     )
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)
 
@@ -376,9 +418,10 @@ def load_trained_yolov5(
         "epoch": ckpt_meta.get("epoch", "?") if isinstance(ckpt_meta, dict) else "?",
         "is_modular": is_modular,
         "ckpt_names": ckpt_names,
+        "has_physics_adapter": getattr(model, "physics_adapter", None) is not None,
     }
     model = model.to(device).eval()
-    return model, model_name, nc, meta_info
+    return model, model_name, family, nc, meta_info
 
 
 # ==================================================================================================
@@ -480,11 +523,12 @@ def load_optional_gt(
 # 3. Forward Hook Feature Extractor
 # ==================================================================================================
 
-class YOLOv5FeatureRecorder:
-    """Registers PyTorch forward hooks across YOLOv5 layers and optional internal sub-modules."""
+class YOLOFeatureRecorder:
+    """Registers PyTorch forward hooks across YOLOv5 or YOLOv11 layers and optional internal sub-modules."""
 
-    def __init__(self, model: nn.Module, capture_sublayers: bool = False):
+    def __init__(self, model: nn.Module, family: str = "yolov5", capture_sublayers: bool = False):
         self.model = model
+        self.family = family
         self.capture_sublayers = capture_sublayers
         self.handles: List[Any] = []
         self.records: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -502,28 +546,43 @@ class YOLOv5FeatureRecorder:
                     "tensor": output.detach().float().cpu(),
                 }
             elif "Detect" in key and isinstance(output, (list, tuple)):
-                # Detect in eval mode returns (cat_preds, raw_scale_list)
-                raw_scales = output[1] if (isinstance(output, tuple) and len(output) >= 2 and isinstance(output[1], list)) else None
-                if raw_scales is not None:
+                second = output[1] if len(output) >= 2 else None
+                if isinstance(second, list):
+                    # YOLOv5 Detect returns (cat_preds, raw_scale_list)
                     self.records[key] = {
                         "key": key,
                         "stage": stage,
                         "layer_idx": layer_idx,
                         "mod_type": mod_type,
                         "is_sublayer": False,
-                        "detect_scales": [t.detach().float().cpu() for t in raw_scales],
+                        "detect_scales": [t.detach().float().cpu() for t in second],
                     }
+                elif isinstance(second, dict):
+                    # YOLOv11 Detect returns (cat_preds, {"boxes", "scores", "feats"})
+                    pred_d = second.get("one2many", second)
+                    if "scores" in pred_d and "feats" in pred_d:
+                        self.records[key] = {
+                            "key": key,
+                            "stage": stage,
+                            "layer_idx": layer_idx,
+                            "mod_type": mod_type,
+                            "is_sublayer": False,
+                            "v11_scores": pred_d["scores"].detach().float().cpu(),
+                            "v11_feats": [f.detach().float().cpu() for f in pred_d["feats"]],
+                        }
         return hook_fn
 
     def _register(self) -> None:
+        meta_tbl = YOLOV11_LAYER_META if self.family == "yolov11" else YOLOV5_LAYER_META
+        sub_types = {"C3", "C3k2", "C2PSA", "SPPF", "C3TR", "C3SPP", "C3Ghost", "SPP"}
         if hasattr(self.model, "model") and isinstance(self.model.model, nn.Sequential):
             for idx, mod in enumerate(self.model.model):
-                stage, label = YOLOV5_LAYER_META.get(idx, ("Layer", f"L{idx:02d}_{type(mod).__name__}"))
+                stage, label = meta_tbl.get(idx, ("Layer", f"L{idx:02d}_{type(mod).__name__}"))
                 mod_type = type(mod).__name__
                 self.handles.append(
                     mod.register_forward_hook(self._make_hook(label, stage, idx, mod_type, False))
                 )
-                if self.capture_sublayers and mod_type in {"C3", "SPPF", "C3TR", "C3SPP", "C3Ghost", "SPP"}:
+                if self.capture_sublayers and mod_type in sub_types:
                     for sub_name, sub_mod in mod.named_children():
                         sub_key = f"{label}.{sub_name}"
                         self.handles.append(
@@ -532,31 +591,53 @@ class YOLOv5FeatureRecorder:
                             )
                         )
         else:
-            # Modular YOLOv5 (`backbone`, `neck`, `head`)
             modular_points: List[Tuple[str, str, int, nn.Module]] = []
-            if hasattr(self.model, "backbone"):
-                bb = self.model.backbone
-                modular_points.extend([
-                    ("Backbone", "L00_Stem_P1_2", 0, bb.stem),
-                    ("Backbone", "L02_Stage1_P2_4", 2, bb.stage1),
-                    ("Backbone", "L04_Stage2_P3_8", 4, bb.stage2),
-                    ("Backbone", "L06_Stage3_P4_16", 6, bb.stage3),
-                    ("Backbone", "L09_Stage4_SPPF_P5_32", 9, bb.stage4),
-                ])
-            if hasattr(self.model, "neck"):
-                nk = self.model.neck
-                modular_points.extend([
-                    ("FPN_Neck", "L10_FPN_ReduceP5", 10, nk.reduce_p5),
-                    ("FPN_Neck", "L13_FPN_C3_P4", 13, nk.c3_p4),
-                    ("FPN_Neck", "L14_FPN_ReduceP4", 14, nk.reduce_p4),
-                    ("PAN_HeadIn", "L17_NeckOut_N3_P3_8", 17, nk.c3_p3),
-                    ("PAN_Neck", "L18_PAN_DownP3", 18, nk.down_p3),
-                    ("PAN_HeadIn", "L20_NeckOut_N4_P4_16", 20, nk.c3_n4),
-                    ("PAN_Neck", "L21_PAN_DownP4", 21, nk.down_p4),
-                    ("PAN_HeadIn", "L23_NeckOut_N5_P5_32", 23, nk.c3_n5),
-                ])
-            if hasattr(self.model, "head"):
-                modular_points.append(("Head", "L24_Detect_P3_P4_P5", 24, self.model.head))
+            if self.family == "yolov11":
+                if hasattr(self.model, "backbone"):
+                    bb = self.model.backbone
+                    modular_points.extend([
+                        ("Backbone", "L00_Stem_P1_2", 0, bb.stem),
+                        ("Backbone", "L02_Stage1_P2_4", 2, bb.stage1),
+                        ("Backbone", "L04_Stage2_P3_8", 4, bb.stage2),
+                        ("Backbone", "L06_Stage3_P4_16", 6, bb.stage3),
+                        ("Backbone", "L10_Stage4_C2PSA_P5_32", 10, bb.stage4),
+                    ])
+                if hasattr(self.model, "neck"):
+                    nk = self.model.neck
+                    modular_points.extend([
+                        ("FPN_Neck", "L13_FPN_C3k2_P4", 13, nk.c3k2_p4),
+                        ("PAN_HeadIn", "L16_NeckOut_N3_P3_8", 16, nk.c3k2_p3),
+                        ("PAN_Neck", "L17_PAN_DownP3", 17, nk.down_p3),
+                        ("PAN_HeadIn", "L19_NeckOut_N4_P4_16", 19, nk.c3k2_n4),
+                        ("PAN_Neck", "L20_PAN_DownP4", 20, nk.down_p4),
+                        ("PAN_HeadIn", "L22_NeckOut_N5_P5_32", 22, nk.c3k2_n5),
+                    ])
+                if hasattr(self.model, "head"):
+                    modular_points.append(("Head", "L23_Detect_P3_P4_P5", 23, self.model.head))
+            else:
+                if hasattr(self.model, "backbone"):
+                    bb = self.model.backbone
+                    modular_points.extend([
+                        ("Backbone", "L00_Stem_P1_2", 0, bb.stem),
+                        ("Backbone", "L02_Stage1_P2_4", 2, bb.stage1),
+                        ("Backbone", "L04_Stage2_P3_8", 4, bb.stage2),
+                        ("Backbone", "L06_Stage3_P4_16", 6, bb.stage3),
+                        ("Backbone", "L09_Stage4_SPPF_P5_32", 9, bb.stage4),
+                    ])
+                if hasattr(self.model, "neck"):
+                    nk = self.model.neck
+                    modular_points.extend([
+                        ("FPN_Neck", "L10_FPN_ReduceP5", 10, nk.reduce_p5),
+                        ("FPN_Neck", "L13_FPN_C3_P4", 13, nk.c3_p4),
+                        ("FPN_Neck", "L14_FPN_ReduceP4", 14, nk.reduce_p4),
+                        ("PAN_HeadIn", "L17_NeckOut_N3_P3_8", 17, nk.c3_p3),
+                        ("PAN_Neck", "L18_PAN_DownP3", 18, nk.down_p3),
+                        ("PAN_HeadIn", "L20_NeckOut_N4_P4_16", 20, nk.c3_n4),
+                        ("PAN_Neck", "L21_PAN_DownP4", 21, nk.down_p4),
+                        ("PAN_HeadIn", "L23_NeckOut_N5_P5_32", 23, nk.c3_n5),
+                    ])
+                if hasattr(self.model, "head"):
+                    modular_points.append(("Head", "L24_Detect_P3_P4_P5", 24, self.model.head))
 
             for stage, label, idx, mod in modular_points:
                 self.handles.append(
@@ -788,6 +869,46 @@ def compute_detect_heatmaps(detect_scales: List[torch.Tensor]) -> List[Dict[str,
     return results
 
 
+def compute_detect_heatmaps_v11(
+    v11_scores: torch.Tensor,
+    v11_feats: List[torch.Tensor],
+    class_names: List[str],
+) -> List[Dict[str, Any]]:
+    """
+    Decode anchor-free YOLOv11 Detect class scores `(1, nc, sum(Hi*Wi))` into per-scale
+    max class confidence, top activated class maps, and foreground heatmaps.
+    """
+    results: List[Dict[str, Any]] = []
+    scale_names = ["P3/8 (Small)", "P4/16 (Medium)", "P5/32 (Large)"]
+    probs_all = v11_scores[0].sigmoid()  # (nc, N_total)
+    nc = probs_all.shape[0]
+    offset = 0
+    for idx, feat in enumerate(v11_feats):
+        h_f, w_f = int(feat.shape[2]), int(feat.shape[3])
+        n_cells = h_f * w_f
+        cls_probs = probs_all[:, offset : offset + n_cells].reshape(nc, h_f, w_f).numpy()
+        offset += n_cells
+
+        max_conf = cls_probs.max(axis=0)  # (H_f, W_f)
+        cls_peak = cls_probs.reshape(nc, -1).max(axis=1)
+        top_ids = np.argsort(-cls_peak)[:3]
+        top_cls_maps = cls_probs[top_ids]  # (min(3, nc), H_f, W_f)
+        top_labels = [
+            f"{class_names[cid] if cid < len(class_names) else cid} ({cls_peak[cid]:.2f})"
+            for cid in top_ids
+        ]
+        results.append({
+            "name": scale_names[idx] if idx < len(scale_names) else f"Scale_{idx}",
+            "shape": (nc, h_f, w_f),
+            "obj_max": max_conf,
+            "joint_max": cls_probs.mean(axis=0),
+            "obj_anchors": top_cls_maps,
+            "sub_labels": top_labels,
+            "anchor_free": True,
+        })
+    return results
+
+
 # ==================================================================================================
 # 5. Composite Visualizers
 # ==================================================================================================
@@ -826,6 +947,7 @@ def save_network_overview(
     epoch: Any,
     img_name: str,
     n_preds: int,
+    family: str = "yolov5",
 ) -> None:
     """Create `00_network_overview.png` summarizing all key stages from input to Detect head."""
     cmap_id = COLORMAP_TABLE[args.colormap]
@@ -841,7 +963,7 @@ def save_network_overview(
         ),
         make_labeled_tile(
             resize_to_panel(pred_bgr, pw),
-            f"YOLOv5 Predictions ({n_preds})",
+            f"Predictions ({n_preds})",
             f"{model_name} (epoch={epoch}) | conf>={args.conf_thres:.2f}",
             accent_bgr=(50, 230, 100),
         ),
@@ -857,10 +979,16 @@ def save_network_overview(
         )
 
     # Pick representative milestones across Backbone -> FPN -> PAN -> Head so grid forms a full 4x4 layout
-    if gt_bgr is not None:
-        key_indices = {0, 2, 4, 6, 8, 9, 13, 17, 20, 23}
+    if family == "yolov11":
+        if gt_bgr is not None:
+            key_indices = {0, 2, 4, 6, 8, 10, 13, 16, 19, 22}
+        else:
+            key_indices = {0, 2, 4, 6, 8, 9, 10, 13, 16, 19, 22}
     else:
-        key_indices = {0, 2, 4, 6, 8, 9, 10, 13, 17, 20, 23}
+        if gt_bgr is not None:
+            key_indices = {0, 2, 4, 6, 8, 9, 13, 17, 20, 23}
+        else:
+            key_indices = {0, 2, 4, 6, 8, 9, 10, 13, 17, 20, 23}
     stage_colors = {
         "Backbone": (255, 170, 50),
         "FPN_Neck": (255, 110, 210),
@@ -907,10 +1035,11 @@ def save_network_overview(
             clip_percentile=100.0,
             fixed_range=(0.0, 1.0),
         )
+        det_prefix = "Detect Cls Map" if d.get("anchor_free") else "Detect Obj Map"
         tiles.append(
             make_labeled_tile(
                 overlay,
-                f"Detect Obj Map: {d['name']}",
+                f"{det_prefix}: {d['name']}",
                 f"max_p={d['obj_max'].max():.3f} | mean_p={d['obj_max'].mean():.3f}",
                 accent_bgr=(60, 90, 255),
             )
@@ -919,7 +1048,7 @@ def save_network_overview(
     grid = assemble_grid(
         tiles,
         ncols=4,
-        banner_title=f"YOLOv5 Feature Flow Overview - {img_name}",
+        banner_title=f"{family.upper()} Feature Flow Overview - {img_name}",
         banner_sub=f"Weights: {Path(args.weights).name} ({model_name}, ep={epoch}) | Colormap: {args.colormap} | L2 Energy Maps",
         colormap_id=cmap_id,
     )
@@ -935,18 +1064,26 @@ def save_backbone_vs_neck_scales(
     crop_box: Tuple[int, int, int, int],
     args: argparse.Namespace,
     img_name: str,
+    family: str = "yolov5",
 ) -> None:
-    """Compare Backbone vs Neck vs Detect Objectness vs Detect Class*Obj at P3/8, P4/16, P5/32."""
+    """Compare Backbone vs Neck vs Detect head maps at P3/8, P4/16, P5/32."""
     cmap_id = COLORMAP_TABLE[args.colormap]
     pw = args.panel_width
     base_tile_img = resize_to_panel(display_bgr, pw)
 
     by_idx = {r["layer_idx"]: r for r in records.values() if not r["is_sublayer"] and "tensor" in r}
-    scale_pairs = [
-        ("P3/8 (Small)", 4, 17, 0),
-        ("P4/16 (Medium)", 6, 20, 1),
-        ("P5/32 (Large)", 9, 23, 2),
-    ]
+    if family == "yolov11":
+        scale_pairs = [
+            ("P3/8 (Small)", 4, 16, 0),
+            ("P4/16 (Medium)", 6, 19, 1),
+            ("P5/32 (Large)", 10, 22, 2),
+        ]
+    else:
+        scale_pairs = [
+            ("P3/8 (Small)", 4, 17, 0),
+            ("P4/16 (Medium)", 6, 20, 1),
+            ("P5/32 (Large)", 9, 23, 2),
+        ]
 
     tiles: List[np.ndarray] = []
     for scale_label, bb_idx, nk_idx, det_idx in scale_pairs:
@@ -984,19 +1121,20 @@ def save_backbone_vs_neck_scales(
                 base_tile_img, d["joint_max"], imgsz, crop_box, cmap_id,
                 alpha=args.alpha, clip_percentile=100.0, fixed_range=(0.0, 1.0),
             )
+            is_af = bool(d.get("anchor_free", False))
             tiles.append(
                 make_labeled_tile(
                     obj_ov,
-                    f"{scale_label} - Detect Objectness",
-                    f"max_obj={d['obj_max'].max():.3f} | mean={d['obj_max'].mean():.3f}",
+                    f"{scale_label} - {'Detect Max Cls' if is_af else 'Detect Objectness'}",
+                    f"{'max_cls' if is_af else 'max_obj'}={d['obj_max'].max():.3f} | mean={d['obj_max'].mean():.3f}",
                     accent_bgr=(60, 110, 255),
                 )
             )
             tiles.append(
                 make_labeled_tile(
                     jnt_ov,
-                    f"{scale_label} - Detect Obj*Class",
-                    f"max_score={d['joint_max'].max():.3f} | mean={d['joint_max'].mean():.3f}",
+                    f"{scale_label} - {'Detect Mean Cls' if is_af else 'Detect Obj*Class'}",
+                    f"{'max_mean' if is_af else 'max_score'}={d['joint_max'].max():.3f} | mean={d['joint_max'].mean():.3f}",
                     accent_bgr=(255, 80, 180),
                 )
             )
@@ -1019,8 +1157,9 @@ def save_all_layers_progression(
     crop_box: Tuple[int, int, int, int],
     args: argparse.Namespace,
     img_name: str,
+    family: str = "yolov5",
 ) -> None:
-    """Render every single layer L00..L23 in order so the user sees the full network progression."""
+    """Render every single layer L00..L23/L22 in order so the user sees the full network progression."""
     cmap_id = COLORMAP_TABLE[args.colormap]
     pw = max(240, min(320, args.panel_width))
     base_tile_img = resize_to_panel(display_bgr, pw)
@@ -1033,10 +1172,12 @@ def save_all_layers_progression(
     }
 
     tiles: List[np.ndarray] = []
+    max_idx = 0
     for rec in records.values():
         if rec["is_sublayer"] or "tensor" not in rec:
             continue
         t = rec["tensor"]
+        max_idx = max(max_idx, int(rec["layer_idx"]))
         maps = feature_to_spatial_maps(t)
         stats = compute_tensor_stats(t)
         overlay, _ = render_heatmap_overlay(
@@ -1056,7 +1197,7 @@ def save_all_layers_progression(
     grid = assemble_grid(
         tiles,
         ncols=6,
-        banner_title=f"Full YOLOv5 Layer-by-Layer Progression (L00 -> L23) - {img_name}",
+        banner_title=f"Full {family.upper()} Layer-by-Layer Progression (L00 -> L{max_idx:02d}) - {img_name}",
         banner_sub="Orange: Backbone | Pink: FPN Top-Down | Cyan: PAN Bottom-Up | Green: PAN Outputs to Detect",
         colormap_id=cmap_id,
     )
@@ -1072,26 +1213,35 @@ def save_detect_head_details(
     args: argparse.Namespace,
     img_name: str,
 ) -> None:
-    """Visualize anchor-level and combined heatmaps inside the Detect head across P3/P4/P5."""
+    """Visualize anchor-level / top-class and combined heatmaps inside the Detect head across P3/P4/P5."""
     if not detect_info:
         return
     cmap_id = COLORMAP_TABLE[args.colormap]
     pw = max(280, min(360, args.panel_width))
     base_tile_img = resize_to_panel(display_bgr, pw)
+    any_af = any(bool(d.get("anchor_free", False)) for d in detect_info)
 
     tiles: List[np.ndarray] = []
     for d in detect_info:
+        is_af = bool(d.get("anchor_free", False))
         na = d["obj_anchors"].shape[0]
+        sub_labels = d.get("sub_labels", [])
         for a in range(min(3, na)):
             ov, _ = render_heatmap_overlay(
                 base_tile_img, d["obj_anchors"][a], imgsz, crop_box, cmap_id,
                 alpha=args.alpha, clip_percentile=100.0, fixed_range=(0.0, 1.0),
             )
+            if is_af and a < len(sub_labels):
+                sub_title = f"{d['name']} - {sub_labels[a]}"
+                sub_desc = f"top-{a+1} cls map | max={d['obj_anchors'][a].max():.3f}"
+            else:
+                sub_title = f"{d['name']} - Anchor {a}"
+                sub_desc = f"max_obj={d['obj_anchors'][a].max():.3f}"
             tiles.append(
                 make_labeled_tile(
                     ov,
-                    f"{d['name']} - Anchor {a}",
-                    f"max_obj={d['obj_anchors'][a].max():.3f}",
+                    sub_title,
+                    sub_desc,
                     accent_bgr=(70, 150, 255),
                 )
             )
@@ -1102,7 +1252,7 @@ def save_detect_head_details(
         tiles.append(
             make_labeled_tile(
                 ov_max,
-                f"{d['name']} - Max Objectness",
+                f"{d['name']} - {'Max Class Conf' if is_af else 'Max Objectness'}",
                 f"max={d['obj_max'].max():.3f} | mean={d['obj_max'].mean():.3f}",
                 accent_bgr=(60, 230, 120),
             )
@@ -1114,17 +1264,27 @@ def save_detect_head_details(
         tiles.append(
             make_labeled_tile(
                 ov_jnt,
-                f"{d['name']} - Max Obj*Class",
+                f"{d['name']} - {'Mean Class Conf' if is_af else 'Max Obj*Class'}",
                 f"max_score={d['joint_max'].max():.3f} | mean={d['joint_max'].mean():.3f}",
                 accent_bgr=(255, 80, 180),
             )
         )
 
+    banner_t = (
+        f"Detect Head Scale & Top-Class Breakdown - {img_name}"
+        if any_af
+        else f"Detect Head Anchor & Scale Breakdown - {img_name}"
+    )
+    banner_s = (
+        "Rows 1-3: P3/8, P4/16, P5/32 | Cols: Top-3 Activated Classes, Max Class Conf, Mean Class Conf (Range [0, 1])"
+        if any_af
+        else "Rows 1-3: P3/8, P4/16, P5/32 | Cols: Anchor 0-2, Max Objectness, Max Obj*Class (Range [0, 1])"
+    )
     grid = assemble_grid(
         tiles,
         ncols=5,
-        banner_title=f"Detect Head Anchor & Scale Breakdown - {img_name}",
-        banner_sub="Rows 1-3: P3/8, P4/16, P5/32 | Cols: Anchor 0-2, Max Objectness, Max Obj*Class (Range [0, 1])",
+        banner_title=banner_t,
+        banner_sub=banner_s,
         colormap_id=cmap_id,
     )
     cv2.imwrite(save_path, grid)
@@ -1305,10 +1465,10 @@ def main() -> None:
     device = resolve_device(args.device)
 
     print("=" * 72)
-    print("YOLOv5 FEATURE VISUALIZATION TOOL")
+    print("YOLO FEATURE VISUALIZATION TOOL (YOLOv5 & YOLOv11)")
     print("=" * 72)
 
-    model, model_name, nc, meta_info = load_trained_yolov5(
+    model, model_name, family, nc, meta_info = load_trained_model(
         weights_path=args.weights,
         model_override=args.model,
         cfg_override=args.cfg,
@@ -1331,14 +1491,17 @@ def main() -> None:
     out_root = Path(args.output)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    print(f"Weights    : {args.weights} ({model_name}, epoch={meta_info['epoch']}, modular={meta_info['is_modular']})")
+    print(
+        f"Weights    : {args.weights} ({model_name}, family={family}, epoch={meta_info['epoch']}, "
+        f"modular={meta_info['is_modular']}, physics_prior={meta_info['has_physics_adapter']})"
+    )
     print(f"Device     : {device}")
     print(f"Classes    : {len(class_names)} {class_names[:6]}{'...' if len(class_names) > 6 else ''}")
     print(f"Images     : {len(img_paths)} file(s)")
     print(f"Output Dir : {out_root.resolve()}")
     print("-" * 72)
 
-    recorder = YOLOv5FeatureRecorder(model, capture_sublayers=args.sublayers)
+    recorder = YOLOFeatureRecorder(model, family=family, capture_sublayers=args.sublayers)
     stride = int(max(model.stride).item()) if hasattr(model, "stride") else 32
 
     try:
@@ -1362,6 +1525,7 @@ def main() -> None:
                 conf_thres=args.conf_thres,
                 iou_thres=args.iou_thres,
                 max_det=300,
+                end2end=getattr(model, "end2end", False),
             )[0]
 
             pred_np = np.zeros((0, 6), dtype=np.float32)
@@ -1376,8 +1540,18 @@ def main() -> None:
             gt_np = load_optional_gt(img_path, (h0, w0), class_names)
             gt_bgr = draw_detections_on_img(display_bgr, gt_np, class_names, show_conf=False) if len(gt_np) else None
 
-            detect_rec = next((r for r in recorder.records.values() if "detect_scales" in r), None)
-            detect_info = compute_detect_heatmaps(detect_rec["detect_scales"]) if detect_rec else []
+            detect_rec = next(
+                (r for r in recorder.records.values() if "detect_scales" in r or "v11_scores" in r),
+                None,
+            )
+            if detect_rec and "detect_scales" in detect_rec:
+                detect_info = compute_detect_heatmaps(detect_rec["detect_scales"])
+            elif detect_rec and "v11_scores" in detect_rec:
+                detect_info = compute_detect_heatmaps_v11(
+                    detect_rec["v11_scores"], detect_rec["v11_feats"], class_names
+                )
+            else:
+                detect_info = []
 
             img_stem = Path(img_path).stem
             run_dir = out_root / f"{model_name}_{ckpt_stem}_{img_stem}"
@@ -1387,16 +1561,19 @@ def main() -> None:
                 str(run_dir / "00_network_overview.png"),
                 display_bgr, pred_bgr, gt_bgr, recorder.records, detect_info,
                 args.imgsz, crop_box, args, model_name, meta_info["epoch"], Path(img_path).name, len(pred_np),
+                family=family,
             )
             save_backbone_vs_neck_scales(
                 str(run_dir / "01_backbone_vs_neck_scales.png"),
                 display_bgr, recorder.records, detect_info,
                 args.imgsz, crop_box, args, Path(img_path).name,
+                family=family,
             )
             save_all_layers_progression(
                 str(run_dir / "02_all_layers_progression.png"),
                 display_bgr, recorder.records,
                 args.imgsz, crop_box, args, Path(img_path).name,
+                family=family,
             )
             save_detect_head_details(
                 str(run_dir / "03_detect_head_details.png"),
