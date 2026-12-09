@@ -14,6 +14,7 @@ import torch.nn as nn
 from net import Yolov5, Yolov11, Yolov26
 from net.Yolov11.utils import (
     ModelEMA,
+    PretrainedWeightAnchor,
     de_parallel,
     non_max_suppression,
     smart_optimizer,
@@ -182,6 +183,7 @@ __all__ = [
     "build_yolo_model",
     "load_yolo_checkpoint",
     "ModelEMA",
+    "PretrainedWeightAnchor",
     "de_parallel",
     "smart_optimizer",
     "non_max_suppression",

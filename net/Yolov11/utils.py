@@ -74,6 +74,54 @@ class ModelEMA:
                 torch._foreach_add_(self._ema_fp, self._mod_fp, alpha=1.0 - d)
 
 
+class PretrainedWeightAnchor:
+    """
+    Decoupled L2-SP Starting-Point Regularization (Li et al., ICML 2018) for fine-tuning
+    COCO-pretrained YOLO backbones/necks on small low-light datasets (e.g., ExDark 3,000 imgs).
+
+    Gently anchors pretrained Conv/Linear weights (`tier in {'backbone', 'neck_head'}`, `ndim >= 2`)
+    toward their COCO initialization `theta_0` after each optimizer step:
+        theta <- theta + (lr * l2sp_weight) * (theta_0 - theta)
+    Preventing late-epoch memorization & mAP@0.75 drift without blocking low-light adaptation.
+    Zero autograd overhead, zero extra FLOPs, zero inference cost.
+    """
+
+    def __init__(self, optimizer: torch.optim.Optimizer, weight: float = 2.0):
+        self.weight = float(weight)
+        self._groups: List[Tuple[dict, List[torch.Tensor], List[torch.Tensor]]] = []
+        if self.weight <= 0.0:
+            return
+        for pg in optimizer.param_groups:
+            if pg.get("tier") not in {"backbone", "neck_head"}:
+                continue
+            params = [p for p in pg["params"] if p.ndim >= 2]
+            if not params:
+                continue
+            anchors = [p.detach().clone() for p in params]
+            self._groups.append((pg, params, anchors))
+
+    @property
+    def num_anchored_tensors(self) -> int:
+        return sum(len(ps) for _, ps, _ in self._groups)
+
+    @torch.no_grad()
+    def step(self) -> None:
+        if self.weight <= 0.0 or not self._groups:
+            return
+        for pg, params, anchors in self._groups:
+            alpha = min(float(pg["lr"]) * self.weight, 0.1)
+            if alpha <= 0.0:
+                continue
+            active_p = []
+            active_a = []
+            for p, a in zip(params, anchors):
+                if p.requires_grad:
+                    active_p.append(p)
+                    active_a.append(a)
+            if active_p:
+                torch._foreach_lerp_(active_p, active_a, alpha)
+
+
 def smart_optimizer(
     model: nn.Module,
     name: str = "Adam",

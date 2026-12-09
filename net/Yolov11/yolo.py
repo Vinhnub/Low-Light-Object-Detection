@@ -812,6 +812,8 @@ def _resolve_prior_cfg(
         "use_bg_gate": True,
         "use_boundary": True,
         "side_base": default_side_base,
+        "prior_dropout": 0.15,
+        "prior_droppath": 0.10,
     }
     if prior_cfg:
         for k in ("use_physics_prior", "use_illum", "use_edge", "use_bg_gate", "use_boundary"):
@@ -819,6 +821,10 @@ def _resolve_prior_cfg(
                 cfg[k] = bool(prior_cfg[k])
         if prior_cfg.get("side_base") is not None:
             cfg["side_base"] = int(prior_cfg["side_base"])
+        if prior_cfg.get("prior_dropout") is not None:
+            cfg["prior_dropout"] = float(prior_cfg["prior_dropout"])
+        if prior_cfg.get("prior_droppath") is not None:
+            cfg["prior_droppath"] = float(prior_cfg["prior_droppath"])
     if not (cfg["use_illum"] or cfg["use_edge"] or cfg["use_bg_gate"] or cfg["use_boundary"]):
         cfg["use_physics_prior"] = False
     return cfg
@@ -938,6 +944,8 @@ class DetectionModel(BaseModel):
                     use_edge=resolved_prior["use_edge"],
                     use_bg_gate=resolved_prior["use_bg_gate"],
                     use_boundary=resolved_prior["use_boundary"],
+                    prior_dropout=resolved_prior["prior_dropout"],
+                    prior_droppath=resolved_prior["prior_droppath"],
                 )
         else:
             self.stride = torch.tensor([32.0])
@@ -1260,6 +1268,8 @@ class YOLOv11(nn.Module):
                 use_edge=resolved_prior["use_edge"],
                 use_bg_gate=resolved_prior["use_bg_gate"],
                 use_boundary=resolved_prior["use_boundary"],
+                prior_dropout=resolved_prior["prior_dropout"],
+                prior_droppath=resolved_prior["prior_droppath"],
             )
             if resolved_prior["use_physics_prior"]
             else None

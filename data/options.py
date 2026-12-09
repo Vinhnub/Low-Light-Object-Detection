@@ -150,6 +150,24 @@ def option():
         default=True,
         help="Use Model Exponential Moving Average (EMA)",
     )
+    parser.add_argument(
+        "--ema_decay",
+        type=float,
+        default=0.998,
+        help="Target EMA decay rate (default: 0.998, calibrated for ~10k steps on ExDark)",
+    )
+    parser.add_argument(
+        "--ema_tau",
+        type=float,
+        default=500.0,
+        help="EMA ramp-up time constant in optimizer steps (default: 500.0)",
+    )
+    parser.add_argument(
+        "--l2sp_weight",
+        type=float,
+        default=2.0,
+        help="Decoupled L2-SP starting-point regularization pulling pretrained COCO Conv weights gently toward theta_0 (0 disables, default: 2.0)",
+    )
 
     # 2. Scheduler & Warmup settings
     parser.add_argument("--cos_restart_cyclic", type=_str2bool, default=False)
@@ -234,6 +252,18 @@ def option():
         type=int,
         default=None,
         help="Optional base channel width for Parallel Physics-Prior side pyramid (default: auto by model scale, 32 for yolov11s)",
+    )
+    parser.add_argument(
+        "--prior_dropout",
+        type=float,
+        default=0.15,
+        help="Train-only 2D feature channel dropout inside M3 BG Gate & M4 Axial Boundary Injector (default: 0.15, 0 disables)",
+    )
+    parser.add_argument(
+        "--prior_droppath",
+        type=float,
+        default=0.10,
+        help="Train-only per-sample stochastic depth (DropPath) on M3/M4 residual injections (default: 0.10, 0 disables)",
     )
     parser.add_argument(
         "--prior_aux_fg_weight",

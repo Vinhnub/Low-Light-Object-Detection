@@ -865,6 +865,16 @@ def _make_zero_conv(c1: int, c2: int, k: int = 1) -> nn.Conv2d:
     return conv
 
 
+def _drop_path(x: torch.Tensor, drop_prob: float, training: bool) -> torch.Tensor:
+    """Per-sample stochastic depth (DropPath) on residual side-adapter injections (train-only, 0 inference cost)."""
+    if drop_prob <= 0.0 or not training:
+        return x
+    keep_prob = 1.0 - drop_prob
+    shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+    rand = x.new_empty(shape).bernoulli_(keep_prob)
+    return x * rand.div_(keep_prob)
+
+
 class RetinexIlluminationPrior(nn.Module):
     """
     Physics-driven Multi-Scale Retinex Illumination Prior (Module 1: Illumination / Ánh sáng).
@@ -1055,6 +1065,8 @@ class SemanticBGSuppressionGate(nn.Module):
         side_ch: int,
         sem_ch: int,
         gate_dim: int = 32,
+        dropout: float = 0.0,
+        drop_path: float = 0.0,
     ):
         super().__init__()
         self.proj_b = nn.Conv2d(backbone_ch, gate_dim, kernel_size=1, bias=False)
@@ -1065,6 +1077,8 @@ class SemanticBGSuppressionGate(nn.Module):
         # Initialize slightly negative so initial fg_prob starts near ~0.35 (balanced FG/BG prior)
         nn.init.constant_(self.fg_head.bias, -0.5)
 
+        self.feat_drop = nn.Dropout2d(p=float(dropout)) if float(dropout) > 0.0 else nn.Identity()
+        self.drop_path = float(drop_path)
         self.zero_scale = _make_zero_conv(side_ch + 1, backbone_ch, k=1)
         self.zero_shift = _make_zero_conv(side_ch, backbone_ch, k=1)
 
@@ -1097,11 +1111,13 @@ class SemanticBGSuppressionGate(nn.Module):
         fg_mask = torch.sigmoid(fg_logit.float()).to(dtype=backbone_feat.dtype)
 
         side_clean = side_feat.to(dtype=backbone_feat.dtype) * fg_mask
-        scale_in = torch.cat((side_clean, fg_mask), dim=1)
+        side_reg = self.feat_drop(side_clean)
+        scale_in = torch.cat((side_reg, fg_mask), dim=1)
         gamma_mod = torch.tanh(self.zero_scale(scale_in))
-        beta_mod = self.zero_shift(side_clean)
+        beta_mod = self.zero_shift(side_reg)
 
-        p_out = backbone_feat * (1.0 + gamma_mod) + beta_mod
+        delta_p = backbone_feat * gamma_mod + beta_mod
+        p_out = backbone_feat + _drop_path(delta_p, self.drop_path, self.training)
         return p_out, side_clean, fg_logit
 
 
@@ -1125,6 +1141,8 @@ class AxialBoundaryBoxInjector(nn.Module):
         side_ch: int,
         bnd_dim: int = 32,
         strip_kernel: int = 7,
+        dropout: float = 0.0,
+        drop_path: float = 0.0,
     ):
         super().__init__()
         pad = strip_kernel // 2
@@ -1149,6 +1167,8 @@ class AxialBoundaryBoxInjector(nn.Module):
         self.bnd_head = nn.Conv2d(bnd_dim, 1, kernel_size=1, bias=True)
         nn.init.constant_(self.bnd_head.bias, -1.5)
 
+        self.feat_drop = nn.Dropout2d(p=float(dropout)) if float(dropout) > 0.0 else nn.Identity()
+        self.drop_path = float(drop_path)
         self.zero_out = _make_zero_conv(bnd_dim, neck_ch, k=1)
 
     def reset_zero_convs(self) -> None:
@@ -1168,7 +1188,8 @@ class AxialBoundaryBoxInjector(nn.Module):
         )
         bnd_logit = self.bnd_head(h_axial)
         bnd_prob = torch.sigmoid(bnd_logit.float()).to(dtype=neck_feat.dtype)
-        box_feat = neck_feat + self.zero_out(h_axial * (1.0 + bnd_prob))
+        delta_box = self.zero_out(self.feat_drop(h_axial) * (1.0 + bnd_prob))
+        box_feat = neck_feat + _drop_path(delta_box, self.drop_path, self.training)
         return box_feat, bnd_logit
 
 
@@ -1200,6 +1221,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         use_edge: bool = True,
         use_bg_gate: bool = True,
         use_boundary: bool = True,
+        prior_dropout: float = 0.15,
+        prior_droppath: float = 0.10,
     ):
         super().__init__()
         self.backbone_channels = tuple(int(c) for c in backbone_channels)
@@ -1210,6 +1233,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         self.use_edge = bool(use_edge)
         self.use_bg_gate = bool(use_bg_gate)
         self.use_boundary = bool(use_boundary)
+        self.prior_dropout = float(prior_dropout)
+        self.prior_droppath = float(prior_droppath)
 
         s2 = max(16, (side_base // 8) * 8)
         s3 = max(32, ((int(side_base * 1.5) + 7) // 8) * 8)
@@ -1264,6 +1289,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
                     side_ch=s_ch,
                     sem_ch=sem_ch,
                     gate_dim=g_ch,
+                    dropout=self.prior_dropout,
+                    drop_path=self.prior_droppath,
                 )
                 for b_ch, s_ch, g_ch in zip(self.backbone_channels, self.side_channels, gate_dims)
             )
@@ -1282,6 +1309,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
                     side_ch=s_ch,
                     bnd_dim=bd,
                     strip_kernel=7,
+                    dropout=self.prior_dropout,
+                    drop_path=self.prior_droppath,
                 )
                 for n_ch, s_ch, bd in zip(self.neck_channels, self.side_channels, bnd_dims)
             )
@@ -1297,6 +1326,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
             "use_bg_gate": self.use_bg_gate,
             "use_boundary": self.use_boundary,
             "side_base": self.side_base,
+            "prior_dropout": self.prior_dropout,
+            "prior_droppath": self.prior_droppath,
         }
 
     def reset_zero_convs(self) -> None:

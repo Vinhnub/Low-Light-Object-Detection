@@ -58,6 +58,7 @@ from .common import (
 from .utils import (
     PRETRAINED_URLS,
     ModelEMA,
+    PretrainedWeightAnchor,
     bbox2dist,
     box_iou,
     clip_boxes,
@@ -189,6 +190,7 @@ __all__ = [
     "is_parallel",
     "de_parallel",
     "ModelEMA",
+    "PretrainedWeightAnchor",
     "smart_optimizer",
     "load_yolov11_checkpoint",
     "make_divisible",

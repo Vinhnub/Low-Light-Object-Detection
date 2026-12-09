@@ -32,6 +32,7 @@ from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
     ModelEMA,
+    PretrainedWeightAnchor,
     build_yolo_model,
     de_parallel,
     get_model_family,
@@ -164,6 +165,8 @@ def get_prior_cfg() -> dict:
         "use_bg_gate": bool(opt.use_bg_gate),
         "use_boundary": bool(opt.use_boundary),
         "side_base": opt.side_base,
+        "prior_dropout": float(opt.prior_dropout),
+        "prior_droppath": float(opt.prior_droppath),
     }
 
 
@@ -288,8 +291,11 @@ def train(epoch, backbone_frozen: bool = False):
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
+            prev_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
+            if l2sp_anchor is not None and scaler.get_scale() >= prev_scale:
+                l2sp_anchor.step()
         else:
             preds = model(imgs)
             loss, loss_items = criterion(preds, targets)
@@ -297,6 +303,8 @@ def train(epoch, backbone_frozen: bool = False):
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
             optimizer.step()
+            if l2sp_anchor is not None:
+                l2sp_anchor.step()
 
         if ema is not None:
             ema.update(model)
@@ -663,7 +671,22 @@ if __name__ == "__main__":
 
     criterion = init_loss()
     scaler = torch.amp.GradScaler("cuda", enabled=(opt.amp and opt.gpu_mode))
-    ema = ModelEMA(model) if opt.ema else None
+    ema = ModelEMA(model, decay=opt.ema_decay, tau=opt.ema_tau) if opt.ema else None
+    has_pretrained_coco = (
+        not opt.resume
+        and opt.start_epoch == 0
+        and str(opt.pretrained).lower() not in {"none", "false", "no", ""}
+    )
+    l2sp_anchor = (
+        PretrainedWeightAnchor(optimizer, weight=opt.l2sp_weight)
+        if (opt.l2sp_weight > 0.0 and has_pretrained_coco)
+        else None
+    )
+    if l2sp_anchor is not None:
+        print(
+            f"===> [L2-SP Anchor] Neo {l2sp_anchor.num_anchored_tensors} tensor Conv pretrained COCO "
+            f"(l2sp_weight={opt.l2sp_weight}, ema_decay={opt.ema_decay}, ema_tau={opt.ema_tau})"
+        )
     if (
         ema is not None
         and checkpoint_data is not None
@@ -729,7 +752,7 @@ if __name__ == "__main__":
         )
         f.write(
             f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | "
+            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}, drop={opt.prior_dropout}, droppath={opt.prior_droppath}) | "
             f"aux_fg={opt.prior_aux_fg_weight} | aux_bnd={opt.prior_aux_bnd_weight} "
             f"(anneal={opt.prior_aux_anneal}@{opt.prior_aux_anneal_epochs}ep->{opt.prior_aux_min_ratio}, "
             f"tversky_alpha={opt.prior_aux_tversky_alpha})\n"
@@ -737,7 +760,8 @@ if __name__ == "__main__":
         f.write(
             f"staged_finetune: freeze_epochs={opt.freeze_epochs} (freeze_bb_bn={opt.freeze_backbone_bn}, "
             f"unfreeze_warmup={opt.unfreeze_warmup_epochs}) | "
-            f"diff_lr: backbone={opt.backbone_lr_mult}x, neck={opt.neck_lr_mult}x, new={opt.new_lr_mult}x\n"
+            f"diff_lr: backbone={opt.backbone_lr_mult}x, neck={opt.neck_lr_mult}x, new={opt.new_lr_mult}x | "
+            f"l2sp={opt.l2sp_weight} | ema={opt.ema}({opt.ema_decay}@{opt.ema_tau})\n"
         )
         f.write(
             f"mosaic: {opt.mosaic} | gamma: {opt.gamma} "
