@@ -374,12 +374,25 @@ def load_yolov11_for_backbone(
     )
     cfg_path = cfg_override if (cfg_override and os.path.exists(cfg_override)) else None
 
+    prior_cfg: Optional[Dict[str, Any]] = None
+    if w_str.lower() in {"auto", "none", "false", "no"}:
+        prior_cfg = {"use_physics_prior": False}
+    elif isinstance(ckpt_meta, dict):
+        if isinstance(ckpt_meta.get("prior_cfg"), dict):
+            prior_cfg = dict(ckpt_meta["prior_cfg"])
+        elif isinstance(ckpt_meta.get("state_dict"), dict):
+            if not any(k.startswith("physics_adapter.") for k in ckpt_meta["state_dict"].keys()):
+                prior_cfg = {"use_physics_prior": False}
+        elif "model" in ckpt_meta:
+            prior_cfg = {"use_physics_prior": False}
+
     model = build_yolo_model(
         model_name=model_name,
         num_classes=nc,
         in_channels=3,
         cfg=cfg_path,
         modular=is_modular,
+        prior_cfg=prior_cfg,
     )
     if w_str.lower() not in {"none", "false", "no"}:
         load_yolo_checkpoint(model, w_str, model_name=model_name, verbose=True)
