@@ -161,6 +161,32 @@ def option():
         default=False,
         help="turn True to train with warmup",
     )
+    parser.add_argument(
+        "--freeze_epochs",
+        type=int,
+        default=25,
+        help="Staged Backbone Preservation epochs: freeze COCO backbone while YCbCr stem + Neck + Head adapt (default: 25, 0 disables)",
+    )
+
+    # 2b. YCbCr Decoupled Stem & Refined DarkFocus LLOD (`Dung-YCbCr-DarkFocus-LLOD`)
+    parser.add_argument(
+        "--use_ycbcr_stem",
+        type=_str2bool,
+        default=True,
+        help="Wrap YOLOv11 stem with zero-initialized BT.601 YCbCrDecoupledStem (+1.84K params, default: True)",
+    )
+    parser.add_argument(
+        "--use_dark_focus",
+        type=_str2bool,
+        default=True,
+        help="Enable RefinedLLODLoss (Box-Only DarkFocus L_BFG + Warmup-Gated High-Conf Missing-Label Blur BCE)",
+    )
+    parser.add_argument("--dark_lambda", type=float, default=0.25, help="Box-Only DarkFocus gain lambda (default: 0.25)")
+    parser.add_argument("--dark_gamma", type=float, default=1.50, help="Box-Only DarkFocus exponent gamma (default: 1.50)")
+    parser.add_argument("--dark_max", type=float, default=1.25, help="Maximum foreground box DarkFocus weight clip (default: 1.25)")
+    parser.add_argument("--neg_blur_tau", type=float, default=0.75, help="Background confidence threshold for missing-label blur (default: 0.75)")
+    parser.add_argument("--neg_blur_alpha", type=float, default=0.10, help="Decay sharpness for high-confidence background blur (default: 0.10)")
+    parser.add_argument("--blur_warmup_epochs", type=int, default=20, help="Epochs before activating background missing-label blur (default: 20)")
 
     # 3. Dataset paths & Selection
     parser.add_argument(
@@ -424,6 +450,12 @@ def option():
     )
     parser.add_argument("--start_gamma", type=int, default=60)
     parser.add_argument("--end_gamma", type=int, default=120)
+    parser.add_argument(
+        "--per_image_gamma",
+        type=_str2bool,
+        default=True,
+        help="Sample continuous float32 gamma independently per image on GPU instead of batch-uniform integer gamma",
+    )
 
     # 6. Gradient & Evaluation / NMS settings
     parser.add_argument(

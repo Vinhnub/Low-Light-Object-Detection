@@ -827,3 +827,98 @@ class C3TR(C3):
         super().__init__(c1, c2, n, shortcut, g, e)
         c_ = int(c2 * e)
         self.m = TransformerBlock(c_, c_, 4, n)
+
+
+class YCbCrDecoupledStem(nn.Module):
+    """
+    Zero-initialized differentiable ITU-R BT.601 YCbCr illumination-contrast & chroma-denoising
+    residual adapter wrapping `model.model[0]` (+1,840 params on YOLOv11s, 0.00e+00 diff at Epoch 0).
+    """
+
+    def __init__(self, orig_stem: nn.Module, out_channels: int):
+        super().__init__()
+        self.orig_stem = orig_stem
+        self.out_channels = int(out_channels)
+        c_half = max(8, self.out_channels // 2)
+        gn_groups = 4 if (c_half % 4 == 0) else 2
+
+        self.luma_branch = nn.Sequential(
+            nn.Conv2d(2, c_half, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(gn_groups, c_half),
+            nn.SiLU(inplace=True),
+        )
+        self.chroma_branch = nn.Sequential(
+            nn.Conv2d(2, c_half, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.Conv2d(c_half, c_half, kernel_size=3, stride=1, padding=1, groups=c_half, bias=False),
+            nn.GroupNorm(gn_groups, c_half),
+            nn.SiLU(inplace=True),
+        )
+        self.fuse_proj = nn.Conv2d(
+            c_half * 2, self.out_channels, kernel_size=1, stride=1, padding=0, bias=True
+        )
+        nn.init.zeros_(self.fuse_proj.weight)
+        nn.init.zeros_(self.fuse_proj.bias)
+
+        self.i = getattr(orig_stem, "i", 0)
+        self.f = getattr(orig_stem, "f", -1)
+        self.type = "YCbCrDecoupledStem"
+        self.np = sum(p.numel() for p in self.parameters())
+
+    def _extract_ycbcr_cues(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        x_f = x.float().clamp(0.0, 1.0)
+        r, g, b = x_f[:, 0:1], x_f[:, 1:2], x_f[:, 2:3]
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+        cr = 0.5 * r - 0.418688 * g - 0.081312 * b
+
+        y_log = torch.log1p(10.0 * y) / math.log(11.0)
+        mu = F.avg_pool2d(y, kernel_size=5, stride=1, padding=2)
+        var = (F.avg_pool2d(y * y, kernel_size=5, stride=1, padding=2) - mu * mu).clamp(min=0.0)
+        sigma_y = torch.sqrt(var + 1e-5)
+
+        luma_in = torch.cat((y_log, sigma_y), dim=1).to(dtype=x.dtype)
+        chroma_in = torch.cat((cb, cr), dim=1).to(dtype=x.dtype)
+        return luma_in, chroma_in
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        f_rgb = self.orig_stem(x)
+        luma_in, chroma_in = self._extract_ycbcr_cues(x)
+        f_luma = self.luma_branch(luma_in)
+        f_chroma = self.chroma_branch(chroma_in)
+        delta = self.fuse_proj(torch.cat((f_luma, f_chroma), dim=1))
+        return f_rgb + delta
+
+
+def attach_ycbcr_stem(model: nn.Module) -> nn.Module:
+    """Wrap `model.model[0]` with zero-initialized `YCbCrDecoupledStem` without altering COCO weights."""
+    if not hasattr(model, "model") or len(model.model) == 0:
+        raise ValueError("Expected sequential DetectionModel with `model.model[0]`.")
+    if isinstance(model.model[0], YCbCrDecoupledStem):
+        return model
+    orig_stem = model.model[0]
+    out_ch = orig_stem.conv.out_channels if hasattr(orig_stem, "conv") else 32
+    device = next(orig_stem.parameters()).device
+    model.model[0] = YCbCrDecoupledStem(orig_stem, out_channels=out_ch).to(device)
+    return model
+
+
+def set_ycbcr_backbone_freeze(raw_model: nn.Module, trainable: bool) -> None:
+    """
+    Freeze/unfreeze pretrained COCO backbone (`model.model[:11]`) while ALWAYS keeping the
+    `YCbCrDecoupledStem` adapter branches trainable during staged adaptation.
+    """
+    n_backbone = (
+        len(raw_model.yaml["backbone"])
+        if hasattr(raw_model, "yaml") and "backbone" in raw_model.yaml
+        else 11
+    )
+    for p in raw_model.model[:n_backbone].parameters():
+        p.requires_grad = trainable
+    if not trainable and isinstance(raw_model.model[0], YCbCrDecoupledStem):
+        for sub in (
+            raw_model.model[0].luma_branch,
+            raw_model.model[0].chroma_branch,
+            raw_model.model[0].fuse_proj,
+        ):
+            for p in sub.parameters():
+                p.requires_grad = True

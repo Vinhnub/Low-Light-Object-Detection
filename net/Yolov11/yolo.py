@@ -53,6 +53,8 @@ from .common import (
     Proto,
     PSABlock,
     SCDown,
+    YCbCrDecoupledStem,
+    attach_ycbcr_stem,
 )
 from .utils import (
     dist2bbox,
@@ -776,8 +778,10 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_ycbcr_stem: bool = False,
     ):
         super().__init__()
+        self.use_ycbcr_stem = bool(use_ycbcr_stem)
         if isinstance(cfg, dict):
             self.yaml = copy.deepcopy(cfg)
         elif (
@@ -846,6 +850,8 @@ class DetectionModel(BaseModel):
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        if self.use_ycbcr_stem:
+            attach_ycbcr_stem(self)
 
     @property
     def end2end(self) -> bool:

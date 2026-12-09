@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchvision.ops import roi_align
 
 from loss.loss_utils import (
     BCEBlurWithLogitsLoss,
@@ -898,6 +899,194 @@ E2EDetectLoss = YOLOv26DetectionLoss
 
 
 # ==================================================================================================
+# 4b. RefinedLLODLoss: Box-Only DarkFocus (L_BFG) + Warmup-Gated High-Conf Missing-Label Blur BCE
+# ==================================================================================================
+
+@torch.no_grad()
+def _compute_gt_dark_weights(
+    imgs: Optional[torch.Tensor],
+    gt_bboxes: torch.Tensor,
+    mask_gt: torch.Tensor,
+    img_h: float,
+    img_w: float,
+    dark_lambda: float,
+    dark_gamma: float,
+    dark_max: float,
+) -> torch.Tensor:
+    b, max_gt, _ = gt_bboxes.shape
+    device = gt_bboxes.device
+    weights = torch.ones((b, max_gt), device=device, dtype=torch.float32)
+    if imgs is None or dark_lambda <= 0.0 or max_gt == 0:
+        return weights
+    valid = mask_gt.squeeze(-1)
+    if not valid.any():
+        return weights
+
+    x_f = imgs.detach().float().clamp(0.0, 1.0)
+    luma = 0.299 * x_f[:, 0:1] + 0.587 * x_f[:, 1:2] + 0.114 * x_f[:, 2:3]
+    stride_pool = max(1, int(round(img_h / 80.0)))
+    luma_s = F.avg_pool2d(luma, kernel_size=stride_pool, stride=stride_pool)
+    spatial_scale = float(luma_s.shape[-1]) / max(float(img_w), 1.0)
+
+    b_idx, g_idx = torch.where(valid)
+    boxes_v = gt_bboxes[b_idx, g_idx].detach().float()
+    x1 = boxes_v[:, 0].clamp(0.0, img_w - 1.0)
+    y1 = boxes_v[:, 1].clamp(0.0, img_h - 1.0)
+    x2 = torch.maximum(boxes_v[:, 2].clamp(0.0, img_w), x1 + 1.0)
+    y2 = torch.maximum(boxes_v[:, 3].clamp(0.0, img_h), y1 + 1.0)
+    rois = torch.stack((b_idx.float(), x1, y1, x2, y2), dim=1)
+
+    pooled = roi_align(luma_s, rois, output_size=(2, 2), spatial_scale=spatial_scale, aligned=True)
+    box_luma = pooled.mean(dim=(1, 2, 3)).clamp(0.0, 1.0)
+    w_vals = (1.0 + dark_lambda * (1.0 - box_luma).pow(dark_gamma)).clamp(1.0, dark_max)
+    weights[b_idx, g_idx] = w_vals
+    return weights
+
+
+class RefinedLLODLoss(nn.Module):
+    """
+    Diagnostic-Driven Low-Light Detection Loss (`RefinedLLODLoss`):
+      1. Calibrated TAL soft-target BCE + Warmup-Gated High-Confidence Missing-Label Forgiveness
+         (`p > neg_blur_tau` on background after `blur_warmup_epochs`).
+      2. Gentle Box-Only DarkFocus Weighting (mean-normalized over foreground on CIoU + DFL only).
+      3. Standard clean CIoU + DFL + TAL (alpha=0.5, beta=6.0) preserving small objects.
+    """
+
+    loss_names: Tuple[str, str, str] = ("box", "dfl", "cls")
+
+    def __init__(
+        self,
+        model: nn.Module,
+        hyp: Optional[Union[Dict[str, Any], Any]] = None,
+        iou_type: str = "ciou",
+        dark_lambda: float = 0.25,
+        dark_gamma: float = 1.50,
+        dark_max: float = 1.25,
+        neg_blur_tau: float = 0.75,
+        neg_blur_alpha: float = 0.10,
+        blur_warmup_epochs: int = 20,
+    ):
+        super().__init__()
+        self.base = YOLOv11DetectionLoss(model, hyp=hyp, iou_type=iou_type)
+        self.hyp = self.base.hyp
+        self.loss_names = self.base.loss_names
+
+        if hyp is not None and not isinstance(hyp, dict):
+            dark_lambda = float(getattr(hyp, "dark_lambda", dark_lambda))
+            dark_gamma = float(getattr(hyp, "dark_gamma", dark_gamma))
+            dark_max = float(getattr(hyp, "dark_max", dark_max))
+            neg_blur_tau = float(getattr(hyp, "neg_blur_tau", neg_blur_tau))
+            neg_blur_alpha = float(getattr(hyp, "neg_blur_alpha", neg_blur_alpha))
+            blur_warmup_epochs = int(getattr(hyp, "blur_warmup_epochs", blur_warmup_epochs))
+
+        self.dark_lambda = float(dark_lambda)
+        self.dark_gamma = float(dark_gamma)
+        self.dark_max = float(dark_max)
+        self.neg_blur_tau = float(neg_blur_tau)
+        self.neg_blur_alpha = max(float(neg_blur_alpha), 1e-4)
+        self.blur_warmup_epochs = max(int(blur_warmup_epochs), 0)
+        self.completed_epochs = 0
+
+    def update(self) -> None:
+        self.completed_epochs += 1
+
+    def sync_updates(self, completed_epochs: int) -> None:
+        self.completed_epochs = max(int(completed_epochs), 0)
+
+    def forward(
+        self,
+        preds: Union[Dict[str, Any], Tuple[Any, Dict[str, Any]]],
+        batch: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        imgs: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(preds, tuple):
+            preds = preds[1]
+
+        base = self.base
+        feats = preds["feats"]
+        pred_distri = preds["boxes"].permute(0, 2, 1).contiguous().float()
+        pred_scores = preds["scores"].permute(0, 2, 1).contiguous().float()
+
+        dtype = pred_scores.dtype
+        batch_size = pred_scores.shape[0]
+        device = pred_scores.device
+        stride = base.stride.to(device)
+        imgsz = torch.tensor(feats[0].shape[2:], device=device, dtype=dtype) * stride[0]
+        anchor_points, stride_tensor = make_anchors(feats, stride, 0.5)
+
+        targets = base.preprocess(batch, batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
+        gt_labels, gt_bboxes = targets.split((1, 4), 2)
+        mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+        pred_bboxes = base.bbox_decode(anchor_points, pred_distri)
+
+        _, target_bboxes, target_scores, fg_mask, target_gt_idx = base.assigner(
+            pred_scores.detach().sigmoid(),
+            (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
+            anchor_points * stride_tensor,
+            gt_labels,
+            gt_bboxes,
+            mask_gt,
+        )
+
+        target_scores_sum = max(target_scores.sum(), 1)
+        loss = torch.zeros(3, device=device)
+
+        cls_loss_elem = F.binary_cross_entropy_with_logits(
+            pred_scores, target_scores.to(dtype), reduction="none"
+        )
+        if self.neg_blur_tau < 1.0 and self.completed_epochs >= self.blur_warmup_epochs:
+            with torch.no_grad():
+                prob = torch.sigmoid(pred_scores)
+                excess = (prob - self.neg_blur_tau).clamp(min=0.0)
+                w_blur = torch.exp(-excess / self.neg_blur_alpha)
+                bg_mask = (~fg_mask).unsqueeze(-1)
+                cls_w = torch.where(bg_mask, w_blur, torch.ones_like(w_blur))
+            cls_loss_elem = cls_loss_elem * cls_w
+        loss[1] = cls_loss_elem.sum() / target_scores_sum
+
+        if int(fg_mask.sum().item()) > 0:
+            t_boxes_s = target_bboxes / stride_tensor
+            weight_fg = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
+
+            if self.dark_lambda > 0.0 and gt_bboxes.shape[1] > 0:
+                gt_dark_w = _compute_gt_dark_weights(
+                    imgs=imgs,
+                    gt_bboxes=gt_bboxes,
+                    mask_gt=mask_gt,
+                    img_h=float(imgsz[0].item()),
+                    img_w=float(imgsz[1].item()),
+                    dark_lambda=self.dark_lambda,
+                    dark_gamma=self.dark_gamma,
+                    dark_max=self.dark_max,
+                )
+                max_idx = max(gt_bboxes.shape[1] - 1, 0)
+                fg_dark = gt_dark_w.gather(1, target_gt_idx.clamp(min=0, max=max_idx))[fg_mask]
+                fg_dark = (fg_dark / fg_dark.mean().clamp(min=1e-4)).unsqueeze(-1).to(dtype)
+                box_w = weight_fg * fg_dark
+            else:
+                box_w = weight_fg
+
+            ciou = bbox_iou(pred_bboxes[fg_mask], t_boxes_s[fg_mask], xywh=False, CIoU=True)
+            loss[0] = ((1.0 - ciou) * box_w).sum() / target_scores_sum
+
+            if base.bbox_loss.dfl_loss is not None:
+                target_ltrb = bbox2dist(anchor_points, t_boxes_s, base.bbox_loss.dfl_loss.reg_max - 1)
+                loss_dfl = (
+                    base.bbox_loss.dfl_loss(
+                        pred_distri[fg_mask].view(-1, base.bbox_loss.dfl_loss.reg_max),
+                        target_ltrb[fg_mask],
+                    )
+                    * box_w
+                )
+                loss[2] = loss_dfl.sum() / target_scores_sum
+
+        loss[0] *= self.hyp["box"]
+        loss[1] *= self.hyp["cls"]
+        loss[2] *= self.hyp["dfl"]
+        return loss.sum() * batch_size, torch.stack((loss[0], loss[2], loss[1])).detach()
+
+
+# ==================================================================================================
 # 5. Unified ComputeLoss Dispatcher
 # ==================================================================================================
 
@@ -932,7 +1121,15 @@ class ComputeLoss(nn.Module):
             )
         else:
             self.family = "yolov11"
-            self.loss_fn = YOLOv11DetectionLoss(model, hyp=hyp, iou_type=iou_type)
+            use_dark_focus = bool(
+                hyp.get("use_dark_focus", False)
+                if isinstance(hyp, dict)
+                else getattr(hyp, "use_dark_focus", False)
+            ) if hyp is not None else False
+            if use_dark_focus:
+                self.loss_fn = RefinedLLODLoss(model, hyp=hyp, iou_type=iou_type)
+            else:
+                self.loss_fn = YOLOv11DetectionLoss(model, hyp=hyp, iou_type=iou_type)
 
         self.hyp = self.loss_fn.hyp
         self.loss_names = self.loss_fn.loss_names
@@ -958,5 +1155,8 @@ class ComputeLoss(nn.Module):
         self,
         p: Any,
         targets: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        imgs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(self.loss_fn, RefinedLLODLoss):
+            return self.loss_fn(p, targets, imgs=imgs)
         return self.loss_fn(p, targets)

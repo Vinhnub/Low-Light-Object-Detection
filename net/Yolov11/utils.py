@@ -112,10 +112,15 @@ def smart_optimizer(
 
     optimizer.add_param_group({"params": g[1], "weight_decay": decay})
     optimizer.add_param_group({"params": g[0], "weight_decay": 0.0})
+    tracked = {id(p) for pg in optimizer.param_groups for p in pg["params"]}
+    extra = [p for p in de_parallel(model).parameters() if id(p) not in tracked]
+    if extra:
+        optimizer.add_param_group({"params": extra, "weight_decay": 0.0})
     if verbose:
         print(
             f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}) with parameter groups: "
             f"{len(g[0])} weight(decay=0.0), {len(g[1])} weight(decay={decay}), {len(g[2])} bias(decay=0.0)"
+            + (f", {len(extra)} scalar(decay=0.0)" if extra else "")
         )
     return optimizer
 
@@ -301,6 +306,10 @@ def load_yolov11_checkpoint(
         "model.23.": "head.",
     }
     mod_to_seq_prefix = {v: k for k, v in seq_to_mod_prefix.items()}
+    wrapper_prefix = {
+        "model.0.": "model.0.orig_stem.",
+        "model.1.": "model.1.orig_conv.",
+    }
 
     target_model = de_parallel(model)
     model_dict = target_model.state_dict()
@@ -311,13 +320,21 @@ def load_yolov11_checkpoint(
             v = v.float()
         if name not in model_dict:
             mapped = False
-            for seq_p, mod_p in seq_to_mod_prefix.items():
-                if name.startswith(seq_p):
-                    cand = mod_p + name[len(seq_p) :]
+            for raw_p, wrap_p in wrapper_prefix.items():
+                if name.startswith(raw_p):
+                    cand = wrap_p + name[len(raw_p) :]
                     if cand in model_dict:
                         name = cand
                         mapped = True
                         break
+            if not mapped:
+                for seq_p, mod_p in seq_to_mod_prefix.items():
+                    if name.startswith(seq_p):
+                        cand = mod_p + name[len(seq_p) :]
+                        if cand in model_dict:
+                            name = cand
+                            mapped = True
+                            break
             if not mapped:
                 for mod_p, seq_p in mod_to_seq_prefix.items():
                     if name.startswith(mod_p):

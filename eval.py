@@ -106,6 +106,15 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    use_ycbcr_stem = False
+    if isinstance(ckpt_meta, dict):
+        if "use_ycbcr_stem" in ckpt_meta:
+            use_ycbcr_stem = bool(ckpt_meta["use_ycbcr_stem"])
+        elif "state_dict" in ckpt_meta and isinstance(ckpt_meta["state_dict"], dict):
+            use_ycbcr_stem = any(
+                k.startswith("model.0.luma_branch.") for k in ckpt_meta["state_dict"].keys()
+            )
+
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +122,7 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        use_ycbcr_stem=use_ycbcr_stem,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)

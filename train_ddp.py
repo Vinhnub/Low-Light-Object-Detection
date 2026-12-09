@@ -43,6 +43,7 @@ from net import (
     non_max_suppression,
     smart_optimizer,
 )
+from net.Yolov11.common import set_ycbcr_backbone_freeze
 
 opt = option().parse_args()
 if opt.box_weight is None:
@@ -249,17 +250,23 @@ def train(epoch: int, local_rank: int):
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
 
-        # Random gamma illumination curve
+        # Random gamma illumination curve (per-image float32 on GPU or batch-uniform)
         if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
+            if getattr(opt, "per_image_gamma", True):
+                g = torch.empty((imgs.shape[0], 1, 1, 1), device=imgs.device, dtype=torch.float32).uniform_(
+                    opt.start_gamma / 100.0, opt.end_gamma / 100.0
+                )
+                imgs = imgs.float().clamp(1e-6, 1.0).pow(g)
+            else:
+                gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
+                imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
         optimizer.zero_grad(set_to_none=True)
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
-                loss, loss_items = criterion(preds, targets)
+                loss, loss_items = criterion(preds, targets, imgs=imgs)
                 # Nhân với world_size để bù lại việc DDP lấy trung bình gradient giữa các GPU
                 loss = loss * get_world_size()
             scaler.scale(loss).backward()
@@ -270,7 +277,7 @@ def train(epoch: int, local_rank: int):
             scaler.update()
         else:
             preds = model(imgs)
-            loss, loss_items = criterion(preds, targets)
+            loss, loss_items = criterion(preds, targets, imgs=imgs)
             loss = loss * get_world_size()
             loss.backward()
             if opt.grad_clip:
@@ -353,6 +360,7 @@ def checkpoint(epoch: int, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "use_ycbcr_stem": bool(getattr(opt, "use_ycbcr_stem", False)),
         "state_dict": eval_m.state_dict(),
         "model_state_dict": raw_m.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -509,6 +517,7 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_ycbcr_stem=bool(getattr(opt, "use_ycbcr_stem", False)),
     )
 
     if opt.gpu_mode:
@@ -543,6 +552,13 @@ def build_model(local_rank: int, num_classes: int):
             dist.barrier()
         if is_resume:
             checkpoint_data = loaded_ckpt
+
+    # Staged Backbone Preservation: freeze COCO backbone while keeping YCbCr stem + Neck + Head trainable
+    freeze_epochs = int(getattr(opt, "freeze_epochs", 0))
+    if freeze_epochs > 0 and opt.start_epoch < freeze_epochs:
+        set_ycbcr_backbone_freeze(net, trainable=False)
+        if is_master():
+            print(f"===> [Staged Adaptation] Froze COCO backbone for first {freeze_epochs} epochs (YCbCr stem + Neck + Head trainable).")
 
     # Đồng bộ BatchNorm và bọc model bằng DistributedDataParallel khi chạy đa GPU
     if dist.is_initialized():
@@ -764,7 +780,25 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
+    freeze_epochs = int(getattr(opt, "freeze_epochs", 0))
+    backbone_frozen = freeze_epochs > 0 and start_epoch < freeze_epochs
+
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
+        if backbone_frozen and epoch > freeze_epochs:
+            raw_m = get_model_module(model)
+            set_ycbcr_backbone_freeze(raw_m, trainable=True)
+            if dist.is_initialized():
+                model = None
+                dist.barrier()
+                model = DDP(
+                    raw_m,
+                    device_ids=[local_rank],
+                    output_device=local_rank,
+                    find_unused_parameters=False,
+                )
+            backbone_frozen = False
+            if is_master():
+                print(f"===> [Epoch {epoch}] Unfroze full backbone for end-to-end fine-tuning.")
         current_lr = optimizer.param_groups[0]["lr"]
         epoch_loss, pic_num, detailed_losses = train(epoch, local_rank)
         scheduler.step()
@@ -874,8 +908,14 @@ if __name__ == "__main__":
             if opt.gpu_mode:
                 torch.cuda.empty_cache()
 
+    # Giải phóng DDP process group trước khi Rank 0 chạy Final Test để tránh NCCL watchdog timeout 10 phút
+    is_rank0 = is_master()
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
+
     # Tự động đánh giá tập TEST bằng checkpoint tốt nhất trên rank 0 sau khi kết thúc huấn luyện
-    if is_master():
+    if is_rank0:
         final_ckpt = (
             best_model_path
             if (best_model_path and os.path.exists(best_model_path))
@@ -924,7 +964,3 @@ if __name__ == "__main__":
                     f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                     f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
                 )
-
-    if dist.is_initialized():
-        dist.barrier()
-        dist.destroy_process_group()

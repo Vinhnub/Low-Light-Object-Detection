@@ -47,7 +47,10 @@ from .common import (
     SPPF,
     TransformerBlock,
     TransformerLayer,
+    YCbCrDecoupledStem,
+    attach_ycbcr_stem,
     autopad,
+    set_ycbcr_backbone_freeze,
 )
 from .utils import (
     PRETRAINED_URLS,
@@ -142,6 +145,9 @@ __all__ = [
     "TransformerLayer",
     "TransformerBlock",
     "C3TR",
+    "YCbCrDecoupledStem",
+    "attach_ycbcr_stem",
+    "set_ycbcr_backbone_freeze",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

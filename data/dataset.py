@@ -4,7 +4,7 @@ Implements the complete YOLOv5 training & evaluation data pipeline:
   - Mosaic-4 augmentation (`load_mosaic`) + Random Affine/Perspective (`random_perspective`)
   - MixUp augmentation
   - Aspect-ratio preserving Letterbox resizing (`letterbox`)
-  - HSV color-space jitter (`augment_hsv`) & Random Gamma curve (`random_gamma`)
+  - HSV color-space jitter (`augment_hsv`)
   - Horizontal / Vertical flips (`fliplr`, `flipud`)
   - Standard YOLOv5 batch collation (`collate_fn`)
 """
@@ -32,7 +32,6 @@ from data.util import (
     is_image_file,
     letterbox,
     parse_label_file,
-    random_gamma,
     random_perspective,
     xywhn2xyxy,
     xyxy2xywhn,
@@ -52,9 +51,6 @@ DEFAULT_AUG_HYP: Dict[str, Any] = {
     "hsv_v": 0.4,
     "fliplr": 0.5,
     "flipud": 0.0,
-    "gamma": False,
-    "start_gamma": 60,
-    "end_gamma": 120,
     "cache_images": False,
 }
 
@@ -494,13 +490,8 @@ class YOLODataset(Dataset):
             )
 
         if self.augment:
-            # Random Gamma curve for low-light illumination generalization
-            if hyp.get("gamma", False):
-                img = random_gamma(
-                    img,
-                    start_gamma=int(hyp.get("start_gamma", 60)),
-                    end_gamma=int(hyp.get("end_gamma", 120)),
-                )
+            # Note: Random gamma curve (`--gamma`) is applied once in float32 tensor space
+            # inside `train.py` / `train_ddp.py` to avoid double gamma & uint8 quantization banding.
 
             # HSV color-space jitter
             augment_hsv(
