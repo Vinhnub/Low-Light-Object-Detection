@@ -39,6 +39,7 @@ from net import (
     non_max_suppression,
     smart_optimizer,
 )
+from net.Yolov11.common import set_igel_ycda_backbone_freeze
 
 opt = option().parse_args()
 if opt.box_weight is None:
@@ -183,17 +184,23 @@ def train(epoch):
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
 
-        # Optional random gamma illumination curve on tensor (matching IGMamba-EdgeLCA-LLIE)
+        # Random gamma illumination curve on GPU (per-image float32 or batch-uniform)
         if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
+            if getattr(opt, "per_image_gamma", True):
+                g = torch.empty((imgs.shape[0], 1, 1, 1), device=imgs.device, dtype=torch.float32).uniform_(
+                    opt.start_gamma / 100.0, opt.end_gamma / 100.0
+                )
+                imgs = imgs.float().clamp(1e-6, 1.0).pow(g)
+            else:
+                gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
+                imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
         optimizer.zero_grad(set_to_none=True)
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
-                loss, loss_items = criterion(preds, targets)
+                loss, loss_items = criterion(preds, targets, imgs=imgs)
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
@@ -202,7 +209,7 @@ def train(epoch):
             scaler.update()
         else:
             preds = model(imgs)
-            loss, loss_items = criterion(preds, targets)
+            loss, loss_items = criterion(preds, targets, imgs=imgs)
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
@@ -282,6 +289,7 @@ def checkpoint(epoch, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "use_igel_ycda": bool(getattr(opt, "use_igel_ycda", False)),
         "state_dict": eval_model.state_dict(),
         "model_state_dict": model.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -394,6 +402,7 @@ def build_model(num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_igel_ycda=bool(getattr(opt, "use_igel_ycda", False)),
     )
 
     if opt.gpu_mode:
@@ -629,7 +638,18 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
+    freeze_epochs = int(getattr(opt, "freeze_epochs", 0))
+    backbone_frozen = False
+    if freeze_epochs > 0 and start_epoch < freeze_epochs:
+        set_igel_ycda_backbone_freeze(model, trainable=False)
+        backbone_frozen = True
+        print(f"===> [Staged Adaptation] Froze COCO backbone for first {freeze_epochs} epochs (IGEL-YCDa + Neck + Head trainable).")
+
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
+        if backbone_frozen and epoch > freeze_epochs:
+            set_igel_ycda_backbone_freeze(model, trainable=True)
+            backbone_frozen = False
+            print(f"===> [Epoch {epoch}] Unfroze full backbone for end-to-end fine-tuning.")
         current_lr = optimizer.param_groups[0]["lr"]
         epoch_loss, pic_num, detailed_losses = train(epoch)
         scheduler.step()

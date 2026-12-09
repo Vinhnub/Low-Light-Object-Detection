@@ -13,7 +13,7 @@ Includes:
 
 import math
 import warnings
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -827,3 +827,379 @@ class C3TR(C3):
         super().__init__(c1, c2, n, shortcut, g, e)
         c_ = int(c2 * e)
         self.m = TransformerBlock(c_, c_, 4, n)
+
+
+# ==================================================================================================
+# IGEL-YCDa: IGELNet (HVI + EdgeLCA + IGChroma) Enhanced with YCDa (YCbCr + ESSamp + ICA)
+#   - YCDa: Zheng et al., arXiv:2603.01602 (YCbCrDecoupler, ESSamp PixelUnshuffle, ICA Var+GAP)
+#   - IGELNet: Nguyen, Vu, Nguyen, Phan (HVITransform, StructuralEdgeExtractor, EdgeLCA, IGChroma)
+# ==================================================================================================
+
+class YCbCrDecoupler(nn.Module):
+    """Differentiable ITU-R BT.601 RGB -> YCbCr conversion in [0, 1] (zero CPU-GPU sync)."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer(
+            "y_weights",
+            torch.tensor([0.299, 0.587, 0.114], dtype=torch.float32).view(1, 3, 1, 1),
+        )
+        self.cb_factor = 0.564
+        self.cr_factor = 0.713
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_f = x.float().clamp(0.0, 1.0)
+        r, g, b = x_f[:, 0:1], x_f[:, 1:2], x_f[:, 2:3]
+        y = (self.y_weights * x_f).sum(dim=1, keepdim=True)
+        cb = (self.cb_factor * (b - y) + 0.5).clamp(0.0, 1.0)
+        cr = (self.cr_factor * (r - y) + 0.5).clamp(0.0, 1.0)
+        return torch.cat((y, cb, cr), dim=1).to(dtype=x.dtype)
+
+
+class ESSamp(nn.Module):
+    """YCDa Channel-Independent Downsampling: PixelUnshuffle(2) + DSConv(groups=4C, mult=2)."""
+
+    def __init__(self, in_ch: int = 3, k: int = 3, depth_multiplier: int = 2):
+        super().__init__()
+        c_un = in_ch * 4
+        c_out = c_un * depth_multiplier
+        self.slices = nn.PixelUnshuffle(2)
+        self.dsconv = nn.Sequential(
+            nn.Conv2d(c_un, c_out, kernel_size=k, stride=1, padding=k // 2, groups=c_un, bias=False),
+            nn.BatchNorm2d(c_out),
+            nn.GELU(),
+        )
+        self.out_channels = c_out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.dsconv(self.slices(x))
+
+
+class ICA(nn.Module):
+    """YCDa Information-Aware Channel Attention (Var + GAP -> CompressMlp -> MLP -> Sigmoid)."""
+
+    def __init__(self, channels: int, reduction: int = 4):
+        super().__init__()
+        mid = max(4, channels // reduction)
+        gn_groups = 4 if (channels % 4 == 0) else 2
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.compress_mlp = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_groups, channels),
+            nn.ReLU(inplace=True),
+        )
+        self.mlp = nn.Sequential(
+            nn.Conv2d(channels, mid, kernel_size=1, bias=True),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=True),
+        )
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, _, _ = x.shape
+        x_f = x.float()
+        var = x_f.view(b, c, -1).var(dim=-1, unbiased=False).view(b, c, 1, 1)
+        avg = self.avg_pool(x_f)
+        stats = torch.cat((var, avg), dim=1).to(dtype=x.dtype)
+        fused = self.compress_mlp(stats)
+        attn = self.sigmoid(self.mlp(fused))
+        return x * attn
+
+
+class HVITransform(nn.Module):
+    """Trainable Horizontal/Vertical-Intensity (HVI) Color Space (Eq. 4-5 of IGELNet)."""
+
+    def __init__(self, init_k: float = 0.2):
+        super().__init__()
+        self.density_k = nn.Parameter(torch.tensor(float(init_k), dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_f = x.float().clamp(0.0, 1.0)
+        r, g, b = x_f[:, 0:1], x_f[:, 1:2], x_f[:, 2:3]
+        v, max_idx = x_f.max(dim=1, keepdim=True)
+        min_v = x_f.min(dim=1, keepdim=True)[0]
+        diff = v - min_v
+        delta = diff.clamp(min=1e-5)
+        s = diff / (v + 1e-5)
+
+        h_r = ((g - b) / delta) % 6.0
+        h_g = (b - r) / delta + 2.0
+        h_b = (r - g) / delta + 4.0
+        h = torch.where(max_idx == 0, h_r, torch.where(max_idx == 1, h_g, h_b)) / 6.0
+        h = torch.where(diff < 1e-5, torch.zeros_like(h), h)
+
+        k = self.density_k.clamp(0.05, 2.0)
+        w_v = torch.sin(0.5 * math.pi * v).clamp(min=1e-3).pow(k)
+        angle = 2.0 * math.pi * h
+        h_c = w_v * s * torch.cos(angle)
+        v_c = w_v * s * torch.sin(angle)
+        return torch.cat((v, h_c, v_c), dim=1).to(dtype=x.dtype)
+
+
+class StructuralEdgeExtractor(nn.Module):
+    """IGELNet Structural Edge Extractor (Gaussian 3x3 + Sobel + Laplacian + min-max + sigmoid gate)."""
+
+    def __init__(self, init_gamma: float = 10.0, init_beta: float = -5.0):
+        super().__init__()
+        coords = torch.tensor([-1.0, 0.0, 1.0])
+        g1 = torch.exp(-(coords ** 2) / 2.0)
+        g2 = g1[:, None] * g1[None, :]
+        g2 = g2 / g2.sum()
+        self.register_buffer("gauss_k", g2.view(1, 1, 3, 3))
+
+        kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]])
+        ky = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]])
+        kl = torch.tensor([[0.0, -1.0, 0.0], [-1.0, 4.0, -1.0], [0.0, -1.0, 0.0]])
+        self.register_buffer("diff_k", torch.stack((kx, ky, kl), dim=0).unsqueeze(1))
+
+        self.fuse = nn.Conv2d(3, 1, kernel_size=1, bias=False)
+        nn.init.constant_(self.fuse.weight, 1.0 / 3.0)
+        self.gamma_e = nn.Parameter(torch.tensor(float(init_gamma), dtype=torch.float32))
+        self.beta_e = nn.Parameter(torch.tensor(float(init_beta), dtype=torch.float32))
+
+    def forward(self, x_i: torch.Tensor) -> torch.Tensor:
+        x_f = x_i.float()
+        x_pad = F.pad(x_f, (1, 1, 1, 1), mode="replicate")
+        x_blur = F.conv2d(x_pad, self.gauss_k)
+        grads = F.conv2d(F.pad(x_blur, (1, 1, 1, 1), mode="replicate"), self.diff_k)
+        raw_m = F.conv2d(grads, self.fuse.weight.float())
+        mag = torch.sqrt(raw_m * raw_m + 1e-6)
+
+        m_min = mag.amin(dim=(2, 3), keepdim=True)
+        m_max = mag.amax(dim=(2, 3), keepdim=True)
+        m_norm = (mag - m_min) / (m_max - m_min + 1e-5)
+        edge = torch.sigmoid(self.gamma_e * m_norm + self.beta_e)
+        return edge.to(dtype=x_i.dtype)
+
+
+class EdgeLCA(nn.Module):
+    """IGELNet Edge-Guided Lighten Cross-Attention with quadratic (1 + alpha_e * E)^2 contour gain."""
+
+    def __init__(self, channels: int = 16, num_heads: int = 2, init_alpha_e: float = 0.5):
+        super().__init__()
+        assert channels % num_heads == 0
+        self.channels = channels
+        self.num_heads = num_heads
+        self.head_dim = channels // num_heads
+
+        self.norm_i = nn.GroupNorm(1, channels)
+        self.norm_hv = nn.GroupNorm(1, channels)
+
+        self.q_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+        )
+        self.kv_proj = nn.Sequential(
+            nn.Conv2d(channels, channels * 2, kernel_size=1, bias=False),
+            nn.Conv2d(channels * 2, channels * 2, kernel_size=3, padding=1, groups=channels * 2, bias=False),
+        )
+        self.out_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
+        self.edge_gate = nn.Conv2d(1, 1, kernel_size=3, padding=1, bias=True)
+
+        self.alpha_e = nn.Parameter(torch.tensor(float(init_alpha_e), dtype=torch.float32))
+        self.temperature = nn.Parameter(torch.ones(num_heads, 1, 1, dtype=torch.float32))
+
+    def forward(self, f_i: torch.Tensor, f_hv: torch.Tensor, e_map: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = f_i.shape
+        q = self.q_proj(self.norm_i(f_i))
+        k, v = self.kv_proj(self.norm_hv(f_hv)).chunk(2, dim=1)
+
+        w_e = 1.0 + self.alpha_e.clamp(0.0, 3.0) * e_map.float()
+        q_hat = (q.float() * w_e).reshape(b, self.num_heads, self.head_dim, h * w)
+        k_hat = (k.float() * w_e).reshape(b, self.num_heads, self.head_dim, h * w)
+        v_f = v.float().reshape(b, self.num_heads, self.head_dim, h * w)
+
+        q_bar = F.normalize(q_hat, dim=-1, eps=1e-6)
+        k_bar = F.normalize(k_hat, dim=-1, eps=1e-6)
+        attn = torch.matmul(q_bar, k_bar.transpose(-2, -1)) * self.temperature
+        attn = attn.softmax(dim=-1)
+
+        f_attn = torch.matmul(attn, v_f).reshape(b, c, h, w).to(dtype=f_i.dtype)
+        g_e = torch.sigmoid(self.edge_gate(e_map))
+        return f_i + self.out_proj(f_attn) * g_e
+
+
+class IGChromaBlock(nn.Module):
+    """IGELNet Illumination-Guided Chrominance Context Block (Delta*, C* over 4-directional context)."""
+
+    def __init__(self, channels: int = 16):
+        super().__init__()
+        self.norm_hv = nn.GroupNorm(1, channels)
+        self.norm_i = nn.GroupNorm(1, channels)
+
+        self.in_hv = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=False)
+        self.u_dw = nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False)
+
+        self.in_g = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+            nn.SiLU(inplace=True),
+        )
+
+        self.base_delta_c = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
+        self.mod_delta_c = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
+
+        self.ctx_h = nn.Conv2d(channels, channels, kernel_size=(1, 7), padding=(0, 3), groups=channels, bias=False)
+        self.ctx_v = nn.Conv2d(channels, channels, kernel_size=(7, 1), padding=(3, 0), groups=channels, bias=False)
+        self.ctx_dil = nn.Conv2d(channels, channels, kernel_size=3, padding=2, dilation=2, groups=channels, bias=False)
+        self.ctx_local = nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False)
+
+        self.out_norm = nn.GroupNorm(1, channels)
+        self.out_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
+
+    def forward(self, f_hv: torch.Tensor, f_i: torch.Tensor) -> torch.Tensor:
+        u_raw, z = self.in_hv(self.norm_hv(f_hv)).chunk(2, dim=1)
+        u = F.silu(self.u_dw(u_raw))
+        g = self.in_g(self.norm_i(f_i))
+
+        delta_base, c_base = self.base_delta_c(u).chunk(2, dim=1)
+        delta_mode, c_mode = torch.tanh(self.mod_delta_c(g)).chunk(2, dim=1)
+
+        delta_star = torch.sigmoid(delta_base + delta_mode)
+        c_star = 1.0 + (c_base + c_mode)
+
+        f_local = self.ctx_local(u)
+        f_wide = (self.ctx_h(u) + self.ctx_v(u) + self.ctx_dil(u)) / 3.0
+        y_agg = delta_star * f_local + (1.0 - delta_star) * f_wide
+
+        out = self.out_proj(self.out_norm(y_agg * c_star) * F.silu(z))
+        return f_hv + out
+
+
+class YCDaFrontStem(nn.Module):
+    """Stage-0 Wrapper (`model.model[0]`, P1/2 = 320x320): YCbCrDecoupler -> ESSamp -> ICA + Zero-Init."""
+
+    def __init__(self, orig_stem: nn.Module, out_channels: int, ctx: Dict[str, Any]):
+        super().__init__()
+        self.orig_stem = orig_stem
+        self.out_channels = int(out_channels)
+        self.ctx = ctx
+
+        self.ycbcr = YCbCrDecoupler()
+        self.essamp = ESSamp(in_ch=3, k=3, depth_multiplier=2)
+        self.ica = ICA(channels=24, reduction=4)
+        self.fuse_proj = nn.Conv2d(24, self.out_channels, kernel_size=1, stride=1, padding=0, bias=True)
+        nn.init.zeros_(self.fuse_proj.weight)
+        nn.init.zeros_(self.fuse_proj.bias)
+
+        self.i = getattr(orig_stem, "i", 0)
+        self.f = getattr(orig_stem, "f", -1)
+        self.type = "YCDaFrontStem"
+        self.np = sum(p.numel() for p in self.parameters())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        f_rgb = self.orig_stem(x)
+        x_ycbcr = self.ycbcr(x)
+        f_ycda = self.ica(self.essamp(x_ycbcr))
+        self.ctx["x_raw"] = x
+        self.ctx["f_ycda"] = f_ycda
+        return f_rgb + self.fuse_proj(f_ycda)
+
+
+class IGELYCDaP2Block(nn.Module):
+    """Stage-1 Wrapper (`model.model[1]`, P2/4 = 160x160): HVI + ESSamp + ICA + EdgeLCA + IGChroma."""
+
+    def __init__(self, orig_conv: nn.Module, out_channels: int, ctx: Dict[str, Any]):
+        super().__init__()
+        self.orig_conv = orig_conv
+        self.out_channels = int(out_channels)
+        self.ctx = ctx
+
+        self.hvi = HVITransform(init_k=0.2)
+        self.hvi_essamp = ESSamp(in_ch=3, k=3, depth_multiplier=2)
+        self.ycda_down = nn.Sequential(
+            nn.Conv2d(24, 24, kernel_size=3, stride=2, padding=1, groups=24, bias=False),
+            nn.BatchNorm2d(24),
+            nn.GELU(),
+        )
+
+        self.ica_luma = ICA(channels=16, reduction=4)
+        self.ica_chroma = ICA(channels=32, reduction=4)
+        self.chroma_proj = nn.Sequential(
+            nn.Conv2d(32, 16, kernel_size=1, bias=False),
+            nn.GroupNorm(4, 16),
+            nn.SiLU(inplace=True),
+        )
+
+        self.edge_extractor = StructuralEdgeExtractor(init_gamma=10.0, init_beta=-5.0)
+        self.edge_lca = EdgeLCA(channels=16, num_heads=2, init_alpha_e=0.5)
+        self.ig_chroma = IGChromaBlock(channels=16)
+
+        self.ica_out = ICA(channels=32, reduction=4)
+        self.fuse_proj = nn.Conv2d(32, self.out_channels, kernel_size=1, stride=1, padding=0, bias=True)
+        nn.init.zeros_(self.fuse_proj.weight)
+        nn.init.zeros_(self.fuse_proj.bias)
+
+        self.i = getattr(orig_conv, "i", 1)
+        self.f = getattr(orig_conv, "f", -1)
+        self.type = "IGELYCDaP2Block"
+        self.np = sum(p.numel() for p in self.parameters())
+
+    def forward(self, f_p1: torch.Tensor) -> torch.Tensor:
+        f_p2 = self.orig_conv(f_p1)
+        x_raw: Optional[torch.Tensor] = self.ctx.pop("x_raw", None)
+        f_ycda: Optional[torch.Tensor] = self.ctx.pop("f_ycda", None)
+        if x_raw is None or f_ycda is None:
+            return f_p2
+
+        x_half = F.avg_pool2d(x_raw, kernel_size=2, stride=2)
+        x_hvi_half = self.hvi(x_half)
+        f_hvi = self.hvi_essamp(x_hvi_half)
+
+        th, tw = f_p2.shape[2], f_p2.shape[3]
+        f_ycda_p2 = self.ycda_down(f_ycda)
+        if f_hvi.shape[2:] != (th, tw):
+            f_hvi = F.interpolate(f_hvi, size=(th, tw), mode="bilinear", align_corners=False)
+        if f_ycda_p2.shape[2:] != (th, tw):
+            f_ycda_p2 = F.interpolate(f_ycda_p2, size=(th, tw), mode="bilinear", align_corners=False)
+
+        f_i = self.ica_luma(torch.cat((f_hvi[:, :8], f_ycda_p2[:, :8]), dim=1))
+        f_hv = self.chroma_proj(self.ica_chroma(torch.cat((f_hvi[:, 8:], f_ycda_p2[:, 8:]), dim=1)))
+
+        xi_p2 = F.interpolate(x_hvi_half[:, 0:1], size=(th, tw), mode="bilinear", align_corners=False)
+        e_map = self.edge_extractor(xi_p2)
+
+        f_i_ref = self.edge_lca(f_i, f_hv, e_map)
+        f_hv_ref = self.ig_chroma(f_hv, f_i_ref)
+
+        f_clean = self.ica_out(torch.cat((f_i_ref, f_hv_ref), dim=1))
+        return f_p2 + self.fuse_proj(f_clean)
+
+
+def attach_igel_ycda(model: nn.Module) -> nn.Module:
+    """Attach zero-initialized IGEL-YCDa wrappers to `model.model[0]` (P1/2) and `model.model[1]` (P2/4)."""
+    if not hasattr(model, "model") or len(model.model) < 2:
+        raise ValueError("Expected sequential DetectionModel with at least 2 backbone layers.")
+    if isinstance(model.model[0], YCDaFrontStem) and isinstance(model.model[1], IGELYCDaP2Block):
+        return model
+
+    orig_0 = model.model[0]
+    orig_1 = model.model[1]
+    out_ch_0 = orig_0.conv.out_channels if hasattr(orig_0, "conv") else 32
+    out_ch_1 = orig_1.conv.out_channels if hasattr(orig_1, "conv") else 64
+    device = next(orig_0.parameters()).device
+
+    ctx: Dict[str, Any] = {}
+    model.model[0] = YCDaFrontStem(orig_0, out_channels=out_ch_0, ctx=ctx).to(device)
+    model.model[1] = IGELYCDaP2Block(orig_1, out_channels=out_ch_1, ctx=ctx).to(device)
+    return model
+
+
+def set_igel_ycda_backbone_freeze(raw_model: nn.Module, trainable: bool) -> None:
+    """Freeze/unfreeze pretrained COCO backbone while keeping all IGEL-YCDa adapters trainable."""
+    n_backbone = (
+        len(raw_model.yaml["backbone"])
+        if hasattr(raw_model, "yaml") and "backbone" in raw_model.yaml
+        else 11
+    )
+    for p in raw_model.model[:n_backbone].parameters():
+        p.requires_grad = trainable
+    if not trainable:
+        if isinstance(raw_model.model[0], YCDaFrontStem):
+            for name, p in raw_model.model[0].named_parameters():
+                if not name.startswith("orig_stem."):
+                    p.requires_grad = True
+        if isinstance(raw_model.model[1], IGELYCDaP2Block):
+            for name, p in raw_model.model[1].named_parameters():
+                if not name.startswith("orig_conv."):
+                    p.requires_grad = True

@@ -53,6 +53,7 @@ from .common import (
     Proto,
     PSABlock,
     SCDown,
+    attach_igel_ycda,
 )
 from .utils import (
     dist2bbox,
@@ -776,8 +777,10 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_igel_ycda: bool = False,
     ):
         super().__init__()
+        self.use_igel_ycda = bool(use_igel_ycda)
         if isinstance(cfg, dict):
             self.yaml = copy.deepcopy(cfg)
         elif (
@@ -846,6 +849,8 @@ class DetectionModel(BaseModel):
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        if self.use_igel_ycda:
+            attach_igel_ycda(self)
 
     @property
     def end2end(self) -> bool:

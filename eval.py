@@ -106,6 +106,18 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    use_igel_ycda = False
+    if isinstance(ckpt_meta, dict):
+        if "use_igel_ycda" in ckpt_meta:
+            use_igel_ycda = bool(ckpt_meta["use_igel_ycda"])
+        elif "igel_ycda" in ckpt_meta:
+            use_igel_ycda = bool(ckpt_meta["igel_ycda"])
+        elif "state_dict" in ckpt_meta and isinstance(ckpt_meta["state_dict"], dict):
+            use_igel_ycda = any(
+                k.startswith("model.1.edge_lca.") or k.startswith("model.0.essamp.")
+                for k in ckpt_meta["state_dict"].keys()
+            )
+
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +125,7 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        use_igel_ycda=use_igel_ycda,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)
