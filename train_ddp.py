@@ -204,8 +204,9 @@ def save_training_visual_sample(img_tensor, targets_tensor, class_names, save_di
     cv2.imwrite(os.path.join(save_dir, "test.png"), pred_img)
 
 
-def train(epoch: int, local_rank: int):
+def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     model.train()
+    keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
             if is_master():
@@ -563,35 +564,60 @@ def wrap_ddp(net: torch.nn.Module, local_rank: int) -> torch.nn.Module:
     return DDP(net, find_unused_parameters=False, **ddp_kwargs)
 
 
-def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
-    """
-    Freeze or unfreeze pretrained backbone parameters for staged fine-tuning.
-    Always keeps newly added edge/attention blocks (`EdgeSAB`, `SAB`, `EdgeExtractor`)
-    trainable so they can learn even while pretrained COCO backbone layers are frozen.
-    """
-    raw_net = get_model_module(net)
+def _get_backbone_target(raw_net: torch.nn.Module):
     if hasattr(raw_net, "backbone"):
-        target = raw_net.backbone
-    elif hasattr(raw_net, "model") and isinstance(raw_net.model, torch.nn.Sequential):
+        return raw_net.backbone
+    if hasattr(raw_net, "model") and isinstance(raw_net.model, torch.nn.Sequential):
         n_backbone = (
             len(raw_net.yaml["backbone"])
             if hasattr(raw_net, "yaml") and isinstance(raw_net.yaml, dict) and "backbone" in raw_net.yaml
             else 10
         )
-        target = raw_net.model[:n_backbone]
-    else:
+        return raw_net.model[:n_backbone]
+    return None
+
+
+def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
+    """
+    Freeze or unfreeze pretrained backbone parameters for staged fine-tuning.
+    Always keeps newly added edge/attention blocks (`EdgeSAB`, `SAB`, `EdgeExtractor`,
+    `is_new_module=True`) trainable so they can learn even while pretrained COCO backbone
+    layers are frozen.
+    """
+    raw_net = get_model_module(net)
+    target = _get_backbone_target(raw_net)
+    if target is None:
         return
     for p in target.parameters():
         p.requires_grad = trainable
 
     if not trainable:
         for mod in target.modules():
-            if type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor"}:
+            if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor"}:
                 for p in mod.parameters():
                     p.requires_grad = True
-        if hasattr(raw_net, "edge_extractor") and raw_net.edge_extractor is not None:
+        if getattr(raw_net, "edge_extractor", None) is not None:
             for p in raw_net.edge_extractor.parameters():
                 p.requires_grad = True
+
+
+def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
+    """Lock BatchNorm running stats inside the pretrained backbone during staged fine-tuning."""
+    if not freeze_bn:
+        return
+    raw_net = get_model_module(net)
+    target = _get_backbone_target(raw_net)
+    if target is None:
+        return
+    new_bn_ids = set()
+    for mod in target.modules():
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor"}:
+            for sub in mod.modules():
+                if isinstance(sub, torch.nn.modules.batchnorm._BatchNorm):
+                    new_bn_ids.add(id(sub))
+    for mod in target.modules():
+        if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm) and id(mod) not in new_bn_ids:
+            mod.eval()
 
 
 def sync_backbone_freeze_state(trainable: bool, local_rank: int) -> None:
@@ -759,6 +785,16 @@ if __name__ == "__main__":
     if start_epoch > 0 and hasattr(criterion, "sync_updates"):
         criterion.sync_updates(start_epoch)
 
+    if (
+        opt.freeze_backbone_bn
+        and not opt.resume
+        and opt.start_epoch == 0
+        and str(opt.pretrained).lower() in {"none", "false", "no", ""}
+    ):
+        opt.freeze_backbone_bn = False
+        if is_master():
+            print("===> [Warn] Training from scratch (--pretrained none): auto-disabling --freeze_backbone_bn.")
+
     now = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     metrics_md_path = f"./results/training/metrics{now}.md"
     aux_header = getattr(criterion, "loss_names", ("box", "obj", "cls"))[1].capitalize()
@@ -789,6 +825,10 @@ if __name__ == "__main__":
             f.write(
                 f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "
                 f"neg_blur_tau: {opt.neg_blur_tau} (alpha={opt.neg_blur_alpha}, warmup={opt.blur_warmup_epochs})\n"
+            )
+            f.write(
+                f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
+                f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs})\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
@@ -824,7 +864,8 @@ if __name__ == "__main__":
         backbone_frozen = True
         if is_master():
             print(
-                f"===> [Staged Fine-Tuning] Đóng băng Backbone trong {opt.freeze_epochs} epochs đầu (đến epoch {opt.freeze_epochs})."
+                f"===> [Staged Fine-Tuning] Đóng băng Backbone (giữ BN eval) trong "
+                f"{opt.freeze_epochs} epochs đầu (đến epoch {opt.freeze_epochs})."
             )
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
@@ -833,10 +874,25 @@ if __name__ == "__main__":
             backbone_frozen = False
             if is_master():
                 print(
-                    f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end."
+                    f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
+                    f"(freeze_bb_bn={opt.freeze_backbone_bn}, warmup={opt.unfreeze_warmup_epochs} ep)."
                 )
+
+        if (
+            not backbone_frozen
+            and opt.freeze_epochs > 0
+            and opt.unfreeze_warmup_epochs > 0
+            and opt.freeze_epochs < epoch <= opt.freeze_epochs + opt.unfreeze_warmup_epochs
+        ):
+            ramp = float(epoch - opt.freeze_epochs) / float(opt.unfreeze_warmup_epochs + 1)
+            for pg in optimizer.param_groups:
+                if pg.get("tier") == "backbone":
+                    pg["lr"] = pg["lr"] * ramp
+
         current_lr = optimizer.param_groups[0]["lr"]
-        epoch_loss, pic_num, detailed_losses = train(epoch, local_rank)
+        epoch_loss, pic_num, detailed_losses = train(
+            epoch, local_rank, backbone_frozen=backbone_frozen
+        )
         scheduler.step()
         if hasattr(criterion, "update"):
             criterion.update()
