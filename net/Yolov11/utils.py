@@ -83,40 +83,89 @@ def smart_optimizer(
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics 3-group smart optimizer:
-      - g0: Normalization weights (no weight_decay)
-      - g1: Conv / Linear weights (with weight_decay)
-      - g2: Biases (no weight_decay)
+    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `backbone`)
+    and weight decay (`wd` on Conv/Linear weights, `no_wd` on Norm weights, biases,
+    and standalone `nn.Parameter` attributes).
     """
-    g = [], [], []
-    bn = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
-    for v in de_parallel(model).modules():
+    raw_model = de_parallel(model)
+
+    n_backbone = 11
+    if hasattr(raw_model, "yaml") and isinstance(raw_model.yaml, dict) and "backbone" in raw_model.yaml:
+        n_backbone = len(raw_model.yaml["backbone"])
+
+    new_param_ids = set()
+    for mod in raw_model.modules():
+        if getattr(mod, "is_new_module", False):
+            for p in mod.parameters():
+                new_param_ids.add(id(p))
+
+    bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
+    no_decay_ids = set()
+    decay_ids = set()
+    for v in raw_model.modules():
         if hasattr(v, "bias") and isinstance(v.bias, nn.Parameter):
-            g[2].append(v.bias)
-        if isinstance(v, bn):
-            g[0].append(v.weight)
+            no_decay_ids.add(id(v.bias))
+        if isinstance(v, bn_types):
+            if hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
+                no_decay_ids.add(id(v.weight))
         elif hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
-            g[1].append(v.weight)
+            decay_ids.add(id(v.weight))
+
+    def _classify_tier(param_name: str, param: nn.Parameter) -> str:
+        if id(param) in new_param_ids:
+            return "neck_head"
+        if param_name.startswith("backbone."):
+            return "backbone"
+        if param_name.startswith("model."):
+            parts = param_name.split(".")
+            if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) < n_backbone:
+                return "backbone"
+        return "neck_head"
+
+    buckets: Dict[Tuple[str, bool], List[nn.Parameter]] = {}
+    for pname, p in raw_model.named_parameters():
+        tier = _classify_tier(pname, p)
+        apply_wd = (id(p) in decay_ids) and (id(p) not in no_decay_ids)
+        buckets.setdefault((tier, apply_wd), []).append(p)
+
+    # Order groups so group[0] is always `neck_head` for un-ramped LR logging
+    ordered_keys = [
+        ("neck_head", False),
+        ("neck_head", True),
+        ("backbone", False),
+        ("backbone", True),
+    ]
+    param_groups = []
+    for key in ordered_keys:
+        params = buckets.get(key, [])
+        if not params:
+            continue
+        tier, apply_wd = key
+        param_groups.append(
+            {
+                "params": params,
+                "lr": lr,
+                "weight_decay": decay if apply_wd else 0.0,
+                "tier": tier,
+            }
+        )
 
     opt_name = name.upper()
     if opt_name == "ADAM":
-        optimizer = torch.optim.Adam(g[2], lr=lr, betas=(momentum, 0.999))
+        optimizer = torch.optim.Adam(param_groups, lr=lr, betas=(momentum, 0.999))
     elif opt_name == "ADAMW":
-        optimizer = torch.optim.AdamW(
-            g[2], lr=lr, betas=(momentum, 0.999), weight_decay=0.0
-        )
+        optimizer = torch.optim.AdamW(param_groups, lr=lr, betas=(momentum, 0.999))
     elif opt_name == "SGD":
-        optimizer = torch.optim.SGD(g[2], lr=lr, momentum=momentum, nesterov=True)
+        optimizer = torch.optim.SGD(param_groups, lr=lr, momentum=momentum, nesterov=True)
     else:
         raise NotImplementedError(f"Optimizer {name} not implemented.")
 
-    optimizer.add_param_group({"params": g[1], "weight_decay": decay})
-    optimizer.add_param_group({"params": g[0], "weight_decay": 0.0})
     if verbose:
-        print(
-            f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}) with parameter groups: "
-            f"{len(g[0])} weight(decay=0.0), {len(g[1])} weight(decay={decay}), {len(g[2])} bias(decay=0.0)"
+        summary = ", ".join(
+            f"{pg['tier']}({'wd' if pg['weight_decay'] > 0 else 'no_wd'}:{len(pg['params'])}, lr={pg['lr']:.2e})"
+            for pg in optimizer.param_groups
         )
+        print(f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}) | groups: [{summary}]")
     return optimizer
 
 

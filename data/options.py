@@ -161,6 +161,24 @@ def option():
         default=False,
         help="turn True to train with warmup",
     )
+    parser.add_argument(
+        "--freeze_epochs",
+        type=int,
+        default=0,
+        help="Initial epochs to freeze pretrained backbone while training Neck & Head (default: 0, 0 disables)",
+    )
+    parser.add_argument(
+        "--freeze_backbone_bn",
+        type=_str2bool,
+        default=False,
+        help="Keep pretrained Backbone BatchNorm layers in .eval() mode even after unfreezing Conv weights (prevents small-batch Mosaic BN shock, default: False)",
+    )
+    parser.add_argument(
+        "--unfreeze_warmup_epochs",
+        type=int,
+        default=5,
+        help="Ramp-up epochs for backbone LR right after unfreezing (default: 5, 0 disables)",
+    )
 
     # 3. Dataset paths & Selection
     parser.add_argument(

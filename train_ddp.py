@@ -204,8 +204,80 @@ def save_training_visual_sample(img_tensor, targets_tensor, class_names, save_di
     cv2.imwrite(os.path.join(save_dir, "test.png"), pred_img)
 
 
-def train(epoch: int, local_rank: int):
+def _get_backbone_target(raw_net: torch.nn.Module):
+    if hasattr(raw_net, "backbone"):
+        return raw_net.backbone
+    if hasattr(raw_net, "model") and isinstance(raw_net.model, torch.nn.Sequential):
+        n_backbone = (
+            len(raw_net.yaml["backbone"])
+            if hasattr(raw_net, "yaml") and isinstance(raw_net.yaml, dict) and "backbone" in raw_net.yaml
+            else 11
+        )
+        return raw_net.model[:n_backbone]
+    return None
+
+
+def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
+    """
+    Freeze or unfreeze pretrained backbone parameters for staged fine-tuning.
+    Always keeps newly added modules (`is_new_module=True`) trainable so they learn
+    from epoch 1 while pretrained backbone weights are protected.
+    """
+    raw_net = get_model_module(net)
+    target = _get_backbone_target(raw_net)
+    if target is None:
+        return
+    for p in target.parameters():
+        p.requires_grad = trainable
+
+    if not trainable:
+        for mod in target.modules():
+            if getattr(mod, "is_new_module", False):
+                for p in mod.parameters():
+                    p.requires_grad = True
+
+
+def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
+    """Lock BatchNorm running stats inside the pretrained backbone during staged fine-tuning."""
+    if not freeze_bn:
+        return
+    raw_net = get_model_module(net)
+    target = _get_backbone_target(raw_net)
+    if target is None:
+        return
+    new_bn_ids = set()
+    for mod in target.modules():
+        if getattr(mod, "is_new_module", False):
+            for sub in mod.modules():
+                if isinstance(sub, torch.nn.modules.batchnorm._BatchNorm):
+                    new_bn_ids.add(id(sub))
+    for mod in target.modules():
+        if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm) and id(mod) not in new_bn_ids:
+            mod.eval()
+
+
+def wrap_ddp(net: torch.nn.Module, local_rank: int) -> torch.nn.Module:
+    """Wrap a model with DistributedDataParallel when distributed training is initialized."""
+    if not dist.is_initialized():
+        return net
+    ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if opt.gpu_mode else {}
+    return DDP(net, find_unused_parameters=False, **ddp_kwargs)
+
+
+def sync_backbone_freeze_state(trainable: bool, local_rank: int) -> None:
+    """Toggle backbone trainability and refresh DDP buckets safely across ranks."""
+    global model
+    raw_net = get_model_module(model)
+    set_backbone_trainable(raw_net, trainable)
+    if dist.is_initialized():
+        model = None
+        dist.barrier()
+        model = wrap_ddp(raw_net, local_rank)
+
+
+def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     model.train()
+    keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
             if is_master():
@@ -550,12 +622,7 @@ def build_model(local_rank: int, num_classes: int):
         #     net = torch.nn.SyncBatchNorm.convert_sync_batchnorm(net).to(local_rank)
         if is_master():
             print(f"===> Sử dụng DistributedDataParallel (DDP) trên {get_world_size()} GPUs!")
-        net = DDP(
-            net,
-            device_ids=[local_rank],
-            output_device=local_rank,
-            find_unused_parameters=False,
-        )
+        net = wrap_ddp(net, local_rank)
 
     return net, checkpoint_data
 
@@ -714,6 +781,16 @@ if __name__ == "__main__":
     if start_epoch > 0 and hasattr(criterion, "sync_updates"):
         criterion.sync_updates(start_epoch)
 
+    if (
+        opt.freeze_backbone_bn
+        and not opt.resume
+        and opt.start_epoch == 0
+        and str(opt.pretrained).lower() in {"none", "false", "no", ""}
+    ):
+        opt.freeze_backbone_bn = False
+        if is_master():
+            print("===> [Warn] Training from scratch (--pretrained none): auto-disabling --freeze_backbone_bn.")
+
     now = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     metrics_md_path = f"./results/training/metrics{now}.md"
     aux_header = getattr(criterion, "loss_names", ("box", "obj", "cls"))[1].capitalize()
@@ -736,6 +813,10 @@ if __name__ == "__main__":
             f.write(f"box_weight: {opt.box_weight}\n")
             f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
             f.write(f"cls_weight: {opt.cls_weight}\n")
+            f.write(
+                f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
+                f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs})\n"
+            )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
                 f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
@@ -764,9 +845,41 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
+    backbone_frozen = False
+    if opt.freeze_epochs > 0 and start_epoch < opt.freeze_epochs:
+        sync_backbone_freeze_state(False, local_rank)
+        backbone_frozen = True
+        if is_master():
+            print(
+                f"===> [Staged Fine-Tuning] Đóng băng Backbone (giữ BN eval) trong "
+                f"{opt.freeze_epochs} epochs đầu (đến epoch {opt.freeze_epochs})."
+            )
+
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
+        if backbone_frozen and epoch > opt.freeze_epochs:
+            sync_backbone_freeze_state(True, local_rank)
+            backbone_frozen = False
+            if is_master():
+                print(
+                    f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
+                    f"(freeze_bb_bn={opt.freeze_backbone_bn}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                )
+
+        if (
+            not backbone_frozen
+            and opt.freeze_epochs > 0
+            and opt.unfreeze_warmup_epochs > 0
+            and opt.freeze_epochs < epoch <= opt.freeze_epochs + opt.unfreeze_warmup_epochs
+        ):
+            ramp = float(epoch - opt.freeze_epochs) / float(opt.unfreeze_warmup_epochs + 1)
+            for pg in optimizer.param_groups:
+                if pg.get("tier") == "backbone":
+                    pg["lr"] = pg["lr"] * ramp
+
         current_lr = optimizer.param_groups[0]["lr"]
-        epoch_loss, pic_num, detailed_losses = train(epoch, local_rank)
+        epoch_loss, pic_num, detailed_losses = train(
+            epoch, local_rank, backbone_frozen=backbone_frozen
+        )
         scheduler.step()
         if hasattr(criterion, "update"):
             criterion.update()
