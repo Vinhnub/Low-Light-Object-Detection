@@ -80,42 +80,68 @@ def smart_optimizer(
     lr: float = 1e-4,
     momentum: float = 0.937,
     decay: float = 5e-5,
+    backbone_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics 3-group smart optimizer:
+    Ultralytics 3-group smart optimizer (with optional differential backbone LR):
       - g0: Normalization weights (no weight_decay)
       - g1: Conv / Linear weights (with weight_decay)
       - g2: Biases (no weight_decay)
     """
-    g = [], [], []
+    raw_model = de_parallel(model)
     bn = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
-    for v in de_parallel(model).modules():
+    use_diff_bb = abs(float(backbone_lr_mult) - 1.0) > 1e-9
+    backbone_target = _get_backbone_target(raw_model) if use_diff_bb else None
+    bb_mod_ids = {id(m) for m in backbone_target.modules()} if backbone_target is not None else set()
+
+    g = ([], [], [])
+    g_bb = ([], [], [])
+    for v in raw_model.modules():
+        target_g = g_bb if id(v) in bb_mod_ids else g
         if hasattr(v, "bias") and isinstance(v.bias, nn.Parameter):
-            g[2].append(v.bias)
+            target_g[2].append(v.bias)
         if isinstance(v, bn):
-            g[0].append(v.weight)
+            target_g[0].append(v.weight)
         elif hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
-            g[1].append(v.weight)
+            target_g[1].append(v.weight)
 
     opt_name = name.upper()
+    init_params = g[2] if g[2] else g[1]
     if opt_name == "ADAM":
-        optimizer = torch.optim.Adam(g[2], lr=lr, betas=(momentum, 0.999))
+        optimizer = torch.optim.Adam(init_params, lr=lr, betas=(momentum, 0.999))
     elif opt_name == "ADAMW":
         optimizer = torch.optim.AdamW(
-            g[2], lr=lr, betas=(momentum, 0.999), weight_decay=0.0
+            init_params, lr=lr, betas=(momentum, 0.999), weight_decay=0.0
         )
     elif opt_name == "SGD":
-        optimizer = torch.optim.SGD(g[2], lr=lr, momentum=momentum, nesterov=True)
+        optimizer = torch.optim.SGD(init_params, lr=lr, momentum=momentum, nesterov=True)
     else:
         raise NotImplementedError(f"Optimizer {name} not implemented.")
 
-    optimizer.add_param_group({"params": g[1], "weight_decay": decay})
-    optimizer.add_param_group({"params": g[0], "weight_decay": 0.0})
+    optimizer.param_groups[0]["is_backbone"] = False
+    if g[2] and g[1]:
+        optimizer.add_param_group({"params": g[1], "weight_decay": decay, "is_backbone": False})
+    elif not g[2]:
+        optimizer.param_groups[0]["weight_decay"] = decay
+    if g[0]:
+        optimizer.add_param_group({"params": g[0], "weight_decay": 0.0, "is_backbone": False})
+
+    bb_lr = lr * float(backbone_lr_mult)
+    if any(g_bb):
+        if g_bb[2]:
+            optimizer.add_param_group({"params": g_bb[2], "lr": bb_lr, "weight_decay": 0.0, "is_backbone": True})
+        if g_bb[1]:
+            optimizer.add_param_group({"params": g_bb[1], "lr": bb_lr, "weight_decay": decay, "is_backbone": True})
+        if g_bb[0]:
+            optimizer.add_param_group({"params": g_bb[0], "lr": bb_lr, "weight_decay": 0.0, "is_backbone": True})
+
     if verbose:
+        diff_msg = f" | backbone_lr={bb_lr:g}" if any(g_bb) else ""
         print(
-            f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}) with parameter groups: "
-            f"{len(g[0])} weight(decay=0.0), {len(g[1])} weight(decay={decay}), {len(g[2])} bias(decay=0.0)"
+            f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}{diff_msg}) with parameter groups: "
+            f"{len(g[0]) + len(g_bb[0])} weight(decay=0.0), {len(g[1]) + len(g_bb[1])} weight(decay={decay}), "
+            f"{len(g[2]) + len(g_bb[2])} bias(decay=0.0)"
         )
     return optimizer
 
@@ -693,13 +719,18 @@ def _get_backbone_target(raw_net: nn.Module) -> Optional[nn.Module]:
     return None
 
 
-def set_backbone_trainable(net: nn.Module, trainable: bool) -> None:
+def set_backbone_trainable(net: nn.Module, trainable: bool, freeze_bn: bool = False) -> None:
     """Freeze or unfreeze pretrained COCO backbone while keeping `physics_adapter` trainable."""
     raw_net = de_parallel(net)
     target = _get_backbone_target(raw_net)
     if target is not None:
         for p in target.parameters():
             p.requires_grad = trainable
+        if trainable and freeze_bn:
+            for mod in target.modules():
+                if isinstance(mod, nn.modules.batchnorm._BatchNorm):
+                    for p in mod.parameters():
+                        p.requires_grad = False
     adapter = getattr(raw_net, "physics_adapter", None)
     if adapter is not None:
         for p in adapter.parameters():

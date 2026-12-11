@@ -215,11 +215,11 @@ def wrap_ddp(net: torch.nn.Module, local_rank: int) -> torch.nn.Module:
     return DDP(net, find_unused_parameters=False, **ddp_kwargs)
 
 
-def sync_backbone_freeze_state(trainable: bool, local_rank: int) -> None:
+def sync_backbone_freeze_state(trainable: bool, local_rank: int, freeze_bn: bool = False) -> None:
     """Toggle backbone trainability and rebuild DDP buckets cleanly across ranks."""
     global model
     raw_net = get_model_module(model)
-    set_backbone_trainable(raw_net, trainable)
+    set_backbone_trainable(raw_net, trainable, freeze_bn=freeze_bn)
     if dist.is_initialized():
         model = None
         dist.barrier()
@@ -584,7 +584,7 @@ def build_model(local_rank: int, num_classes: int):
     return net, checkpoint_data
 
 
-def make_scheduler(lr=None):
+def make_scheduler(lr=None, backbone_lr_mult: float = 1.0):
     train_lr = lr if lr is not None else opt.lr
     optimizer = smart_optimizer(
         model,
@@ -592,6 +592,7 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        backbone_lr_mult=backbone_lr_mult,
         verbose=is_master(),
     )
 
@@ -687,7 +688,13 @@ if __name__ == "__main__":
         if is_master():
             print(f"===> Khởi đầu huấn luyện từ epoch 1 với lr: {opt.lr}")
 
-    optimizer, scheduler = make_scheduler(lr=resume_lr)
+    has_pretrained = str(opt.pretrained).lower() not in {"none", "false", "no", ""}
+    has_weights = has_pretrained or bool(opt.resume) or opt.start_epoch > 0
+    freeze_epochs = opt.freeze_epochs if has_weights else 0
+    freeze_bn = bool(opt.freeze_backbone_bn) if has_weights else False
+    backbone_lr_mult = 0.1 if freeze_epochs > 0 else 1.0
+
+    optimizer, scheduler = make_scheduler(lr=resume_lr, backbone_lr_mult=backbone_lr_mult)
 
     if (
         checkpoint_data is not None
@@ -699,7 +706,8 @@ if __name__ == "__main__":
             optimizer.load_state_dict(checkpoint_data["optimizer"])
             target_lr = resume_lr if resume_lr is not None else opt.lr
             for param_group in optimizer.param_groups:
-                param_group["lr"] = target_lr
+                mult = backbone_lr_mult if param_group.get("is_backbone") else 1.0
+                param_group["lr"] = target_lr * mult
             if is_master():
                 print("===> Đã khôi phục trạng thái optimizer từ checkpoint")
         except Exception as e:
@@ -744,11 +752,6 @@ if __name__ == "__main__":
     metrics_paths = [metrics_md_path, save_metrics_path]
     aux_header = getattr(criterion, "loss_names", ("box", "obj", "cls"))[1].capitalize()
 
-    has_pretrained = str(opt.pretrained).lower() not in {"none", "false", "no", ""}
-    has_weights = has_pretrained or bool(opt.resume) or opt.start_epoch > 0
-    freeze_epochs = opt.freeze_epochs if has_weights else 0
-    freeze_bn = bool(opt.freeze_backbone_bn) if has_weights else False
-
     if is_master():
         os.makedirs(opt.val_folder, exist_ok=True)
         os.makedirs("./results/training", exist_ok=True)
@@ -768,7 +771,7 @@ if __name__ == "__main__":
             f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n"
             f"cls_weight: {opt.cls_weight}\n"
             f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} | freeze_backbone_bn={freeze_bn}\n"
+            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} (bb_lr={backbone_lr_mult}x) | freeze_backbone_bn={freeze_bn}\n"
             f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n"
             f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
             f"|---|---|---|---|---|---|---|---|---|---|---|---|\n"
@@ -799,26 +802,35 @@ if __name__ == "__main__":
 
     backbone_frozen = False
     if freeze_epochs > 0 and start_epoch < freeze_epochs:
-        sync_backbone_freeze_state(False, local_rank)
+        sync_backbone_freeze_state(False, local_rank, freeze_bn=freeze_bn)
         backbone_frozen = True
         if is_master():
             bn_note = "giữ Backbone BN eval suốt quá trình train" if freeze_bn else "mở lại Backbone BN sau khi unfreeze"
             print(
                 f"===> [Staged Freeze] Đóng băng Backbone COCO trong {freeze_epochs} epochs đầu "
-                f"({bn_note}); train Side-Adapter + Neck + Head."
+                f"({bn_note}, sau đó unfreeze Conv ở {backbone_lr_mult}x lr); train Side-Adapter + Neck + Head."
             )
-    elif freeze_bn and is_master():
-        print("===> [FrozenBN] Đóng băng thống kê Backbone BN (.eval()) suốt toàn bộ quá trình train.")
+    elif freeze_bn:
+        sync_backbone_freeze_state(True, local_rank, freeze_bn=True)
+        if is_master():
+            print("===> [FrozenBN] Đóng băng hoàn toàn Backbone BN (eval + affine) suốt toàn bộ quá trình train.")
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > freeze_epochs:
-            sync_backbone_freeze_state(True, local_rank)
+            sync_backbone_freeze_state(True, local_rank, freeze_bn=freeze_bn)
             backbone_frozen = False
             if is_master():
-                unfreeze_note = "giữ Backbone BN eval" if freeze_bn else "mở khóa cả Conv + BN"
+                unfreeze_note = "giữ Backbone BN eval + affine" if freeze_bn else "mở khóa cả Conv + BN"
                 print(
-                    f"===> [Epoch {epoch}] Mở khóa Backbone để fine-tune end-to-end ({unfreeze_note})."
+                    f"===> [Epoch {epoch}] Mở khóa Backbone để fine-tune end-to-end "
+                    f"({unfreeze_note}, bb_lr={backbone_lr_mult}x, warmup 5 ep)."
                 )
+
+        if not backbone_frozen and freeze_epochs > 0 and freeze_epochs < epoch <= freeze_epochs + 5:
+            ramp = float(epoch - freeze_epochs) / 6.0
+            for pg in optimizer.param_groups:
+                if pg.get("is_backbone"):
+                    pg["lr"] = pg["lr"] * ramp
 
         current_lr = optimizer.param_groups[0]["lr"]
         epoch_loss, pic_num, detailed_losses = train(
