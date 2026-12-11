@@ -745,8 +745,9 @@ if __name__ == "__main__":
     aux_header = getattr(criterion, "loss_names", ("box", "obj", "cls"))[1].capitalize()
 
     has_pretrained = str(opt.pretrained).lower() not in {"none", "false", "no", ""}
-    freeze_epochs = opt.freeze_epochs if (has_pretrained or opt.resume or opt.start_epoch > 0) else 0
-    freeze_bn = freeze_epochs > 0
+    has_weights = has_pretrained or bool(opt.resume) or opt.start_epoch > 0
+    freeze_epochs = opt.freeze_epochs if has_weights else 0
+    freeze_bn = bool(opt.freeze_backbone_bn) if has_weights else False
 
     if is_master():
         os.makedirs(opt.val_folder, exist_ok=True)
@@ -767,7 +768,7 @@ if __name__ == "__main__":
             f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n"
             f"cls_weight: {opt.cls_weight}\n"
             f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} (freeze_bn={freeze_bn})\n"
+            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} | freeze_backbone_bn={freeze_bn}\n"
             f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n"
             f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
             f"|---|---|---|---|---|---|---|---|---|---|---|---|\n"
@@ -801,19 +802,22 @@ if __name__ == "__main__":
         sync_backbone_freeze_state(False, local_rank)
         backbone_frozen = True
         if is_master():
+            bn_note = "giữ Backbone BN eval suốt quá trình train" if freeze_bn else "mở lại Backbone BN sau khi unfreeze"
             print(
                 f"===> [Staged Freeze] Đóng băng Backbone COCO trong {freeze_epochs} epochs đầu "
-                f"(giữ Backbone BN eval suốt quá trình train); train Side-Adapter + Neck + Head."
+                f"({bn_note}); train Side-Adapter + Neck + Head."
             )
+    elif freeze_bn and is_master():
+        print("===> [FrozenBN] Đóng băng thống kê Backbone BN (.eval()) suốt toàn bộ quá trình train.")
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > freeze_epochs:
             sync_backbone_freeze_state(True, local_rank)
             backbone_frozen = False
             if is_master():
+                unfreeze_note = "giữ Backbone BN eval" if freeze_bn else "mở khóa cả Conv + BN"
                 print(
-                    f"===> [Epoch {epoch}] Mở khóa Conv Backbone để fine-tune end-to-end "
-                    f"(giữ Backbone BN eval)."
+                    f"===> [Epoch {epoch}] Mở khóa Backbone để fine-tune end-to-end ({unfreeze_note})."
                 )
 
         current_lr = optimizer.param_groups[0]["lr"]

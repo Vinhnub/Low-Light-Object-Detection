@@ -165,7 +165,13 @@ def option():
         "--freeze_epochs",
         type=int,
         default=8,
-        help="Initial epochs to freeze pretrained COCO backbone Conv while also keeping Backbone BN eval() across the full run when > 0 (default: 8, 0 disables)",
+        help="Initial epochs to freeze pretrained COCO backbone while Side-Adapter, Neck & Head warm up (default: 8, 0 disables)",
+    )
+    parser.add_argument(
+        "--freeze_backbone_bn",
+        type=_str2bool,
+        default=True,
+        help="Keep pretrained COCO backbone BatchNorm layers in eval() mode across the full training run (default: True)",
     )
 
     # 2b. Minimal Parallel Physics-Prior Side-Adapter toggles (M1..M4)
