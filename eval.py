@@ -16,7 +16,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -646,6 +646,104 @@ def eval(
 # Backward-compatible aliases
 eval_model = eval
 evaluate_detection = eval
+
+
+def write_metrics_lines(paths: Sequence[str], text: str, mode: str = "a") -> None:
+    """Write or append markdown table text to one or more unique metrics files."""
+    seen = set()
+    for p in paths:
+        if not p:
+            continue
+        norm = os.path.abspath(p)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        os.makedirs(os.path.dirname(norm), exist_ok=True)
+        with open(norm, mode, encoding="utf-8") as f:
+            f.write(text)
+
+
+def run_final_test_suite(
+    model: torch.nn.Module,
+    test_loader: DataLoader,
+    save_folder: str,
+    test_pred_dir: str,
+    test_label_dir: str,
+    class_names: List[str],
+    dataset_name: str,
+    device: str,
+    conf_thres: float,
+    iou_thres: float,
+    max_det: int,
+    half: bool,
+    metrics_paths: Sequence[str],
+    fallback_ckpt: Optional[str] = None,
+) -> None:
+    """
+    Evaluate best_mAP50.pth, best_mAP75.pth, and best_mAP50_95.pth on the Test split,
+    reusing results when multiple tags peaked at the same epoch, and append rows to `metrics_paths`.
+    """
+    tags = ["best_mAP50.pth", "best_mAP75.pth", "best_mAP50_95.pth"]
+    candidates: List[Tuple[str, str]] = []
+    for fname in tags:
+        p = os.path.join(save_folder, fname)
+        if os.path.exists(p):
+            candidates.append((fname, p))
+    if not candidates and fallback_ckpt and os.path.exists(fallback_ckpt):
+        candidates.append((os.path.basename(fallback_ckpt), fallback_ckpt))
+
+    cached_by_epoch: Dict[int, Dict[str, float]] = {}
+    for idx, (label_name, ckpt_path) in enumerate(candidates):
+        ckpt_epoch: Optional[int] = None
+        try:
+            meta = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            if isinstance(meta, dict) and meta.get("epoch") is not None:
+                ckpt_epoch = int(meta["epoch"])
+        except Exception:
+            ckpt_epoch = None
+
+        print("\n" + "=" * 95)
+        print(f"===> [Final Test {idx + 1}/{len(candidates)}] Đánh giá tập TEST với: {ckpt_path} (ep={ckpt_epoch})")
+        print("=" * 95)
+
+        if ckpt_epoch is not None and ckpt_epoch in cached_by_epoch:
+            test_results = cached_by_epoch[ckpt_epoch]
+            print(f"===> [Cached] Cùng epoch {ckpt_epoch} đã đánh giá trước đó — dùng lại kết quả Test.")
+        else:
+            test_preds = eval(
+                model=model,
+                testing_data_loader=test_loader,
+                model_path=ckpt_path,
+                output_folder=test_pred_dir,
+                class_names=class_names,
+                device=device,
+                conf_thres=conf_thres,
+                iou_thres=iou_thres,
+                max_det=max_det,
+                half=half,
+                save_txt=(idx == 0),
+                return_preds=True,
+                desc=f"Testing on Test Set ({label_name})",
+            )
+            test_results = metrics(
+                pred_dir=test_pred_dir,
+                label_dir=test_label_dir,
+                class_names=class_names,
+                dataset_type=dataset_name,
+                conf_thres=conf_thres,
+                in_memory_preds=test_preds,
+            )
+            if ckpt_epoch is not None:
+                cached_by_epoch[ckpt_epoch] = test_results
+
+        ep_note = f"`{label_name}` (ep {ckpt_epoch})" if ckpt_epoch is not None else f"`{label_name}`"
+        row = (
+            f"| **Test ({label_name.replace('.pth', '')})** | - | - | - | - | "
+            f"**{test_results['mean_precision']:.4f}** | **{test_results['mean_recall']:.4f}** | "
+            f"**{test_results['mAP50']:.4f}** | **{test_results['mAP75']:.4f}** | "
+            f"**{test_results['mAP50_95']:.4f}** | - | {ep_note} |\n"
+        )
+        write_metrics_lines(metrics_paths, row, mode="a")
 
 
 def parse_args():

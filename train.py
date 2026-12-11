@@ -27,7 +27,7 @@ from data.data import *
 from data.options import option
 from data.scheduler import *
 from data.util import DARKFACE_CLASSES, EXDARK_CLASSES, xywhn2xyxy
-from eval import eval
+from eval import eval, run_final_test_suite, write_metrics_lines
 from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
@@ -601,29 +601,29 @@ if __name__ == "__main__":
 
     now = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     metrics_md_path = f"./results/training/metrics{now}.md"
+    save_metrics_path = os.path.join(opt.save_folder, "metrics.md")
+    metrics_paths = [metrics_md_path, save_metrics_path]
     aux_header = getattr(criterion, "loss_names", ("box", "obj", "cls"))[1].capitalize()
     init_lr = resume_lr if resume_lr is not None else opt.lr
-    with open(metrics_md_path, "w", encoding="utf-8") as f:
-        f.write(f"dataset: {opt.dataset}\n")
-        f.write(f"model: {opt.model} (modular={opt.modular})\n")
-        f.write(f"num_classes: {len(class_names)}\n")
-        f.write(f"optimizer: {opt.optimizer}\n")
-        f.write(f"lr: {init_lr}\n")
-        f.write(f"batch size: {opt.batchSize}\n")
-        f.write(f"img size: {opt.imgSize}\n")
-        f.write(f"iou_type: {opt.iou_type}\n")
-        f.write(f"box_weight: {opt.box_weight}\n")
-        f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
-        f.write(f"cls_weight: {opt.cls_weight}\n")
-        f.write(
-            f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={opt.freeze_epochs}\n"
-        )
-        f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
-        f.write(
-            f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
-        )
-        f.write("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+    header_text = (
+        f"dataset: {opt.dataset}\n"
+        f"model: {opt.model} (modular={opt.modular})\n"
+        f"num_classes: {len(class_names)}\n"
+        f"optimizer: {opt.optimizer}\n"
+        f"lr: {init_lr}\n"
+        f"batch size: {opt.batchSize}\n"
+        f"img size: {opt.imgSize}\n"
+        f"iou_type: {opt.iou_type}\n"
+        f"box_weight: {opt.box_weight}\n"
+        f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n"
+        f"cls_weight: {opt.cls_weight}\n"
+        f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
+        f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={opt.freeze_epochs}\n"
+        f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n"
+        f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
+        f"|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+    )
+    write_metrics_lines(metrics_paths, header_text, mode="w")
 
     eval_device = "cuda" if opt.gpu_mode else "cpu"
     if opt.dataset == "exdark":
@@ -735,61 +735,34 @@ if __name__ == "__main__":
                 note_list.append("Best mAP@50:95")
             note_str = ", ".join(note_list) if note_list else "-"
 
-            with open(metrics_md_path, "a", encoding="utf-8") as f:
-                f.write(
-                    f"| {epoch} | {detailed_losses['total']:.4f} | {detailed_losses['box']:.4f} | "
-                    f"{detailed_losses['obj']:.4f} | {detailed_losses['cls']:.4f} | "
-                    f"{cur_p:.4f} | {cur_r:.4f} | {cur_map50:.4f} | {cur_map75:.4f} | "
-                    f"{cur_map50_95:.4f} | {current_lr:.8f} | {note_str} |\n"
-                )
+            row_text = (
+                f"| {epoch} | {detailed_losses['total']:.4f} | {detailed_losses['box']:.4f} | "
+                f"{detailed_losses['obj']:.4f} | {detailed_losses['cls']:.4f} | "
+                f"{cur_p:.4f} | {cur_r:.4f} | {cur_map50:.4f} | {cur_map75:.4f} | "
+                f"{cur_map50_95:.4f} | {current_lr:.8f} | {note_str} |\n"
+            )
+            write_metrics_lines(metrics_paths, row_text, mode="a")
 
             if opt.gpu_mode:
                 torch.cuda.empty_cache()
 
     """
-    3. Automatic Final Testing on Test Split with Best Checkpoint
+    3. Automatic Final Testing on Test Split for all 3 best mAP checkpoints
     """
-    final_ckpt = best_model_path if (best_model_path and os.path.exists(best_model_path)) else last_model_path
-    if final_ckpt and os.path.exists(final_ckpt):
-        print("\n" + "=" * 95)
-        print(f"===> [Final Test] Tự động đánh giá tập TEST với weight tốt nhất: {final_ckpt}")
-        print("=" * 95)
-        test_pred_dir = os.path.join(opt.val_folder, f"{opt.dataset}_test_preds")
-
-        # 1. Xuất dự đoán trên tập Test qua eval.py
-        test_preds = eval(
-            model=model,
-            testing_data_loader=final_test_data_loader,
-            model_path=final_ckpt,
-            output_folder=test_pred_dir,
-            class_names=class_names,
-            device=eval_device,
-            conf_thres=opt.conf_thres,
-            iou_thres=opt.iou_thres,
-            max_det=opt.max_det,
-            half=(opt.amp and opt.gpu_mode),
-            save_txt=True,
-            return_preds=True,
-            desc="Testing on Test Set (Best Weight)",
-        )
-
-        # 2. Tính toán metrics trên tập Test qua measure.py
-        test_results = metrics(
-            pred_dir=test_pred_dir,
-            label_dir=test_label_dir,
-            class_names=class_names,
-            dataset_type=opt.dataset,
-            conf_thres=opt.conf_thres,
-            in_memory_preds=test_preds,
-        )
-        t_map50 = test_results["mAP50"]
-        t_map75 = test_results["mAP75"]
-        t_map50_95 = test_results["mAP50_95"]
-        t_p = test_results["mean_precision"]
-        t_r = test_results["mean_recall"]
-        with open(metrics_md_path, "a", encoding="utf-8") as f:
-            f.write(
-                f"| **Test (Best)** | - | - | - | - | "
-                f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
-                f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
-            )
+    test_pred_dir = os.path.join(opt.val_folder, f"{opt.dataset}_test_preds")
+    run_final_test_suite(
+        model=model,
+        test_loader=final_test_data_loader,
+        save_folder=opt.save_folder,
+        test_pred_dir=test_pred_dir,
+        test_label_dir=test_label_dir,
+        class_names=class_names,
+        dataset_name=opt.dataset,
+        device=eval_device,
+        conf_thres=opt.conf_thres,
+        iou_thres=opt.iou_thres,
+        max_det=opt.max_det,
+        half=(opt.amp and opt.gpu_mode),
+        metrics_paths=metrics_paths,
+        fallback_ckpt=best_model_path or last_model_path,
+    )
