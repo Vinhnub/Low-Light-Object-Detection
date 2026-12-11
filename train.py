@@ -158,9 +158,9 @@ def save_training_visual_sample(img_tensor, targets_tensor, preds_raw, class_nam
     cv2.imwrite(os.path.join(save_dir, "test.png"), pred_img)
 
 
-def train(epoch: int, backbone_frozen: bool = False):
+def train(epoch: int, backbone_frozen: bool = False, freeze_bn: bool = False):
     model.train()
-    keep_frozen_backbone_bn_eval(model, backbone_frozen)
+    keep_frozen_backbone_bn_eval(model, backbone_frozen or freeze_bn)
     # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
@@ -599,6 +599,10 @@ if __name__ == "__main__":
     os.makedirs("./results/training", exist_ok=True)
     os.makedirs(opt.save_folder, exist_ok=True)
 
+    has_pretrained = str(opt.pretrained).lower() not in {"none", "false", "no", ""}
+    freeze_epochs = opt.freeze_epochs if (has_pretrained or opt.resume or opt.start_epoch > 0) else 0
+    freeze_bn = freeze_epochs > 0
+
     now = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     metrics_md_path = f"./results/training/metrics{now}.md"
     save_metrics_path = os.path.join(opt.save_folder, "metrics.md")
@@ -618,7 +622,7 @@ if __name__ == "__main__":
         f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n"
         f"cls_weight: {opt.cls_weight}\n"
         f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-        f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={opt.freeze_epochs}\n"
+        f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} (freeze_bn={freeze_bn})\n"
         f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n"
         f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
         f"|---|---|---|---|---|---|---|---|---|---|---|---|\n"
@@ -647,22 +651,28 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
-    has_pretrained = str(opt.pretrained).lower() not in {"none", "false", "no", ""}
-    freeze_epochs = opt.freeze_epochs if (has_pretrained or opt.resume or opt.start_epoch > 0) else 0
     backbone_frozen = False
     if freeze_epochs > 0 and start_epoch < freeze_epochs:
         set_backbone_trainable(model, False)
         backbone_frozen = True
-        print(f"===> [Staged Freeze] Đóng băng Backbone COCO trong {freeze_epochs} epochs đầu; train Side-Adapter + Neck + Head.")
+        print(
+            f"===> [Staged Freeze] Đóng băng Backbone COCO trong {freeze_epochs} epochs đầu "
+            f"(giữ Backbone BN eval suốt quá trình train); train Side-Adapter + Neck + Head."
+        )
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > freeze_epochs:
             set_backbone_trainable(model, True)
             backbone_frozen = False
-            print(f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end.")
+            print(
+                f"===> [Epoch {epoch}] Mở khóa Conv Backbone để fine-tune end-to-end "
+                f"(giữ Backbone BN eval)."
+            )
 
         current_lr = optimizer.param_groups[0]["lr"]
-        epoch_loss, pic_num, detailed_losses = train(epoch, backbone_frozen=backbone_frozen)
+        epoch_loss, pic_num, detailed_losses = train(
+            epoch, backbone_frozen=backbone_frozen, freeze_bn=freeze_bn
+        )
         scheduler.step()
         if hasattr(criterion, "update"):
             criterion.update()
