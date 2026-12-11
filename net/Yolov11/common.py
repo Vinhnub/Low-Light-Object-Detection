@@ -863,6 +863,16 @@ def _make_zero_conv(c1: int, c2: int, k: int = 1) -> nn.Conv2d:
     return conv
 
 
+def _drop_path(x: torch.Tensor, drop_prob: float, training: bool) -> torch.Tensor:
+    """Per-sample stochastic depth on residual adapter injections (train-only, 0 inference cost)."""
+    if drop_prob <= 0.0 or not training:
+        return x
+    keep_prob = 1.0 - drop_prob
+    shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+    rand = x.new_empty(shape).bernoulli_(keep_prob)
+    return x * rand.div_(keep_prob)
+
+
 class RetinexIlluminationPrior(nn.Module):
     """
     Module 1 — Retinex Illumination Prior.
@@ -948,25 +958,43 @@ class HaarNoiseGatedEdge(nn.Module):
 
 class SemanticBGSuppressionGate(nn.Module):
     """
-    Module 3 — Semantic Soft-Residual Foreground Gate + ZeroConv Backbone->Neck Injection.
-    Uses global semantic context (P5) to reweight side features `S_clean = S * (0.5 + 0.5 * M_fg)`
-    so background noise is suppressed while dim foreground recall is preserved.
+    Module 3 — Semantic Foreground Gate + Zero-Init FiLM & Shift Backbone->Neck Injector.
+    Suppresses dark background clutter (`S_clean = S * M_fg`) without background leakage,
+    modulates backbone features via zero-initialized FiLM + residual shift, and regularizes
+    training with Dropout2d + DropPath (zero overhead at inference).
     """
 
-    def __init__(self, backbone_ch: int, side_ch: int, sem_ch: int, gate_dim: int = 32):
+    def __init__(
+        self,
+        backbone_ch: int,
+        side_ch: int,
+        sem_ch: int,
+        gate_dim: int = 32,
+        dropout: float = 0.15,
+        drop_path: float = 0.10,
+    ):
         super().__init__()
         self.proj_b = nn.Conv2d(backbone_ch, gate_dim, kernel_size=1, bias=False)
         self.proj_s = nn.Conv2d(side_ch, gate_dim, kernel_size=1, bias=False)
         self.proj_sem = nn.Conv2d(sem_ch, gate_dim, kernel_size=1, bias=False)
         self.gate = nn.Sequential(
+            nn.GroupNorm(_gn_groups(gate_dim), gate_dim),
+            nn.SiLU(inplace=True),
             _DWConvGN(gate_dim, gate_dim, k=3, s=1),
             nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
         )
-        self.zero_inj = _make_zero_conv(side_ch, backbone_ch, k=1)
+        nn.init.constant_(self.gate[-1].bias, -0.5)
+
+        self.feat_drop = nn.Dropout2d(p=float(dropout)) if float(dropout) > 0.0 else nn.Identity()
+        self.drop_path = float(drop_path)
+        self.zero_scale = _make_zero_conv(side_ch + 1, backbone_ch, k=1)
+        self.zero_shift = _make_zero_conv(side_ch, backbone_ch, k=1)
 
     def reset_zero_convs(self) -> None:
-        nn.init.zeros_(self.zero_inj.weight)
-        nn.init.zeros_(self.zero_inj.bias)
+        nn.init.zeros_(self.zero_scale.weight)
+        nn.init.zeros_(self.zero_scale.bias)
+        nn.init.zeros_(self.zero_shift.weight)
+        nn.init.zeros_(self.zero_shift.bias)
 
     def forward(
         self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: torch.Tensor
@@ -977,9 +1005,15 @@ class SemanticBGSuppressionGate(nn.Module):
         if sem_feat.shape[-2:] != hw:
             sem_feat = F.interpolate(sem_feat, size=hw, mode="bilinear", align_corners=False)
         side_t = side_feat.to(dtype=backbone_feat.dtype)
-        fg_mask = torch.sigmoid(self.gate(self.proj_b(backbone_feat) + self.proj_s(side_t) + self.proj_sem(sem_feat)))
-        side_clean = side_t * (0.5 + 0.5 * fg_mask)
-        return backbone_feat + self.zero_inj(side_clean), side_clean
+        fg_logit = self.gate(self.proj_b(backbone_feat) + self.proj_s(side_t) + self.proj_sem(sem_feat))
+        fg_mask = torch.sigmoid(fg_logit.float()).to(dtype=backbone_feat.dtype)
+
+        side_clean = side_t * fg_mask
+        side_reg = self.feat_drop(side_clean)
+        gamma_mod = torch.tanh(self.zero_scale(torch.cat((side_reg, fg_mask), dim=1)))
+        beta_mod = self.zero_shift(side_reg)
+        delta_p = backbone_feat * gamma_mod + beta_mod
+        return backbone_feat + _drop_path(delta_p, self.drop_path, self.training), side_clean
 
 
 class ZeroControlInjector(nn.Module):
@@ -1004,22 +1038,39 @@ class ZeroControlInjector(nn.Module):
 
 class AxialBoundaryBoxInjector(nn.Module):
     """
-    Module 4 — Decoupled Horizontal (1x7) & Vertical (7x1) Boundary Injector for `Detect.cv2`.
+    Module 4 — Decoupled Horizontal (1x7), Vertical (7x1) & Local (3x3) Boundary Injector for `Detect.cv2`.
     Enhances bounding-box edge localization without perturbing classification features (`Detect.cv3`).
     """
 
-    def __init__(self, neck_ch: int, side_ch: int, bnd_dim: int = 32, strip_kernel: int = 7):
+    def __init__(
+        self,
+        neck_ch: int,
+        side_ch: int,
+        bnd_dim: int = 32,
+        strip_kernel: int = 7,
+        dropout: float = 0.15,
+        drop_path: float = 0.10,
+    ):
         super().__init__()
         pad = strip_kernel // 2
         self.proj_n = nn.Conv2d(neck_ch, bnd_dim, kernel_size=1, bias=False)
         self.proj_s = nn.Conv2d(side_ch, bnd_dim, kernel_size=1, bias=False)
+        self.in_norm = nn.GroupNorm(_gn_groups(bnd_dim), bnd_dim)
+        self.in_act = nn.SiLU(inplace=True)
+
         self.dw_horiz = nn.Conv2d(bnd_dim, bnd_dim, kernel_size=(1, strip_kernel), padding=(0, pad), groups=bnd_dim, bias=False)
         self.dw_vert = nn.Conv2d(bnd_dim, bnd_dim, kernel_size=(strip_kernel, 1), padding=(pad, 0), groups=bnd_dim, bias=False)
+        self.dw_local = nn.Conv2d(bnd_dim, bnd_dim, kernel_size=3, padding=1, groups=bnd_dim, bias=False)
         self.mix = nn.Sequential(
             nn.Conv2d(bnd_dim, bnd_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(bnd_dim), bnd_dim),
             nn.SiLU(inplace=True),
         )
+        self.bnd_head = nn.Conv2d(bnd_dim, 1, kernel_size=1, bias=True)
+        nn.init.constant_(self.bnd_head.bias, -1.5)
+
+        self.feat_drop = nn.Dropout2d(p=float(dropout)) if float(dropout) > 0.0 else nn.Identity()
+        self.drop_path = float(drop_path)
         self.zero_out = _make_zero_conv(bnd_dim, neck_ch, k=1)
 
     def reset_zero_convs(self) -> None:
@@ -1029,9 +1080,11 @@ class AxialBoundaryBoxInjector(nn.Module):
     def forward(self, neck_feat: torch.Tensor, side_clean: torch.Tensor) -> torch.Tensor:
         if side_clean.shape[-2:] != neck_feat.shape[-2:]:
             side_clean = F.interpolate(side_clean, size=neck_feat.shape[-2:], mode="bilinear", align_corners=False)
-        h = F.silu(self.proj_n(neck_feat) + self.proj_s(side_clean.to(dtype=neck_feat.dtype)), inplace=True)
-        h_axial = self.mix(self.dw_horiz(h) + self.dw_vert(h))
-        return neck_feat + self.zero_out(h_axial)
+        h = self.in_act(self.in_norm(self.proj_n(neck_feat) + self.proj_s(side_clean.to(dtype=neck_feat.dtype))))
+        h_axial = self.mix(self.dw_horiz(h) + self.dw_vert(h) + self.dw_local(h))
+        bnd_prob = torch.sigmoid(self.bnd_head(h_axial).float()).to(dtype=neck_feat.dtype)
+        delta_box = self.zero_out(self.feat_drop(h_axial) * (1.0 + bnd_prob))
+        return neck_feat + _drop_path(delta_box, self.drop_path, self.training)
 
 
 class ParallelPhysicsPriorAdapter(nn.Module):
