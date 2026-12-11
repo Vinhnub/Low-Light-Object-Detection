@@ -998,7 +998,7 @@ class SemanticBGSuppressionGate(nn.Module):
 
     def forward(
         self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hw = backbone_feat.shape[-2:]
         if side_feat.shape[-2:] != hw:
             side_feat = F.interpolate(side_feat, size=hw, mode="bilinear", align_corners=False)
@@ -1013,7 +1013,7 @@ class SemanticBGSuppressionGate(nn.Module):
         gamma_mod = torch.tanh(self.zero_scale(torch.cat((side_reg, fg_mask), dim=1)))
         beta_mod = self.zero_shift(side_reg)
         delta_p = backbone_feat * gamma_mod + beta_mod
-        return backbone_feat + _drop_path(delta_p, self.drop_path, self.training), side_clean
+        return backbone_feat + _drop_path(delta_p, self.drop_path, self.training), side_clean, fg_logit
 
 
 class ZeroControlInjector(nn.Module):
@@ -1029,11 +1029,11 @@ class ZeroControlInjector(nn.Module):
 
     def forward(
         self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: Optional[torch.Tensor] = None
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if side_feat.shape[-2:] != backbone_feat.shape[-2:]:
             side_feat = F.interpolate(side_feat, size=backbone_feat.shape[-2:], mode="bilinear", align_corners=False)
         side_t = side_feat.to(dtype=backbone_feat.dtype)
-        return backbone_feat + self.zero_inj(side_t), side_t
+        return backbone_feat + self.zero_inj(side_t), side_t, None
 
 
 class AxialBoundaryBoxInjector(nn.Module):
@@ -1077,14 +1077,15 @@ class AxialBoundaryBoxInjector(nn.Module):
         nn.init.zeros_(self.zero_out.weight)
         nn.init.zeros_(self.zero_out.bias)
 
-    def forward(self, neck_feat: torch.Tensor, side_clean: torch.Tensor) -> torch.Tensor:
+    def forward(self, neck_feat: torch.Tensor, side_clean: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         if side_clean.shape[-2:] != neck_feat.shape[-2:]:
             side_clean = F.interpolate(side_clean, size=neck_feat.shape[-2:], mode="bilinear", align_corners=False)
         h = self.in_act(self.in_norm(self.proj_n(neck_feat) + self.proj_s(side_clean.to(dtype=neck_feat.dtype))))
         h_axial = self.mix(self.dw_horiz(h) + self.dw_vert(h) + self.dw_local(h))
-        bnd_prob = torch.sigmoid(self.bnd_head(h_axial).float()).to(dtype=neck_feat.dtype)
+        bnd_logit = self.bnd_head(h_axial)
+        bnd_prob = torch.sigmoid(bnd_logit.float()).to(dtype=neck_feat.dtype)
         delta_box = self.zero_out(self.feat_drop(h_axial) * (1.0 + bnd_prob))
-        return neck_feat + _drop_path(delta_box, self.drop_path, self.training)
+        return neck_feat + _drop_path(delta_box, self.drop_path, self.training), bnd_logit
 
 
 class ParallelPhysicsPriorAdapter(nn.Module):
@@ -1211,19 +1212,28 @@ class ParallelPhysicsPriorAdapter(nn.Module):
 
     def inject_backbone(
         self, x_in: torch.Tensor, p3: torch.Tensor, p4: torch.Tensor, p5: torch.Tensor
-    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], List[torch.Tensor]]:
+    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
         s3, s4, s5 = self._extract_side_pyramid(x_in)
         p_outs: List[torch.Tensor] = []
         side_cleans: List[torch.Tensor] = []
+        fg_logits: List[torch.Tensor] = []
         for b_feat, s_feat, inj in zip((p3, p4, p5), (s3, s4, s5), self.injectors):
-            p_out, s_clean = inj(b_feat, s_feat, p5)
+            p_out, s_clean, fg_logit = inj(b_feat, s_feat, p5)
             p_outs.append(p_out)
             side_cleans.append(s_clean)
-        return (p_outs[0], p_outs[1], p_outs[2]), side_cleans
+            if fg_logit is not None:
+                fg_logits.append(fg_logit)
+        return (p_outs[0], p_outs[1], p_outs[2]), side_cleans, fg_logits
 
     def inject_box_boundary(
         self, neck_feats: List[torch.Tensor], side_cleans: List[torch.Tensor]
-    ) -> Optional[List[torch.Tensor]]:
+    ) -> Tuple[Optional[List[torch.Tensor]], List[torch.Tensor]]:
         if self.boundary_injectors is None:
-            return None
-        return [binj(n_f, s_c) for n_f, s_c, binj in zip(neck_feats, side_cleans, self.boundary_injectors)]
+            return None, []
+        box_feats: List[torch.Tensor] = []
+        bnd_logits: List[torch.Tensor] = []
+        for n_f, s_c, binj in zip(neck_feats, side_cleans, self.boundary_injectors):
+            b_feat, bnd_logit = binj(n_f, s_c)
+            box_feats.append(b_feat)
+            bnd_logits.append(bnd_logit)
+        return box_feats, bnd_logits

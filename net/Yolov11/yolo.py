@@ -729,6 +729,8 @@ class BaseModel(nn.Module):
         adapter = getattr(self, "physics_adapter", None)
         tap_p3, tap_p4, tap_p5 = getattr(self, "_prior_backbone_taps", (4, 6, 10))
         side_cleans: Optional[List[torch.Tensor]] = None
+        aux_fg_logits: List[torch.Tensor] = []
+        aux_bnd_logits: List[torch.Tensor] = []
 
         y = []
         for m in self.model:
@@ -739,14 +741,14 @@ class BaseModel(nn.Module):
                     else [x if j == -1 else y[j] for j in m.f]
                 )
             if adapter is not None and isinstance(m, Detect) and side_cleans is not None:
-                box_feats = adapter.inject_box_boundary(x, side_cleans)
+                box_feats, aux_bnd_logits = adapter.inject_box_boundary(x, side_cleans)
                 x = m(x, box_feats=box_feats)
             else:
                 x = m(x)
             y.append(x if m.i in self.save else None)
 
             if adapter is not None and m.i == tap_p5:
-                (p3_inj, p4_inj, p5_inj), side_cleans = adapter.inject_backbone(
+                (p3_inj, p4_inj, p5_inj), side_cleans, aux_fg_logits = adapter.inject_backbone(
                     x_in, y[tap_p3], y[tap_p4], x
                 )
                 y[tap_p3] = p3_inj
@@ -754,6 +756,12 @@ class BaseModel(nn.Module):
                 x = p5_inj
                 if m.i in self.save:
                     y[tap_p5] = p5_inj
+        if self.training and isinstance(x, dict) and (aux_fg_logits or aux_bnd_logits):
+            aux_prior = {"fg_logits": aux_fg_logits, "bnd_logits": aux_bnd_logits}
+            if "one2many" in x and isinstance(x["one2many"], dict):
+                x["one2many"]["aux_prior"] = aux_prior
+            else:
+                x["aux_prior"] = aux_prior
         return x
 
     def fuse(self):
@@ -1287,10 +1295,17 @@ class YOLOv11(nn.Module):
     def forward(self, x: torch.Tensor):
         p3, p4, p5 = self.backbone(x)
         if self.physics_adapter is not None:
-            (p3, p4, p5), side_cleans = self.physics_adapter.inject_backbone(x, p3, p4, p5)
+            (p3, p4, p5), side_cleans, aux_fg_logits = self.physics_adapter.inject_backbone(x, p3, p4, p5)
             neck_feats = self.neck((p3, p4, p5))
-            box_feats = self.physics_adapter.inject_box_boundary(neck_feats, side_cleans)
-            return self.head(neck_feats, box_feats=box_feats)
+            box_feats, aux_bnd_logits = self.physics_adapter.inject_box_boundary(neck_feats, side_cleans)
+            out = self.head(neck_feats, box_feats=box_feats)
+            if self.training and isinstance(out, dict) and (aux_fg_logits or aux_bnd_logits):
+                aux_prior = {"fg_logits": aux_fg_logits, "bnd_logits": aux_bnd_logits}
+                if "one2many" in out and isinstance(out["one2many"], dict):
+                    out["one2many"]["aux_prior"] = aux_prior
+                else:
+                    out["aux_prior"] = aux_prior
+            return out
         neck_feats = self.neck((p3, p4, p5))
         return self.head(neck_feats)
 

@@ -538,7 +538,7 @@ def build_model(local_rank: int, num_classes: int):
             f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
             f"physics_prior={prior_cfg['use_physics_prior']} "
             f"[illum={prior_cfg['use_illum']}, edge={prior_cfg['use_edge']}, "
-            f"bg={prior_cfg['use_bg_gate']}, bnd={prior_cfg['use_boundary']}])"
+            f"bg={prior_cfg['use_bg_gate']}, bnd={prior_cfg['use_boundary']}, aux={opt.use_prior_aux}])"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -801,7 +801,7 @@ if __name__ == "__main__":
             f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n"
             f"cls_weight: {opt.cls_weight} | label_smoothing: {opt.label_smoothing} | vfl: {opt.use_vfl}\n"
             f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} "
+            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}, aux={opt.use_prior_aux}) | freeze_epochs={freeze_epochs} "
             f"(bb={backbone_lr_mult}x, neck={neck_lr_mult}x, new={new_lr_mult}x, l2sp={l2sp_weight}) | freeze_backbone_bn={freeze_bn}\n"
             f"mosaic: {opt.mosaic} | gamma: {opt.gamma} | ema: {opt.ema}(0.997@300)\n\n"
             f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
