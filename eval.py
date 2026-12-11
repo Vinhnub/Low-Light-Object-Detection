@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import time
+import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -744,6 +745,53 @@ def run_final_test_suite(
             f"**{test_results['mAP50_95']:.4f}** | - | {ep_note} |\n"
         )
         write_metrics_lines(metrics_paths, row, mode="a")
+
+    package_best_artifacts(save_folder, metrics_paths)
+
+
+def package_best_artifacts(save_folder: str, metrics_paths: Sequence[str]) -> Optional[str]:
+    """Bundle the 3 best mAP weights + metrics.md into a zip archive and remove rolling last.pth."""
+    if not save_folder or not os.path.isdir(save_folder):
+        return None
+
+    best_tags = ["best_mAP50.pth", "best_mAP75.pth", "best_mAP50_95.pth"]
+    files_to_zip: List[Tuple[str, str]] = []
+    has_best_weight = False
+    for fname in best_tags:
+        fpath = os.path.join(save_folder, fname)
+        if os.path.exists(fpath):
+            files_to_zip.append((fpath, fname))
+            has_best_weight = True
+
+    metrics_file = os.path.join(save_folder, "metrics.md")
+    if not os.path.exists(metrics_file):
+        for cand in metrics_paths:
+            if cand and os.path.exists(cand):
+                metrics_file = cand
+                break
+    if os.path.exists(metrics_file):
+        files_to_zip.append((metrics_file, "metrics.md"))
+
+    if not files_to_zip:
+        return None
+
+    folder_name = os.path.basename(os.path.abspath(save_folder)) or "training"
+    zip_path = os.path.join(save_folder, f"{folder_name}_best.zip")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for src_path, arc_name in files_to_zip:
+            zf.write(src_path, arcname=arc_name)
+
+    last_ckpt = os.path.join(save_folder, "last.pth")
+    if has_best_weight and os.path.exists(last_ckpt):
+        try:
+            os.remove(last_ckpt)
+        except OSError:
+            pass
+
+    size_mb = os.path.getsize(zip_path) / (1024.0 * 1024.0)
+    names = ", ".join(arc for _, arc in files_to_zip)
+    print(f"\n===> [Packaged] Đã nén ({names}) -> {zip_path} ({size_mb:.2f} MB)")
+    return zip_path
 
 
 def parse_args():

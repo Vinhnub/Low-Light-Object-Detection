@@ -369,7 +369,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False, freeze_bn:
 
 
 def checkpoint(epoch: int, lr=None, tag=None):
-    filename = f"epoch_{epoch}.pth" if tag is None else f"{tag}.pth"
+    filename = "last.pth" if tag is None else f"{tag}.pth"
     model_out_path = os.path.join(opt.save_folder, filename)
     if not is_master():
         return model_out_path
@@ -388,11 +388,12 @@ def checkpoint(epoch: int, lr=None, tag=None):
         "num_classes": len(class_names),
         "prior_cfg": saved_prior_cfg,
         "state_dict": eval_m.state_dict(),
-        "model_state_dict": raw_m.state_dict(),
-        "ema_updates": ema.updates if (ema is not None) else 0,
-        "lr": current_lr,
-        "optimizer": optimizer.state_dict(),
     }
+    if tag is None:
+        checkpoint_dict["model_state_dict"] = raw_m.state_dict()
+        checkpoint_dict["ema_updates"] = ema.updates if (ema is not None) else 0
+        checkpoint_dict["lr"] = current_lr
+        checkpoint_dict["optimizer"] = optimizer.state_dict()
     torch.save(checkpoint_dict, model_out_path)
     print(
         "Checkpoint saved to {} (epoch: {}, lr: {:.8f})".format(
@@ -562,11 +563,16 @@ def build_model(local_rank: int, num_classes: int):
     elif opt.start_epoch > 0:
         ckpt_path = os.path.join(opt.save_folder, f"epoch_{opt.start_epoch}.pth")
         if not os.path.exists(ckpt_path):
-            alt_path = f"./weights/train/epoch_{opt.start_epoch}.pth"
-            if os.path.exists(alt_path):
-                ckpt_path = alt_path
-            elif is_master():
-                raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
+            for alt_path in (
+                os.path.join(opt.save_folder, "last.pth"),
+                f"./weights/train/epoch_{opt.start_epoch}.pth",
+            ):
+                if os.path.exists(alt_path):
+                    ckpt_path = alt_path
+                    break
+            else:
+                if is_master():
+                    raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
         is_resume = True
     elif opt.pretrained and str(opt.pretrained).lower() not in {"none", "false", "no"}:
         ckpt_path = opt.pretrained
@@ -930,11 +936,9 @@ if __name__ == "__main__":
                 note_list = []
                 if cur_p > best_precision:
                     best_precision = cur_p
-                    checkpoint(epoch, lr=current_lr, tag="best_Precision")
                     note_list.append("Best Precision")
                 if cur_r > best_recall:
                     best_recall = cur_r
-                    checkpoint(epoch, lr=current_lr, tag="best_Recall")
                     note_list.append("Best Recall")
                 if cur_map50 > best_map50:
                     best_map50 = cur_map50

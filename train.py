@@ -286,7 +286,7 @@ def checkpoint(epoch, lr=None, tag=None):
     os.makedirs("./weights", exist_ok=True)
     os.makedirs(opt.save_folder, exist_ok=True)
 
-    filename = f"epoch_{epoch}.pth" if tag is None else f"{tag}.pth"
+    filename = "last.pth" if tag is None else f"{tag}.pth"
     model_out_path = os.path.join(opt.save_folder, filename)
     current_lr = lr if lr is not None else get_base_lr(optimizer)
     eval_model = ema.ema if (ema is not None) else model
@@ -298,11 +298,12 @@ def checkpoint(epoch, lr=None, tag=None):
         "num_classes": len(class_names),
         "prior_cfg": saved_prior_cfg,
         "state_dict": eval_model.state_dict(),
-        "model_state_dict": model.state_dict(),
-        "ema_updates": ema.updates if (ema is not None) else 0,
-        "lr": current_lr,
-        "optimizer": optimizer.state_dict(),
     }
+    if tag is None:
+        checkpoint_dict["model_state_dict"] = model.state_dict()
+        checkpoint_dict["ema_updates"] = ema.updates if (ema is not None) else 0
+        checkpoint_dict["lr"] = current_lr
+        checkpoint_dict["optimizer"] = optimizer.state_dict()
     torch.save(checkpoint_dict, model_out_path)
     print(
         "Checkpoint saved to {} (epoch: {}, lr: {:.8f})".format(
@@ -430,9 +431,13 @@ def build_model(num_classes: int):
     elif opt.start_epoch > 0:
         ckpt_path = os.path.join(opt.save_folder, f"epoch_{opt.start_epoch}.pth")
         if not os.path.exists(ckpt_path):
-            alt_path = f"./weights/train/epoch_{opt.start_epoch}.pth"
-            if os.path.exists(alt_path):
-                ckpt_path = alt_path
+            for alt_path in (
+                os.path.join(opt.save_folder, "last.pth"),
+                f"./weights/train/epoch_{opt.start_epoch}.pth",
+            ):
+                if os.path.exists(alt_path):
+                    ckpt_path = alt_path
+                    break
             else:
                 raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
         is_resume = True
@@ -760,11 +765,9 @@ if __name__ == "__main__":
             note_list = []
             if cur_p > best_precision:
                 best_precision = cur_p
-                checkpoint(epoch, lr=current_lr, tag="best_Precision")
                 note_list.append("Best Precision")
             if cur_r > best_recall:
                 best_recall = cur_r
-                checkpoint(epoch, lr=current_lr, tag="best_Recall")
                 note_list.append("Best Recall")
             if cur_map50 > best_map50:
                 best_map50 = cur_map50
