@@ -40,8 +40,8 @@ class ModelEMA:
     def __init__(
         self,
         model: nn.Module,
-        decay: float = 0.9999,
-        tau: float = 2000.0,
+        decay: float = 0.997,
+        tau: float = 300.0,
         updates: int = 0,
     ):
         self.ema = copy.deepcopy(de_parallel(model)).eval()  # FP32 EMA
@@ -74,6 +74,65 @@ class ModelEMA:
                 torch._foreach_add_(self._ema_fp, self._mod_fp, alpha=1.0 - d)
 
 
+class PretrainedWeightAnchor:
+    """
+    Decoupled L2-SP Starting-Point Regularization anchoring pretrained Conv/Linear weights
+    (`tier in {'backbone', 'neck_head'}`, `ndim >= 2`) toward COCO initialization `theta_0`.
+    """
+
+    def __init__(self, optimizer: torch.optim.Optimizer, weight: float = 2.0):
+        self.weight = float(weight)
+        self._groups: List[Tuple[dict, List[torch.Tensor], List[torch.Tensor]]] = []
+        if self.weight <= 0.0:
+            return
+        for pg in optimizer.param_groups:
+            if pg.get("tier") not in {"backbone", "neck_head"}:
+                continue
+            params = [p for p in pg["params"] if p.ndim >= 2]
+            if not params:
+                continue
+            anchors = [p.detach().clone() for p in params]
+            self._groups.append((pg, params, anchors))
+
+    @torch.no_grad()
+    def step(self) -> None:
+        if self.weight <= 0.0 or not self._groups:
+            return
+        for pg, params, anchors in self._groups:
+            alpha = min(float(pg["lr"]) * self.weight, 0.1)
+            if alpha <= 0.0:
+                continue
+            active_p = []
+            active_a = []
+            for p, a in zip(params, anchors):
+                if p.requires_grad:
+                    active_p.append(p)
+                    active_a.append(a)
+            if active_p:
+                torch._foreach_lerp_(active_p, active_a, alpha)
+
+
+def get_base_lr(optimizer: torch.optim.Optimizer) -> float:
+    """Recover base scheduler LR before tier multipliers from param_groups[0]."""
+    pg0 = optimizer.param_groups[0]
+    return float(pg0["lr"]) / max(float(pg0.get("lr_mult", 1.0)), 1e-8)
+
+
+def apply_backbone_unfreeze_warmup(
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    freeze_epochs: int,
+    warmup_epochs: int = 5,
+) -> None:
+    """Apply stateless linear warmup on backbone param groups right after staged unfreezing."""
+    if freeze_epochs <= 0 or warmup_epochs <= 0 or not (freeze_epochs < epoch <= freeze_epochs + warmup_epochs):
+        return
+    ramp = float(epoch - freeze_epochs) / float(warmup_epochs + 1)
+    for pg in optimizer.param_groups:
+        if pg.get("tier") == "backbone" or pg.get("is_backbone"):
+            pg["lr"] = pg["lr"] * ramp
+
+
 def smart_optimizer(
     model: nn.Module,
     name: str = "Adam",
@@ -81,67 +140,118 @@ def smart_optimizer(
     momentum: float = 0.937,
     decay: float = 5e-5,
     backbone_lr_mult: float = 1.0,
+    neck_lr_mult: float = 1.0,
+    new_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics 3-group smart optimizer (with optional differential backbone LR):
-      - g0: Normalization weights (no weight_decay)
-      - g1: Conv / Linear weights (with weight_decay)
-      - g2: Biases (no weight_decay)
+    Ultralytics smart optimizer with optional 3-tier Differential Learning Rates:
+      - `neck_head`: Pretrained Neck & Head parameters (`lr * neck_lr_mult`)
+      - `backbone`: Pretrained Backbone parameters (`lr * backbone_lr_mult`)
+      - `new`: Newly added modules (`physics_adapter.*`) & final classifier (`cv3.*.2.*`) (`lr * new_lr_mult`)
     """
     raw_model = de_parallel(model)
-    bn = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
-    use_diff_bb = abs(float(backbone_lr_mult) - 1.0) > 1e-9
-    backbone_target = _get_backbone_target(raw_model) if use_diff_bb else None
-    bb_mod_ids = {id(m) for m in backbone_target.modules()} if backbone_target is not None else set()
+    use_diff_lr = (
+        abs(float(backbone_lr_mult) - 1.0) > 1e-9
+        or abs(float(neck_lr_mult) - 1.0) > 1e-9
+        or abs(float(new_lr_mult) - 1.0) > 1e-9
+    )
 
-    g = ([], [], [])
-    g_bb = ([], [], [])
+    n_backbone = 11
+    if hasattr(raw_model, "yaml") and isinstance(raw_model.yaml, dict) and "backbone" in raw_model.yaml:
+        n_backbone = len(raw_model.yaml["backbone"])
+
+    new_param_ids = set()
+    for mod in raw_model.modules():
+        if getattr(mod, "is_new_module", False):
+            for p in mod.parameters():
+                new_param_ids.add(id(p))
+
+    bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
+    no_decay_ids = set()
+    decay_ids = set()
     for v in raw_model.modules():
-        target_g = g_bb if id(v) in bb_mod_ids else g
         if hasattr(v, "bias") and isinstance(v.bias, nn.Parameter):
-            target_g[2].append(v.bias)
-        if isinstance(v, bn):
-            target_g[0].append(v.weight)
+            no_decay_ids.add(id(v.bias))
+        if isinstance(v, bn_types):
+            if hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
+                no_decay_ids.add(id(v.weight))
         elif hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
-            target_g[1].append(v.weight)
+            decay_ids.add(id(v.weight))
+
+    def _classify_tier(param_name: str, param: nn.Parameter) -> str:
+        if not use_diff_lr:
+            return "neck_head"
+        if id(param) in new_param_ids or param_name.startswith("physics_adapter."):
+            return "new"
+        if ".cv3." in param_name and ".2." in param_name:
+            return "new"
+        if param_name.startswith("backbone."):
+            return "backbone"
+        if param_name.startswith("model."):
+            parts = param_name.split(".")
+            if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) < n_backbone:
+                return "backbone"
+        return "neck_head"
+
+    tier_mults = {
+        "neck_head": float(neck_lr_mult),
+        "backbone": float(backbone_lr_mult),
+        "new": float(new_lr_mult),
+    }
+    buckets: Dict[Tuple[str, bool], List[nn.Parameter]] = {}
+    for pname, p in raw_model.named_parameters():
+        tier = _classify_tier(pname, p)
+        apply_wd = (id(p) in decay_ids) and (id(p) not in no_decay_ids)
+        buckets.setdefault((tier, apply_wd), []).append(p)
+
+    ordered_keys = [
+        ("neck_head", False),
+        ("neck_head", True),
+        ("backbone", False),
+        ("backbone", True),
+        ("new", False),
+        ("new", True),
+    ]
+    param_groups = []
+    for key in ordered_keys:
+        params = buckets.get(key, [])
+        if not params:
+            continue
+        tier, apply_wd = key
+        mult = tier_mults[tier]
+        param_groups.append(
+            {
+                "params": params,
+                "lr": lr * mult,
+                "weight_decay": decay if apply_wd else 0.0,
+                "tier": tier,
+                "lr_mult": mult,
+                "is_backbone": (tier == "backbone"),
+            }
+        )
 
     opt_name = name.upper()
-    init_params = g[2] if g[2] else g[1]
     if opt_name == "ADAM":
-        optimizer = torch.optim.Adam(init_params, lr=lr, betas=(momentum, 0.999))
+        optimizer = torch.optim.Adam(param_groups, lr=lr, betas=(momentum, 0.999))
     elif opt_name == "ADAMW":
-        optimizer = torch.optim.AdamW(
-            init_params, lr=lr, betas=(momentum, 0.999), weight_decay=0.0
-        )
+        optimizer = torch.optim.AdamW(param_groups, lr=lr, betas=(momentum, 0.999))
     elif opt_name == "SGD":
-        optimizer = torch.optim.SGD(init_params, lr=lr, momentum=momentum, nesterov=True)
+        optimizer = torch.optim.SGD(param_groups, lr=lr, momentum=momentum, nesterov=True)
     else:
         raise NotImplementedError(f"Optimizer {name} not implemented.")
 
-    optimizer.param_groups[0]["is_backbone"] = False
-    if g[2] and g[1]:
-        optimizer.add_param_group({"params": g[1], "weight_decay": decay, "is_backbone": False})
-    elif not g[2]:
-        optimizer.param_groups[0]["weight_decay"] = decay
-    if g[0]:
-        optimizer.add_param_group({"params": g[0], "weight_decay": 0.0, "is_backbone": False})
-
-    bb_lr = lr * float(backbone_lr_mult)
-    if any(g_bb):
-        if g_bb[2]:
-            optimizer.add_param_group({"params": g_bb[2], "lr": bb_lr, "weight_decay": 0.0, "is_backbone": True})
-        if g_bb[1]:
-            optimizer.add_param_group({"params": g_bb[1], "lr": bb_lr, "weight_decay": decay, "is_backbone": True})
-        if g_bb[0]:
-            optimizer.add_param_group({"params": g_bb[0], "lr": bb_lr, "weight_decay": 0.0, "is_backbone": True})
-
     if verbose:
-        diff_msg = f" | backbone_lr={bb_lr:g}" if any(g_bb) else ""
+        diff_msg = (
+            f" | tiers(bb={backbone_lr_mult}x, neck={neck_lr_mult}x, new={new_lr_mult}x)"
+            if use_diff_lr
+            else ""
+        )
+        n_no_wd = sum(len(pg["params"]) for pg in param_groups if pg["weight_decay"] == 0.0)
+        n_wd = sum(len(pg["params"]) for pg in param_groups if pg["weight_decay"] > 0.0)
         print(
-            f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}{diff_msg}) with parameter groups: "
-            f"{len(g[0]) + len(g_bb[0])} weight(decay=0.0), {len(g[1]) + len(g_bb[1])} weight(decay={decay}), "
-            f"{len(g[2]) + len(g_bb[2])} bias(decay=0.0)"
+            f"===> Optimizer: {type(optimizer).__name__}(lr={lr}, momentum={momentum}{diff_msg}) "
+            f"with parameter groups: {n_wd} wd, {n_no_wd} no_wd"
         )
     return optimizer
 

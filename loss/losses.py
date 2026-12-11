@@ -19,6 +19,7 @@ from loss.loss_utils import (
     BCEBlurWithLogitsLoss,
     FocalLoss,
     QFocalLoss,
+    VarifocalBCELoss,
     bbox_iou,
     smooth_BCE,
 )
@@ -37,11 +38,15 @@ DEFAULT_HYP: Dict[str, float] = {
     "label_smoothing": 0.0, # label smoothing epsilon
 }
 
-# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml)
+# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + VFL)
 DEFAULT_V11_HYP: Dict[str, float] = {
-    "box": 7.5,             # box loss gain
-    "cls": 0.5,             # cls loss gain
-    "dfl": 1.5,             # dfl / l1 box regression loss gain
+    "box": 7.5,              # box loss gain
+    "cls": 0.5,              # cls loss gain
+    "dfl": 1.5,              # dfl / l1 box regression loss gain
+    "label_smoothing": 0.0,  # foreground classification label smoothing epsilon
+    "use_vfl": 1.0,          # 1.0 enables Quality-Aware VarifocalBCELoss (0.0 = standard BCE)
+    "vfl_alpha": 0.75,       # Varifocal background scaling alpha
+    "vfl_gamma": 1.0,        # Varifocal background focusing gamma
 }
 
 
@@ -63,12 +68,13 @@ def _get_detect_head(model: nn.Module) -> nn.Module:
 
 
 def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[str, float]:
-    """Extract YOLOv11/YOLOv26 loss gains from dict or argparse Namespace."""
+    """Extract YOLOv11/YOLOv26 loss gains and VFL settings from dict or argparse Namespace."""
     h = dict(DEFAULT_V11_HYP)
     if hyp is None:
         return h
+    extra_keys = ("label_smoothing", "use_vfl", "vfl_alpha", "vfl_gamma")
     if isinstance(hyp, dict):
-        for k in ("box", "cls", "dfl"):
+        for k in ("box", "cls", "dfl", *extra_keys):
             if hyp.get(k) is not None:
                 h[k] = float(hyp[k])
         return h
@@ -84,6 +90,10 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         h["dfl"] = float(hyp.dfl_weight)
     elif getattr(hyp, "dfl", None) is not None:
         h["dfl"] = float(hyp.dfl)
+    for k in extra_keys:
+        val = getattr(hyp, k, None)
+        if val is not None:
+            h[k] = float(val)
     return h
 
 
@@ -695,7 +705,18 @@ class YOLOv11DetectionLoss(nn.Module):
         m = _get_detect_head(model)
 
         self.hyp = _resolve_v11_hyp(hyp)
-        self.bce = nn.BCEWithLogitsLoss(reduction="none")
+        self.label_smoothing = float(self.hyp.get("label_smoothing", 0.0))
+        self.cp, self.cn = smooth_BCE(eps=self.label_smoothing)
+        self.use_vfl = bool(self.hyp.get("use_vfl", 1.0) > 0.5)
+        self.bce = (
+            VarifocalBCELoss(
+                alpha=self.hyp.get("vfl_alpha", 0.75),
+                gamma=self.hyp.get("vfl_gamma", 1.0),
+                reduction="none",
+            )
+            if self.use_vfl
+            else nn.BCEWithLogitsLoss(reduction="none")
+        )
         self.stride = m.stride.to(device)
         self.nc = m.nc
         self.no = m.nc + m.reg_max * 4
@@ -801,8 +822,22 @@ class YOLOv11DetectionLoss(nn.Module):
         target_scores_sum = max(target_scores.sum(), 1)
         loss = torch.zeros(3, device=device)
 
-        # Cls loss
-        loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum
+        # Cls loss (with optional foreground label smoothing & Varifocal weighting)
+        if self.label_smoothing > 0.0:
+            fg_quality = target_scores.sum(dim=-1, keepdim=True)
+            if self.nc > 1:
+                cls_targets = target_scores * (self.cp - self.cn) + fg_quality * self.cn
+            else:
+                cls_targets = target_scores * self.cp
+        else:
+            cls_targets = target_scores
+        if isinstance(self.bce, VarifocalBCELoss):
+            loss[1] = (
+                self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask).sum()
+                / target_scores_sum
+            )
+        else:
+            loss[1] = self.bce(pred_scores, cls_targets.to(dtype)).sum() / target_scores_sum
 
         # Box & DFL/L1 loss
         if fg_mask.sum():

@@ -7,10 +7,11 @@ Includes:
 """
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 def smooth_BCE(eps: float = 0.1) -> Tuple[float, float]:
@@ -108,6 +109,57 @@ class QFocalLoss(nn.Module):
             return loss.sum()
         else:
             return loss
+
+
+class VarifocalBCELoss(nn.Module):
+    """
+    Quality-Aware Varifocal Classification Loss (Zhang et al., CVPR 2021) adapted for YOLOv11.
+
+    - Foreground anchors (`fg_mask == True`): keeps full un-attenuated BCE weight (`1.0`) on
+      TaskAlignedAssigner quality targets `q in (0, 1]` to preserve Recall.
+    - Background anchors (`fg_mask == False`): applies detached focal modulating weight
+      `alpha * p^gamma` so massive easy dark background grids do not overwhelm rare dim objects.
+    """
+
+    def __init__(
+        self,
+        alpha: float = 0.75,
+        gamma: float = 1.0,
+        reduction: str = "none",
+    ):
+        super().__init__()
+        self.alpha = float(alpha)
+        self.gamma = float(gamma)
+        self.reduction = reduction
+
+    def forward(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        fg_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        bce = F.binary_cross_entropy_with_logits(pred, target, reduction="none")
+        if self.gamma <= 0.0:
+            loss = bce
+        else:
+            if fg_mask is not None:
+                pos_mask = fg_mask.bool()
+                if pos_mask.ndim == pred.ndim - 1:
+                    pos_mask = pos_mask.unsqueeze(-1).expand_as(pred)
+            else:
+                pos_mask = target > 0.0
+
+            with torch.no_grad():
+                p = torch.sigmoid(pred.float())
+                bg_weight = (self.alpha * p.pow(self.gamma)).to(dtype=bce.dtype)
+                weight = torch.where(pos_mask, torch.ones_like(bg_weight), bg_weight)
+            loss = bce * weight
+
+        if self.reduction == "mean":
+            return loss.mean()
+        elif self.reduction == "sum":
+            return loss.sum()
+        return loss
 
 
 def bbox_iou(

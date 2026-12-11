@@ -386,8 +386,14 @@ def option():
     parser.add_argument(
         "--label_smoothing",
         type=float,
-        default=0.0,
-        help="Label smoothing epsilon for classification BCE (default: 0.0)",
+        default=0.05,
+        help="Label smoothing epsilon for classification BCE (default: 0.05)",
+    )
+    parser.add_argument(
+        "--use_vfl",
+        type=_str2bool,
+        default=True,
+        help="Use Quality-Aware Varifocal Classification Loss for YOLOv11/YOLOv26 (default: True)",
     )
     parser.add_argument(
         "--iou_type",

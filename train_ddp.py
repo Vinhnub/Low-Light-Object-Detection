@@ -37,8 +37,11 @@ from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
     ModelEMA,
+    PretrainedWeightAnchor,
+    apply_backbone_unfreeze_warmup,
     build_yolo_model,
     de_parallel,
+    get_base_lr,
     get_model_family,
     get_prior_cfg_from_opt,
     keep_frozen_backbone_bn_eval,
@@ -289,8 +292,11 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False, freeze_bn:
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
+            scale_before = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
+            if l2sp is not None and scaler.get_scale() >= scale_before:
+                l2sp.step()
         else:
             preds = model(imgs)
             loss, loss_items = criterion(preds, targets)
@@ -299,6 +305,8 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False, freeze_bn:
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
             optimizer.step()
+            if l2sp is not None:
+                l2sp.step()
 
         if ema is not None:
             ema.update(model)
@@ -317,7 +325,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False, freeze_bn:
                     "Box": f"{lbox_avg:.4f}",
                     aux_label: f"{lobj_avg:.4f}",
                     "Cls": f"{lcls_avg:.4f}",
-                    "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
+                    "lr": f"{get_base_lr(optimizer):.6f}",
                 }
             )
 
@@ -332,7 +340,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False, freeze_bn:
                     aux_label,
                     lobj_avg,
                     lcls_avg,
-                    optimizer.param_groups[0]["lr"],
+                    get_base_lr(optimizer),
                 )
             )
             loss_items_last10.zero_()
@@ -369,7 +377,7 @@ def checkpoint(epoch: int, lr=None, tag=None):
     os.makedirs("./weights", exist_ok=True)
     os.makedirs(opt.save_folder, exist_ok=True)
 
-    current_lr = lr if lr is not None else optimizer.param_groups[0]["lr"]
+    current_lr = lr if lr is not None else get_base_lr(optimizer)
     raw_m = get_model_module(model)
     eval_m = ema.ema if (ema is not None) else raw_m
     adapter = getattr(raw_m, "physics_adapter", None)
@@ -584,7 +592,12 @@ def build_model(local_rank: int, num_classes: int):
     return net, checkpoint_data
 
 
-def make_scheduler(lr=None, backbone_lr_mult: float = 1.0):
+def make_scheduler(
+    lr=None,
+    backbone_lr_mult: float = 1.0,
+    neck_lr_mult: float = 1.0,
+    new_lr_mult: float = 1.0,
+):
     train_lr = lr if lr is not None else opt.lr
     optimizer = smart_optimizer(
         model,
@@ -593,6 +606,8 @@ def make_scheduler(lr=None, backbone_lr_mult: float = 1.0):
         momentum=opt.momentum,
         decay=opt.weight_decay,
         backbone_lr_mult=backbone_lr_mult,
+        neck_lr_mult=neck_lr_mult,
+        new_lr_mult=new_lr_mult,
         verbose=is_master(),
     )
 
@@ -693,8 +708,16 @@ if __name__ == "__main__":
     freeze_epochs = opt.freeze_epochs if has_weights else 0
     freeze_bn = bool(opt.freeze_backbone_bn) if has_weights else False
     backbone_lr_mult = 0.1 if freeze_epochs > 0 else 1.0
+    neck_lr_mult = 0.25 if freeze_epochs > 0 else 1.0
+    new_lr_mult = 1.5 if freeze_epochs > 0 else 1.0
+    l2sp_weight = 2.0 if freeze_epochs > 0 else 0.0
 
-    optimizer, scheduler = make_scheduler(lr=resume_lr, backbone_lr_mult=backbone_lr_mult)
+    optimizer, scheduler = make_scheduler(
+        lr=resume_lr,
+        backbone_lr_mult=backbone_lr_mult,
+        neck_lr_mult=neck_lr_mult,
+        new_lr_mult=new_lr_mult,
+    )
 
     if (
         checkpoint_data is not None
@@ -706,7 +729,7 @@ if __name__ == "__main__":
             optimizer.load_state_dict(checkpoint_data["optimizer"])
             target_lr = resume_lr if resume_lr is not None else opt.lr
             for param_group in optimizer.param_groups:
-                mult = backbone_lr_mult if param_group.get("is_backbone") else 1.0
+                mult = float(param_group.get("lr_mult", 1.0))
                 param_group["lr"] = target_lr * mult
             if is_master():
                 print("===> Đã khôi phục trạng thái optimizer từ checkpoint")
@@ -730,6 +753,7 @@ if __name__ == "__main__":
         ema.updates = int(checkpoint_data.get("ema_updates", 0))
         if is_master():
             print(f"===> Đã khôi phục trạng thái ModelEMA (updates={ema.updates})")
+    l2sp = PretrainedWeightAnchor(optimizer, weight=l2sp_weight) if l2sp_weight > 0.0 else None
 
     map50_history = []
     map75_history = []
@@ -769,10 +793,11 @@ if __name__ == "__main__":
             f"iou_type: {opt.iou_type}\n"
             f"box_weight: {opt.box_weight}\n"
             f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n"
-            f"cls_weight: {opt.cls_weight}\n"
+            f"cls_weight: {opt.cls_weight} | label_smoothing: {opt.label_smoothing} | vfl: {opt.use_vfl}\n"
             f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} (bb_lr={backbone_lr_mult}x) | freeze_backbone_bn={freeze_bn}\n"
-            f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n"
+            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} "
+            f"(bb={backbone_lr_mult}x, neck={neck_lr_mult}x, new={new_lr_mult}x, l2sp={l2sp_weight}) | freeze_backbone_bn={freeze_bn}\n"
+            f"mosaic: {opt.mosaic} | gamma: {opt.gamma} | ema: {opt.ema}(0.997@300)\n\n"
             f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
             f"|---|---|---|---|---|---|---|---|---|---|---|---|\n"
         )
@@ -826,13 +851,8 @@ if __name__ == "__main__":
                     f"({unfreeze_note}, bb_lr={backbone_lr_mult}x, warmup 5 ep)."
                 )
 
-        if not backbone_frozen and freeze_epochs > 0 and freeze_epochs < epoch <= freeze_epochs + 5:
-            ramp = float(epoch - freeze_epochs) / 6.0
-            for pg in optimizer.param_groups:
-                if pg.get("is_backbone"):
-                    pg["lr"] = pg["lr"] * ramp
-
-        current_lr = optimizer.param_groups[0]["lr"]
+        apply_backbone_unfreeze_warmup(optimizer, epoch, freeze_epochs, warmup_epochs=5)
+        current_lr = get_base_lr(optimizer)
         epoch_loss, pic_num, detailed_losses = train(
             epoch, local_rank, backbone_frozen=backbone_frozen, freeze_bn=freeze_bn
         )
