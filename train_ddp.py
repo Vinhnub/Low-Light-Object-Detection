@@ -1,5 +1,5 @@
 import os
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 # Giới hạn số luồng CPU của OpenMP/MKL để tránh tranh chấp CPU giữa các worker trên Kaggle (4 vCPU)
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -38,9 +38,13 @@ from measure import VOC_CLASSES, metrics
 from net import (
     ModelEMA,
     build_yolo_model,
+    de_parallel,
     get_model_family,
+    get_prior_cfg_from_opt,
+    keep_frozen_backbone_bn_eval,
     load_yolo_checkpoint,
     non_max_suppression,
+    set_backbone_trainable,
     smart_optimizer,
 )
 
@@ -204,8 +208,27 @@ def save_training_visual_sample(img_tensor, targets_tensor, class_names, save_di
     cv2.imwrite(os.path.join(save_dir, "test.png"), pred_img)
 
 
-def train(epoch: int, local_rank: int):
+def wrap_ddp(net: torch.nn.Module, local_rank: int) -> torch.nn.Module:
+    if not dist.is_initialized():
+        return net
+    ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if opt.gpu_mode else {}
+    return DDP(net, find_unused_parameters=False, **ddp_kwargs)
+
+
+def sync_backbone_freeze_state(trainable: bool, local_rank: int) -> None:
+    """Toggle backbone trainability and rebuild DDP buckets cleanly across ranks."""
+    global model
+    raw_net = get_model_module(model)
+    set_backbone_trainable(raw_net, trainable)
+    if dist.is_initialized():
+        model = None
+        dist.barrier()
+        model = wrap_ddp(raw_net, local_rank)
+
+
+def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     model.train()
+    keep_frozen_backbone_bn_eval(model, backbone_frozen)
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
             if is_master():
@@ -349,10 +372,13 @@ def checkpoint(epoch: int, lr=None, tag=None):
     current_lr = lr if lr is not None else optimizer.param_groups[0]["lr"]
     raw_m = get_model_module(model)
     eval_m = ema.ema if (ema is not None) else raw_m
+    adapter = getattr(raw_m, "physics_adapter", None)
+    saved_prior_cfg = adapter.get_config() if adapter is not None else {"use_physics_prior": False}
     checkpoint_dict = {
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "prior_cfg": saved_prior_cfg,
         "state_dict": eval_m.state_dict(),
         "model_state_dict": raw_m.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -497,9 +523,13 @@ def load_datasets():
 
 
 def build_model(local_rank: int, num_classes: int):
+    prior_cfg = get_prior_cfg_from_opt(opt)
     if is_master():
         print(
-            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})"
+            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
+            f"physics_prior={prior_cfg['use_physics_prior']} "
+            f"[illum={prior_cfg['use_illum']}, edge={prior_cfg['use_edge']}, "
+            f"bg={prior_cfg['use_bg_gate']}, bnd={prior_cfg['use_boundary']}])"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -509,6 +539,7 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        prior_cfg=prior_cfg,
     )
 
     if opt.gpu_mode:
@@ -546,16 +577,9 @@ def build_model(local_rank: int, num_classes: int):
 
     # Đồng bộ BatchNorm và bọc model bằng DistributedDataParallel khi chạy đa GPU
     if dist.is_initialized():
-        # if get_world_size() > 1:
-        #     net = torch.nn.SyncBatchNorm.convert_sync_batchnorm(net).to(local_rank)
         if is_master():
             print(f"===> Sử dụng DistributedDataParallel (DDP) trên {get_world_size()} GPUs!")
-        net = DDP(
-            net,
-            device_ids=[local_rank],
-            output_device=local_rank,
-            find_unused_parameters=False,
-        )
+        net = wrap_ddp(net, local_rank)
 
     return net, checkpoint_data
 
@@ -736,6 +760,10 @@ if __name__ == "__main__":
             f.write(f"box_weight: {opt.box_weight}\n")
             f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
             f.write(f"cls_weight: {opt.cls_weight}\n")
+            f.write(
+                f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
+                f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={opt.freeze_epochs}\n"
+            )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
                 f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
@@ -764,9 +792,24 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
+    has_pretrained = str(opt.pretrained).lower() not in {"none", "false", "no", ""}
+    freeze_epochs = opt.freeze_epochs if (has_pretrained or opt.resume or opt.start_epoch > 0) else 0
+    backbone_frozen = False
+    if freeze_epochs > 0 and start_epoch < freeze_epochs:
+        sync_backbone_freeze_state(False, local_rank)
+        backbone_frozen = True
+        if is_master():
+            print(f"===> [Staged Freeze] Đóng băng Backbone COCO trong {freeze_epochs} epochs đầu; train Side-Adapter + Neck + Head.")
+
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
+        if backbone_frozen and epoch > freeze_epochs:
+            sync_backbone_freeze_state(True, local_rank)
+            backbone_frozen = False
+            if is_master():
+                print(f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end.")
+
         current_lr = optimizer.param_groups[0]["lr"]
-        epoch_loss, pic_num, detailed_losses = train(epoch, local_rank)
+        epoch_loss, pic_num, detailed_losses = train(epoch, local_rank, backbone_frozen=backbone_frozen)
         scheduler.step()
         if hasattr(criterion, "update"):
             criterion.update()
@@ -874,8 +917,14 @@ if __name__ == "__main__":
             if opt.gpu_mode:
                 torch.cuda.empty_cache()
 
+    # Destroy DDP process group before Rank 0 runs single-GPU Final Test (prevents NCCL 10-min timeout)
+    run_final_test = is_master()
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
+
     # Tự động đánh giá tập TEST bằng checkpoint tốt nhất trên rank 0 sau khi kết thúc huấn luyện
-    if is_master():
+    if run_final_test:
         final_ckpt = (
             best_model_path
             if (best_model_path and os.path.exists(best_model_path))
@@ -924,7 +973,3 @@ if __name__ == "__main__":
                     f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                     f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
                 )
-
-    if dist.is_initialized():
-        dist.barrier()
-        dist.destroy_process_group()

@@ -15,7 +15,10 @@ from net import Yolov5, Yolov11, Yolov26
 from net.Yolov11.utils import (
     ModelEMA,
     de_parallel,
+    get_prior_cfg_from_opt,
+    keep_frozen_backbone_bn_eval,
     non_max_suppression,
+    set_backbone_trainable,
     smart_optimizer,
 )
 
@@ -115,6 +118,7 @@ def build_yolo_model(
     cfg: Optional[str] = None,
     modular: bool = False,
     end2end: Optional[bool] = None,
+    prior_cfg: Optional[Dict[str, Any]] = None,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
@@ -129,7 +133,7 @@ def build_yolo_model(
                 kwargs["end2end"] = end2end
             return Yolov26.DetectionModel(**kwargs)
         if family == "yolov11":
-            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
+            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes, prior_cfg=prior_cfg)
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
     if key not in MODEL_BUILDERS:
@@ -141,6 +145,8 @@ def build_yolo_model(
     kwargs = {"num_classes": num_classes, "in_channels": in_channels, "modular": modular}
     if family == "yolov26" and end2end is not None:
         kwargs["end2end"] = end2end
+    if family == "yolov11" and prior_cfg is not None:
+        kwargs["prior_cfg"] = prior_cfg
     return builder(**kwargs)
 
 
@@ -180,4 +186,7 @@ __all__ = [
     "de_parallel",
     "smart_optimizer",
     "non_max_suppression",
+    "get_prior_cfg_from_opt",
+    "set_backbone_trainable",
+    "keep_frozen_backbone_bn_eval",
 ]

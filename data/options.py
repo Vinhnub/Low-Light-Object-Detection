@@ -161,6 +161,50 @@ def option():
         default=False,
         help="turn True to train with warmup",
     )
+    parser.add_argument(
+        "--freeze_epochs",
+        type=int,
+        default=8,
+        help="Initial epochs to freeze pretrained COCO backbone while Side-Adapter, Neck & Head warm up (default: 8, 0 disables)",
+    )
+
+    # 2b. Minimal Parallel Physics-Prior Side-Adapter toggles (M1..M4)
+    parser.add_argument(
+        "--use_physics_prior",
+        type=_str2bool,
+        default=True,
+        help="Enable Parallel Physics-Prior Side-Adapter on YOLOv11 (False = pure YOLOv11 baseline)",
+    )
+    parser.add_argument(
+        "--use_illum",
+        type=_str2bool,
+        default=True,
+        help="Enable M1: Retinex Illumination Prior",
+    )
+    parser.add_argument(
+        "--use_edge",
+        type=_str2bool,
+        default=True,
+        help="Enable M2: Fast 2D Haar Noise-Gated Edge Prior",
+    )
+    parser.add_argument(
+        "--use_bg_gate",
+        type=_str2bool,
+        default=True,
+        help="Enable M3: Soft-Residual Semantic BG Suppression Gate",
+    )
+    parser.add_argument(
+        "--use_boundary",
+        type=_str2bool,
+        default=True,
+        help="Enable M4: Decoupled Axial Boundary Box Injector for Detect.cv2",
+    )
+    parser.add_argument(
+        "--side_base",
+        type=int,
+        default=None,
+        help="Optional side pyramid base width (default: auto by model scale, 32 for yolov11s)",
+    )
 
     # 3. Dataset paths & Selection
     parser.add_argument(

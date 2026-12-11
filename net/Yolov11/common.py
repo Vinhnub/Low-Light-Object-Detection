@@ -13,7 +13,7 @@ Includes:
 
 import math
 import warnings
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -827,3 +827,350 @@ class C3TR(C3):
         super().__init__(c1, c2, n, shortcut, g, e)
         c_ = int(c2 * e)
         self.m = TransformerBlock(c_, c_, 4, n)
+
+
+# ==================================================================================================
+# Minimal Parallel Physics-Prior Side-Adapter (M1..M4, Zero-Init ControlNet Style)
+# ==================================================================================================
+
+def _gn_groups(channels: int) -> int:
+    """Largest valid GroupNorm group count dividing `channels`."""
+    for g in (8, 4, 2, 1):
+        if channels % g == 0:
+            return g
+    return 1
+
+
+class _DWConvGN(nn.Module):
+    """Depthwise-separable Conv + GroupNorm + SiLU block (batch-size & DDP friendly)."""
+
+    def __init__(self, c1: int, c2: int, k: int = 3, s: int = 1):
+        super().__init__()
+        self.dw = nn.Conv2d(c1, c1, kernel_size=k, stride=s, padding=k // 2, groups=c1, bias=False)
+        self.pw = nn.Conv2d(c1, c2, kernel_size=1, stride=1, padding=0, bias=False)
+        self.norm = nn.GroupNorm(_gn_groups(c2), c2)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.norm(self.pw(self.dw(x))))
+
+
+def _make_zero_conv(c1: int, c2: int, k: int = 1) -> nn.Conv2d:
+    """Zero-initialized Conv2d preserving exact COCO pretrained output at Epoch 0."""
+    conv = nn.Conv2d(c1, c2, kernel_size=k, stride=1, padding=k // 2, bias=True)
+    nn.init.zeros_(conv.weight)
+    nn.init.zeros_(conv.bias)
+    return conv
+
+
+class RetinexIlluminationPrior(nn.Module):
+    """
+    Module 1 — Retinex Illumination Prior.
+    Estimates local illumination L, bounded log-Retinex reflectance R, and darkness map D = 1 - L
+    at half resolution (H/2), then encodes [R, L] to P2/4.
+    """
+
+    def __init__(self, in_channels: int = 3, out_channels: int = 32, eps: float = 1e-2):
+        super().__init__()
+        self.eps = float(eps)
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels + 1, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(out_channels), out_channels),
+            nn.SiLU(inplace=True),
+            _DWConvGN(out_channels, out_channels, k=3, s=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_half = F.avg_pool2d(x.float().clamp(0.0, 1.0), kernel_size=2, stride=2)
+        v = x_half.amax(dim=1, keepdim=True)
+        illum = F.avg_pool2d(v, kernel_size=7, stride=1, padding=3, count_include_pad=False)
+        reflectance = torch.tanh(0.5 * (torch.log(x_half + self.eps) - torch.log(illum + self.eps)))
+        dark_map = (1.0 - illum).clamp(0.0, 1.0)
+        cue = torch.cat((reflectance, illum), dim=1).to(dtype=self.stem[0].weight.dtype)
+        return self.stem(cue), reflectance, dark_map
+
+
+class HaarNoiseGatedEdge(nn.Module):
+    """
+    Module 2 — Fast 2D Haar Wavelet Edge Extractor with Darkness-Adaptive Noise Shrinkage.
+    Uses a frozen grouped 2x2 Conv2d Haar filter bank (H/2 -> H/4) and soft-thresholds
+    high-frequency subbands [LH, HL, HH] with a learned threshold tau(D).
+    """
+
+    def __init__(self, in_channels: int = 3, out_channels: int = 32):
+        super().__init__()
+        self.in_channels = int(in_channels)
+        # Fixed 2D Haar kernels for each channel: LL, LH, HL, HH (shape: 4*C, 1, 2, 2)
+        base_kernels = torch.tensor(
+            [
+                [[0.5, 0.5], [0.5, 0.5]],
+                [[0.5, -0.5], [0.5, -0.5]],
+                [[0.5, 0.5], [-0.5, -0.5]],
+                [[0.5, -0.5], [-0.5, 0.5]],
+            ],
+            dtype=torch.float32,
+        )
+        haar_bank = base_kernels.unsqueeze(0).repeat(in_channels, 1, 1, 1).reshape(4 * in_channels, 1, 2, 2)
+        self.register_buffer("haar_weight", haar_bank)
+
+        high_ch = 3 * in_channels
+        self.thresh_conv = nn.Conv2d(1, high_ch, kernel_size=1, bias=True)
+        nn.init.constant_(self.thresh_conv.weight, 0.15)
+        nn.init.constant_(self.thresh_conv.bias, -2.5)
+
+        self.encoder = nn.Sequential(
+            nn.Conv2d(4 * in_channels, out_channels, kernel_size=1, bias=False),
+            nn.GroupNorm(_gn_groups(out_channels), out_channels),
+            nn.SiLU(inplace=True),
+            _DWConvGN(out_channels, out_channels, k=3, s=1),
+        )
+
+    def forward(self, signal_half: torch.Tensor, dark_map_half: torch.Tensor) -> torch.Tensor:
+        w_dtype = self.encoder[0].weight.dtype
+        sig = signal_half.to(dtype=w_dtype)
+        h, w = sig.shape[-2], sig.shape[-1]
+        h2, w2 = (h // 2) * 2, (w // 2) * 2
+        if h2 != h or w2 != w:
+            sig = sig[..., :h2, :w2]
+            dark_map_half = dark_map_half[..., :h2, :w2]
+
+        subbands = F.conv2d(
+            sig, self.haar_weight.to(dtype=w_dtype), stride=2, groups=self.in_channels
+        ).view(sig.shape[0], self.in_channels, 4, h2 // 2, w2 // 2)
+        ll = subbands[:, :, 0]
+        high = subbands[:, :, 1:].reshape(sig.shape[0], 3 * self.in_channels, h2 // 2, w2 // 2)
+
+        dark_p2 = F.avg_pool2d(dark_map_half.to(dtype=w_dtype), kernel_size=2, stride=2)
+        tau = 0.25 * F.softplus(self.thresh_conv(dark_p2))
+        high_clean = torch.sign(high) * F.relu(high.abs() - tau)
+        return self.encoder(torch.cat((ll, high_clean), dim=1))
+
+
+class SemanticBGSuppressionGate(nn.Module):
+    """
+    Module 3 — Semantic Soft-Residual Foreground Gate + ZeroConv Backbone->Neck Injection.
+    Uses global semantic context (P5) to reweight side features `S_clean = S * (0.5 + 0.5 * M_fg)`
+    so background noise is suppressed while dim foreground recall is preserved.
+    """
+
+    def __init__(self, backbone_ch: int, side_ch: int, sem_ch: int, gate_dim: int = 32):
+        super().__init__()
+        self.proj_b = nn.Conv2d(backbone_ch, gate_dim, kernel_size=1, bias=False)
+        self.proj_s = nn.Conv2d(side_ch, gate_dim, kernel_size=1, bias=False)
+        self.proj_sem = nn.Conv2d(sem_ch, gate_dim, kernel_size=1, bias=False)
+        self.gate = nn.Sequential(
+            _DWConvGN(gate_dim, gate_dim, k=3, s=1),
+            nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
+        )
+        self.zero_inj = _make_zero_conv(side_ch, backbone_ch, k=1)
+
+    def reset_zero_convs(self) -> None:
+        nn.init.zeros_(self.zero_inj.weight)
+        nn.init.zeros_(self.zero_inj.bias)
+
+    def forward(
+        self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        hw = backbone_feat.shape[-2:]
+        if side_feat.shape[-2:] != hw:
+            side_feat = F.interpolate(side_feat, size=hw, mode="bilinear", align_corners=False)
+        if sem_feat.shape[-2:] != hw:
+            sem_feat = F.interpolate(sem_feat, size=hw, mode="bilinear", align_corners=False)
+        side_t = side_feat.to(dtype=backbone_feat.dtype)
+        fg_mask = torch.sigmoid(self.gate(self.proj_b(backbone_feat) + self.proj_s(side_t) + self.proj_sem(sem_feat)))
+        side_clean = side_t * (0.5 + 0.5 * fg_mask)
+        return backbone_feat + self.zero_inj(side_clean), side_clean
+
+
+class ZeroControlInjector(nn.Module):
+    """Minimal zero-initialized residual injector used when M3 is ablated off."""
+
+    def __init__(self, side_ch: int, backbone_ch: int):
+        super().__init__()
+        self.zero_inj = _make_zero_conv(side_ch, backbone_ch, k=1)
+
+    def reset_zero_convs(self) -> None:
+        nn.init.zeros_(self.zero_inj.weight)
+        nn.init.zeros_(self.zero_inj.bias)
+
+    def forward(
+        self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if side_feat.shape[-2:] != backbone_feat.shape[-2:]:
+            side_feat = F.interpolate(side_feat, size=backbone_feat.shape[-2:], mode="bilinear", align_corners=False)
+        side_t = side_feat.to(dtype=backbone_feat.dtype)
+        return backbone_feat + self.zero_inj(side_t), side_t
+
+
+class AxialBoundaryBoxInjector(nn.Module):
+    """
+    Module 4 — Decoupled Horizontal (1x7) & Vertical (7x1) Boundary Injector for `Detect.cv2`.
+    Enhances bounding-box edge localization without perturbing classification features (`Detect.cv3`).
+    """
+
+    def __init__(self, neck_ch: int, side_ch: int, bnd_dim: int = 32, strip_kernel: int = 7):
+        super().__init__()
+        pad = strip_kernel // 2
+        self.proj_n = nn.Conv2d(neck_ch, bnd_dim, kernel_size=1, bias=False)
+        self.proj_s = nn.Conv2d(side_ch, bnd_dim, kernel_size=1, bias=False)
+        self.dw_horiz = nn.Conv2d(bnd_dim, bnd_dim, kernel_size=(1, strip_kernel), padding=(0, pad), groups=bnd_dim, bias=False)
+        self.dw_vert = nn.Conv2d(bnd_dim, bnd_dim, kernel_size=(strip_kernel, 1), padding=(pad, 0), groups=bnd_dim, bias=False)
+        self.mix = nn.Sequential(
+            nn.Conv2d(bnd_dim, bnd_dim, kernel_size=1, bias=False),
+            nn.GroupNorm(_gn_groups(bnd_dim), bnd_dim),
+            nn.SiLU(inplace=True),
+        )
+        self.zero_out = _make_zero_conv(bnd_dim, neck_ch, k=1)
+
+    def reset_zero_convs(self) -> None:
+        nn.init.zeros_(self.zero_out.weight)
+        nn.init.zeros_(self.zero_out.bias)
+
+    def forward(self, neck_feat: torch.Tensor, side_clean: torch.Tensor) -> torch.Tensor:
+        if side_clean.shape[-2:] != neck_feat.shape[-2:]:
+            side_clean = F.interpolate(side_clean, size=neck_feat.shape[-2:], mode="bilinear", align_corners=False)
+        h = F.silu(self.proj_n(neck_feat) + self.proj_s(side_clean.to(dtype=neck_feat.dtype)), inplace=True)
+        h_axial = self.mix(self.dw_horiz(h) + self.dw_vert(h))
+        return neck_feat + self.zero_out(h_axial)
+
+
+class ParallelPhysicsPriorAdapter(nn.Module):
+    """
+    Minimal 4-module Parallel Physics-Prior Side-Adapter for YOLOv11:
+      - M1 (`use_illum`): Retinex illumination & reflectance prior
+      - M2 (`use_edge`): Fast 2D Haar wavelet noise-gated edge prior
+      - M3 (`use_bg_gate`): Soft-residual semantic FG/BG gate at P3/P4/P5
+      - M4 (`use_boundary`): Decoupled axial boundary box injector at Detect.cv2
+    """
+
+    def __init__(
+        self,
+        backbone_channels: Tuple[int, int, int] = (256, 256, 512),
+        neck_channels: Tuple[int, int, int] = (128, 256, 512),
+        in_channels: int = 3,
+        side_base: int = 32,
+        use_illum: bool = True,
+        use_edge: bool = True,
+        use_bg_gate: bool = True,
+        use_boundary: bool = True,
+    ):
+        super().__init__()
+        self.backbone_channels = tuple(int(c) for c in backbone_channels)
+        self.neck_channels = tuple(int(c) for c in neck_channels)
+        self.in_channels = int(in_channels)
+        self.side_base = int(side_base)
+        self.use_illum = bool(use_illum)
+        self.use_edge = bool(use_edge)
+        self.use_bg_gate = bool(use_bg_gate)
+        self.use_boundary = bool(use_boundary)
+
+        s2 = max(16, (side_base // 8) * 8)
+        s3 = max(32, ((int(side_base * 1.5) + 7) // 8) * 8)
+        s4 = max(48, ((side_base * 2 + 7) // 8) * 8)
+        s5 = max(64, ((side_base * 3 + 7) // 8) * 8)
+        self.side_channels = (s3, s4, s5)
+
+        self.illum_prior = RetinexIlluminationPrior(in_channels, s2) if self.use_illum else None
+        self.edge_prior = HaarNoiseGatedEdge(in_channels, s2) if self.use_edge else None
+        if self.use_illum and self.use_edge:
+            self.p2_fuse = nn.Sequential(
+                nn.Conv2d(s2 * 2, s2, kernel_size=1, bias=False),
+                nn.GroupNorm(_gn_groups(s2), s2),
+                nn.SiLU(inplace=True),
+            )
+            self.fallback_stem = None
+        elif self.use_illum or self.use_edge:
+            self.p2_fuse = None
+            self.fallback_stem = None
+        else:
+            self.p2_fuse = None
+            self.fallback_stem = nn.Sequential(
+                nn.Conv2d(in_channels, s2, kernel_size=3, stride=2, padding=1, bias=False),
+                nn.GroupNorm(_gn_groups(s2), s2),
+                nn.SiLU(inplace=True),
+                _DWConvGN(s2, s2, k=3, s=2),
+            )
+
+        self.side_p3 = _DWConvGN(s2, s3, k=3, s=2)
+        self.side_p4 = _DWConvGN(s3, s4, k=3, s=2)
+        self.side_p5 = _DWConvGN(s4, s5, k=3, s=2)
+
+        sem_ch = self.backbone_channels[2]
+        if self.use_bg_gate:
+            self.injectors = nn.ModuleList(
+                SemanticBGSuppressionGate(b_ch, s_ch, sem_ch, gate_dim=32)
+                for b_ch, s_ch in zip(self.backbone_channels, self.side_channels)
+            )
+        else:
+            self.injectors = nn.ModuleList(
+                ZeroControlInjector(s_ch, b_ch)
+                for b_ch, s_ch in zip(self.backbone_channels, self.side_channels)
+            )
+
+        if self.use_boundary:
+            self.boundary_injectors: Optional[nn.ModuleList] = nn.ModuleList(
+                AxialBoundaryBoxInjector(n_ch, s_ch, bnd_dim=32, strip_kernel=7)
+                for n_ch, s_ch in zip(self.neck_channels, self.side_channels)
+            )
+        else:
+            self.boundary_injectors = None
+
+    def get_config(self) -> Dict[str, Any]:
+        return {
+            "use_physics_prior": True,
+            "use_illum": self.use_illum,
+            "use_edge": self.use_edge,
+            "use_bg_gate": self.use_bg_gate,
+            "use_boundary": self.use_boundary,
+            "side_base": self.side_base,
+        }
+
+    def reset_zero_convs(self) -> None:
+        for inj in self.injectors:
+            inj.reset_zero_convs()
+        if self.boundary_injectors is not None:
+            for binj in self.boundary_injectors:
+                binj.reset_zero_convs()
+
+    def _extract_side_pyramid(self, x_in: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.illum_prior is not None:
+            illum_p2, reflectance, dark_map = self.illum_prior(x_in)
+        else:
+            illum_p2 = None
+            x_half = F.avg_pool2d(x_in.float().clamp(0.0, 1.0), kernel_size=2, stride=2)
+            reflectance = x_half
+            dark_map = (1.0 - x_half.amax(dim=1, keepdim=True)).clamp(0.0, 1.0)
+
+        edge_p2 = self.edge_prior(reflectance, dark_map) if self.edge_prior is not None else None
+        if illum_p2 is not None and edge_p2 is not None:
+            s2 = self.p2_fuse(torch.cat((illum_p2, edge_p2), dim=1))
+        elif illum_p2 is not None:
+            s2 = illum_p2
+        elif edge_p2 is not None:
+            s2 = edge_p2
+        else:
+            s2 = self.fallback_stem(x_in.to(dtype=self.fallback_stem[0].weight.dtype))
+
+        s3 = self.side_p3(s2)
+        s4 = self.side_p4(s3)
+        s5 = self.side_p5(s4)
+        return s3, s4, s5
+
+    def inject_backbone(
+        self, x_in: torch.Tensor, p3: torch.Tensor, p4: torch.Tensor, p5: torch.Tensor
+    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], List[torch.Tensor]]:
+        s3, s4, s5 = self._extract_side_pyramid(x_in)
+        p_outs: List[torch.Tensor] = []
+        side_cleans: List[torch.Tensor] = []
+        for b_feat, s_feat, inj in zip((p3, p4, p5), (s3, s4, s5), self.injectors):
+            p_out, s_clean = inj(b_feat, s_feat, p5)
+            p_outs.append(p_out)
+            side_cleans.append(s_clean)
+        return (p_outs[0], p_outs[1], p_outs[2]), side_cleans
+
+    def inject_box_boundary(
+        self, neck_feats: List[torch.Tensor], side_cleans: List[torch.Tensor]
+    ) -> Optional[List[torch.Tensor]]:
+        if self.boundary_injectors is None:
+            return None
+        return [binj(n_f, s_c) for n_f, s_c, binj in zip(neck_feats, side_cleans, self.boundary_injectors)]

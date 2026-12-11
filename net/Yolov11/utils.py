@@ -330,9 +330,19 @@ def load_yolov11_checkpoint(
 
     target_model.load_state_dict(filtered_state_dict, strict=False)
     if verbose:
-        print(
-            f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}'"
-        )
+        adapter_total = sum(1 for k in model_dict if k.startswith("physics_adapter."))
+        if adapter_total > 0:
+            adapter_loaded = sum(1 for k in filtered_state_dict if k.startswith("physics_adapter."))
+            base_loaded = len(filtered_state_dict) - adapter_loaded
+            base_total = len(model_dict) - adapter_total
+            print(
+                f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}' "
+                f"(base YOLOv11: {base_loaded}/{base_total} | physics_adapter: {adapter_loaded}/{adapter_total})"
+            )
+        else:
+            print(
+                f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}'"
+            )
     return checkpoint_data if isinstance(checkpoint_data, dict) else None
 
 
@@ -656,3 +666,53 @@ def non_max_suppression(
         if (time.time() - t) > time_limit:
             break
     return output
+
+
+def get_prior_cfg_from_opt(opt: Any) -> Dict[str, Any]:
+    """Extract minimal Parallel Physics-Prior flags from parsed training options."""
+    return {
+        "use_physics_prior": bool(getattr(opt, "use_physics_prior", True)),
+        "use_illum": bool(getattr(opt, "use_illum", True)),
+        "use_edge": bool(getattr(opt, "use_edge", True)),
+        "use_bg_gate": bool(getattr(opt, "use_bg_gate", True)),
+        "use_boundary": bool(getattr(opt, "use_boundary", True)),
+        "side_base": getattr(opt, "side_base", None),
+    }
+
+
+def _get_backbone_target(raw_net: nn.Module) -> Optional[nn.Module]:
+    if hasattr(raw_net, "backbone"):
+        return raw_net.backbone
+    if hasattr(raw_net, "model") and isinstance(raw_net.model, nn.Sequential):
+        n_backbone = (
+            len(raw_net.yaml["backbone"])
+            if hasattr(raw_net, "yaml") and isinstance(raw_net.yaml, dict) and "backbone" in raw_net.yaml
+            else 11
+        )
+        return raw_net.model[:n_backbone]
+    return None
+
+
+def set_backbone_trainable(net: nn.Module, trainable: bool) -> None:
+    """Freeze or unfreeze pretrained COCO backbone while keeping `physics_adapter` trainable."""
+    raw_net = de_parallel(net)
+    target = _get_backbone_target(raw_net)
+    if target is not None:
+        for p in target.parameters():
+            p.requires_grad = trainable
+    adapter = getattr(raw_net, "physics_adapter", None)
+    if adapter is not None:
+        for p in adapter.parameters():
+            p.requires_grad = True
+
+
+def keep_frozen_backbone_bn_eval(net: nn.Module, backbone_frozen: bool) -> None:
+    """Keep frozen backbone BatchNorm layers in .eval() mode while backbone is frozen."""
+    if not backbone_frozen:
+        return
+    target = _get_backbone_target(de_parallel(net))
+    if target is None:
+        return
+    for mod in target.modules():
+        if isinstance(mod, nn.modules.batchnorm._BatchNorm):
+            mod.eval()

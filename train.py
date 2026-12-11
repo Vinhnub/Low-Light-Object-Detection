@@ -35,8 +35,11 @@ from net import (
     build_yolo_model,
     de_parallel,
     get_model_family,
+    get_prior_cfg_from_opt,
+    keep_frozen_backbone_bn_eval,
     load_yolo_checkpoint,
     non_max_suppression,
+    set_backbone_trainable,
     smart_optimizer,
 )
 
@@ -155,8 +158,9 @@ def save_training_visual_sample(img_tensor, targets_tensor, preds_raw, class_nam
     cv2.imwrite(os.path.join(save_dir, "test.png"), pred_img)
 
 
-def train(epoch):
+def train(epoch: int, backbone_frozen: bool = False):
     model.train()
+    keep_frozen_backbone_bn_eval(model, backbone_frozen)
     # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
@@ -278,10 +282,13 @@ def checkpoint(epoch, lr=None, tag=None):
     model_out_path = os.path.join(opt.save_folder, filename)
     current_lr = lr if lr is not None else optimizer.param_groups[0]["lr"]
     eval_model = ema.ema if (ema is not None) else model
+    adapter = getattr(de_parallel(model), "physics_adapter", None)
+    saved_prior_cfg = adapter.get_config() if adapter is not None else {"use_physics_prior": False}
     checkpoint_dict = {
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "prior_cfg": saved_prior_cfg,
         "state_dict": eval_model.state_dict(),
         "model_state_dict": model.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -385,7 +392,13 @@ def load_datasets():
 
 
 def build_model(num_classes: int):
-    print(f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})")
+    prior_cfg = get_prior_cfg_from_opt(opt)
+    print(
+        f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
+        f"physics_prior={prior_cfg['use_physics_prior']} "
+        f"[illum={prior_cfg['use_illum']}, edge={prior_cfg['use_edge']}, "
+        f"bg={prior_cfg['use_bg_gate']}, bnd={prior_cfg['use_boundary']}])"
+    )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
         model_name=opt.model,
@@ -394,6 +407,7 @@ def build_model(num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        prior_cfg=prior_cfg,
     )
 
     if opt.gpu_mode:
@@ -601,6 +615,10 @@ if __name__ == "__main__":
         f.write(f"box_weight: {opt.box_weight}\n")
         f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
         f.write(f"cls_weight: {opt.cls_weight}\n")
+        f.write(
+            f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
+            f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={opt.freeze_epochs}\n"
+        )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(
             f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
@@ -629,9 +647,22 @@ if __name__ == "__main__":
         val_label_dir = opt.data_valgt_custom
         test_label_dir = opt.data_valgt_custom
 
+    has_pretrained = str(opt.pretrained).lower() not in {"none", "false", "no", ""}
+    freeze_epochs = opt.freeze_epochs if (has_pretrained or opt.resume or opt.start_epoch > 0) else 0
+    backbone_frozen = False
+    if freeze_epochs > 0 and start_epoch < freeze_epochs:
+        set_backbone_trainable(model, False)
+        backbone_frozen = True
+        print(f"===> [Staged Freeze] Đóng băng Backbone COCO trong {freeze_epochs} epochs đầu; train Side-Adapter + Neck + Head.")
+
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
+        if backbone_frozen and epoch > freeze_epochs:
+            set_backbone_trainable(model, True)
+            backbone_frozen = False
+            print(f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end.")
+
         current_lr = optimizer.param_groups[0]["lr"]
-        epoch_loss, pic_num, detailed_losses = train(epoch)
+        epoch_loss, pic_num, detailed_losses = train(epoch, backbone_frozen=backbone_frozen)
         scheduler.step()
         if hasattr(criterion, "update"):
             criterion.update()
