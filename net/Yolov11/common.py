@@ -1173,9 +1173,9 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         w_dtype = self.curve_zero.weight.dtype
         with torch.amp.autocast(device_type=x_in.device.type, enabled=False):
             raw_curve = self.curve_zero(self.curve_refine(s2.to(dtype=w_dtype))).float()
-            # Bounded in (-0.5, 0.5) with 0.25 logit damping so 4 steps lift dark pixels up to ~4.8x
-            # while keeping gradients smooth and preventing early tanh saturation
-            alphas_low = 0.5 * torch.tanh(0.25 * raw_curve)
+            # Bounded in (-0.8, 0.8) -> strictly monotonic in [0, 1] (slope >= 0.2),
+            # with 0.5 logit damping so 4 steps actually lift dark pixels (~30-60%+) without saturating tanh
+            alphas_low = 0.8 * torch.tanh(0.5 * raw_curve)
             alphas = F.interpolate(
                 alphas_low, size=x_in.shape[-2:], mode="bilinear", align_corners=False
             )
