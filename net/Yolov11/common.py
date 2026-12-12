@@ -1130,12 +1130,16 @@ class IGSCGA(nn.Module):
         self.norm = LayerNorm2d(dim)
         self.kv_norm = LayerNorm2d(kv_in) if kv_dim is not None else None
 
+        gate_in_ch = 6 if kv_dim is not None else 4
         self.spatial_gate = nn.Sequential(
-            nn.Conv2d(4, 16, kernel_size=3, padding=1, bias=True),
+            nn.Conv2d(gate_in_ch, 16, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(4, 16),
             nn.SiLU(inplace=True),
             nn.Conv2d(16, 1, kernel_size=3, padding=1, bias=True),
             nn.Sigmoid(),
         )
+        nn.init.normal_(self.spatial_gate[3].weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.spatial_gate[3].bias)
 
         self.q = nn.Conv2d(dim, inner_dim, kernel_size=1, bias=bias)
         self.q_dwconv = nn.Conv2d(
@@ -1184,15 +1188,27 @@ class IGSCGA(nn.Module):
         else:
             y_norm = self.norm(y)
 
-        # Illumination & local structure cues in FP32
+        # Spatially-standardized illumination & structure cues in FP32
         x_fp32 = x.float()
         xn_fp32 = x_norm.float()
         e = torch.sqrt((x_fp32 ** 2).mean(dim=1, keepdim=True) + 1e-6)
         c = torch.abs(e - F.avg_pool2d(e, kernel_size=3, stride=1, padding=1))
         m = xn_fp32.mean(dim=1, keepdim=True)
         mx = xn_fp32.amax(dim=1, keepdim=True)
-        cues = torch.cat([e, c, m, mx], dim=1).to(x.dtype)
-        spatial_mask = self.spatial_gate(cues)
+        cue_list = [e, c, m, mx]
+        if self.kv_norm is not None:
+            yf = (x if y is None else y).float()
+            if yf.shape[-2:] != (h, w):
+                yf = F.interpolate(yf, size=(h, w), mode="bilinear", align_corners=False)
+            e_y = torch.sqrt((yf ** 2).mean(dim=1, keepdim=True) + 1e-6)
+            c_y = torch.abs(e_y - F.avg_pool2d(e_y, kernel_size=3, stride=1, padding=1))
+            cue_list.extend([e_y, c_y])
+
+        raw_cues = torch.cat(cue_list, dim=1)
+        c_mean = raw_cues.mean(dim=(2, 3), keepdim=True)
+        c_std = raw_cues.std(dim=(2, 3), unbiased=False, keepdim=True).clamp(min=1e-5)
+        norm_cues = ((raw_cues - c_mean) / c_std).clamp(-4.0, 4.0).to(x.dtype)
+        spatial_mask = self.spatial_gate(norm_cues)
 
         q = self.q_dwconv(self.q(x_norm)) * spatial_mask
         kv = self.kv_dwconv(self.kv(y_norm))
@@ -1225,6 +1241,70 @@ class IGSCGA(nn.Module):
         out = self.project_out(out) * spatial_mask
 
         return x + self.gamma * out
+
+
+class LateralP2N3IGSCGA(nn.Module):
+    """
+    Neck-side Lateral P2 -> N3 Residual IG-SCGA Cross-Attention Adapter.
+    Losslessly downsamples high-res P2 (160x160) via Space-to-Depth (PixelUnshuffle)
+    into N3 resolution (80x80) and refines N3 via semantic+high-res spatial-channel
+    gated Pearson cross-attention (`gamma_init=0.1`) without touching COCO backbone BN.
+    """
+
+    def __init__(
+        self,
+        c_n3: int,
+        c_p2: int,
+        num_heads: int = 4,
+        bias: bool = False,
+        reduction: int = 2,
+        gamma_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.p2_down = nn.Sequential(
+            nn.Conv2d(c_p2 * 4, c_n3, kernel_size=1, bias=False),
+            LayerNorm2d(c_n3),
+            nn.SiLU(inplace=True),
+        )
+        self.igscga = IGSCGA(
+            dim=c_n3,
+            num_heads=num_heads,
+            bias=bias,
+            reduction=reduction,
+            kv_dim=c_n3,
+            gamma_init=gamma_init,
+        )
+
+    def forward(
+        self,
+        x: Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor, ...]],
+        p2: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if isinstance(x, (list, tuple)):
+            n3, p2_feat = x[0], x[1]
+        else:
+            if p2 is None:
+                raise ValueError("LateralP2N3IGSCGA requires `[n3, p2]` or `(n3, p2)`.")
+            n3, p2_feat = x, p2
+
+        if p2_feat.shape[-2] % 2 == 0 and p2_feat.shape[-1] % 2 == 0:
+            p2_spd = F.pixel_unshuffle(p2_feat, 2)
+        else:
+            p2_resized = F.interpolate(
+                p2_feat,
+                size=(n3.shape[-2] * 2, n3.shape[-1] * 2),
+                mode="bilinear",
+                align_corners=False,
+            )
+            p2_spd = F.pixel_unshuffle(p2_resized, 2)
+
+        p2_proj = self.p2_down(p2_spd)
+        if p2_proj.shape[-2:] != n3.shape[-2:]:
+            p2_proj = F.interpolate(
+                p2_proj, size=n3.shape[-2:], mode="bilinear", align_corners=False
+            )
+        return self.igscga(n3, p2_proj)
 
 
 class C3k2(C2f):

@@ -12,38 +12,38 @@ scales: # model compound scaling constants, i.e. 'model=yolo11n.yaml' will call 
   l: [1.00, 1.00, 512] # summary: 357 layers, 25372160 parameters, 25372144 gradients, 87.6 GFLOPs
   x: [1.00, 1.50, 512] # summary: 357 layers, 56966176 parameters, 56966160 gradients, 196.0 GFLOPs
 
-# YOLO11 backbone (with P2/4 160x160 IGSCGA)
+# YOLO11 backbone (pure 11-layer COCO backbone; P2->N3 Lateral IG-SCGA in Neck)
 backbone:
   # [from, repeats, module, args]
   - [-1, 1, Conv, [64, 3, 2]] # 0-P1/2
   - [-1, 1, Conv, [128, 3, 2]] # 1-P2/4
-  - [-1, 2, C3k2, [256, False, 0.25]] # 2-P2/4
-  - [-1, 1, IGSCGA, [4, False, 2]] # 3-P2/4 (160x160 Illumination-Guided Spatial-Channel Gated Adapter)
-  - [-1, 1, Conv, [256, 3, 2]] # 4-P3/8
-  - [-1, 2, C3k2, [512, False, 0.25]] # 5-P3/8
-  - [-1, 1, Conv, [512, 3, 2]] # 6-P4/16
-  - [-1, 2, C3k2, [512, True]] # 7-P4/16
-  - [-1, 1, Conv, [1024, 3, 2]] # 8-P5/32
-  - [-1, 2, C3k2, [1024, True]] # 9-P5/32
-  - [-1, 1, SPPF, [1024, 5]] # 10
-  - [-1, 2, C2PSA, [1024]] # 11
+  - [-1, 2, C3k2, [256, False, 0.25]] # 2-P2/4 (160x160)
+  - [-1, 1, Conv, [256, 3, 2]] # 3-P3/8
+  - [-1, 2, C3k2, [512, False, 0.25]] # 4-P3/8
+  - [-1, 1, Conv, [512, 3, 2]] # 5-P4/16
+  - [-1, 2, C3k2, [512, True]] # 6-P4/16
+  - [-1, 1, Conv, [1024, 3, 2]] # 7-P5/32
+  - [-1, 2, C3k2, [1024, True]] # 8-P5/32
+  - [-1, 1, SPPF, [1024, 5]] # 9
+  - [-1, 2, C2PSA, [1024]] # 10
 
-# YOLO11 head (standard FPN+PAN)
+# YOLO11 head (FPN + Lateral P2->N3 IG-SCGA + PAN)
 head:
-  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 12
-  - [[-1, 7], 1, Concat, [1]] # 13 cat backbone P4
-  - [-1, 2, C3k2, [512, False]] # 14
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 11
+  - [[-1, 6], 1, Concat, [1]] # 12 cat backbone P4
+  - [-1, 2, C3k2, [512, False]] # 13
 
-  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 15
-  - [[-1, 5], 1, Concat, [1]] # 16 cat backbone P3
-  - [-1, 2, C3k2, [256, False]] # 17 (P3/8-small)
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 14
+  - [[-1, 4], 1, Concat, [1]] # 15 cat backbone P3
+  - [-1, 2, C3k2, [256, False]] # 16 (Standard Neck N3)
+  - [[-1, 2], 1, LateralP2N3IGSCGA, [4, False, 2]] # 17 (Lateral P2->N3 IG-SCGA, P3/8-small)
 
   - [-1, 1, Conv, [256, 3, 2]] # 18
-  - [[-1, 14], 1, Concat, [1]] # 19 cat head P4
+  - [[-1, 13], 1, Concat, [1]] # 19 cat head P4
   - [-1, 2, C3k2, [512, False]] # 20 (P4/16-medium)
 
   - [-1, 1, Conv, [512, 3, 2]] # 21
-  - [[-1, 11], 1, Concat, [1]] # 22 cat head P5
+  - [[-1, 10], 1, Concat, [1]] # 22 cat head P5
   - [-1, 2, C3k2, [1024, True]] # 23 (P5/32-large)
 
   - [[17, 20, 23], 1, Detect, [nc]] # 24 Detect(P3, P4, P5)

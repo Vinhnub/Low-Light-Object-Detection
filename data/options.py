@@ -179,6 +179,12 @@ def option():
         default=5,
         help="Ramp-up epochs for backbone LR right after unfreezing (default: 5, 0 disables)",
     )
+    parser.add_argument(
+        "--unfreeze_bn_momentum",
+        type=float,
+        default=0.01,
+        help="BatchNorm running-stat momentum applied to pretrained backbone BN layers after unfreezing when --freeze_backbone_bn is False (0.01 prevents Mosaic BN shock while eliminating frozen-BN covariate shift; <=0 keeps default 0.1)",
+    )
 
     # 3. Dataset paths & Selection
     parser.add_argument(

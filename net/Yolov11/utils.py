@@ -96,7 +96,7 @@ def smart_optimizer(
 
     new_param_ids = set()
     for mod in raw_model.modules():
-        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor", "IGSCGA"}:
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor", "IGSCGA", "LateralP2N3IGSCGA"}:
             for p in mod.parameters():
                 new_param_ids.add(id(p))
     if getattr(raw_model, "edge_extractor", None) is not None:
@@ -223,6 +223,7 @@ def _register_ultralytics_unpickle_aliases() -> None:
         "C3x",
         "SAB",
         "IGSCGA",
+        "LateralP2N3IGSCGA",
         "LayerNorm2d",
         "DFL",
         "EdgeSAB",
@@ -446,7 +447,10 @@ def load_yolov11_checkpoint(
 
     def _has_edgesab_at(keys: List[str], idx: int) -> bool:
         p = f"model.{idx}."
-        return any(k.startswith((f"{p}q.", f"{p}gamma", f"{p}edge_gate.")) for k in keys)
+        return any(
+            k.startswith((f"{p}q.", f"{p}gamma", f"{p}edge_gate.", f"{p}sab.gamma", f"{p}igscga.gamma", f"{p}p2_down.", f"{p}spatial_gate."))
+            for k in keys
+        )
 
     def _has_detect_at(keys: List[str], idx: int) -> bool:
         p = f"model.{idx}."

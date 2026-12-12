@@ -524,7 +524,13 @@ def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
 
     if not trainable:
         for mod in target.modules():
-            if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor"}:
+            if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
+                "EdgeSAB",
+                "SAB",
+                "EdgeExtractor",
+                "IGSCGA",
+                "LateralP2N3IGSCGA",
+            }:
                 for p in mod.parameters():
                     p.requires_grad = True
         if getattr(raw_net, "edge_extractor", None) is not None:
@@ -532,23 +538,42 @@ def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
                 p.requires_grad = True
 
 
-def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
-    """Lock BatchNorm running stats inside the pretrained backbone during staged fine-tuning."""
-    if not freeze_bn:
-        return
+def _iter_pretrained_backbone_bns(net: torch.nn.Module):
     raw_net = de_parallel(net)
     target = _get_backbone_target(raw_net)
     if target is None:
         return
     new_bn_ids = set()
     for mod in target.modules():
-        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor"}:
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
+            "EdgeSAB",
+            "SAB",
+            "EdgeExtractor",
+            "IGSCGA",
+            "LateralP2N3IGSCGA",
+        }:
             for sub in mod.modules():
                 if isinstance(sub, torch.nn.modules.batchnorm._BatchNorm):
                     new_bn_ids.add(id(sub))
     for mod in target.modules():
         if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm) and id(mod) not in new_bn_ids:
-            mod.eval()
+            yield mod
+
+
+def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
+    """Lock BatchNorm running stats inside the pretrained backbone during staged fine-tuning."""
+    if not freeze_bn:
+        return
+    for mod in _iter_pretrained_backbone_bns(net):
+        mod.eval()
+
+
+def set_backbone_bn_momentum(net: torch.nn.Module, momentum: float) -> None:
+    """Set running-stat momentum for pretrained backbone BatchNorm layers after unfreezing."""
+    if momentum <= 0.0:
+        return
+    for mod in _iter_pretrained_backbone_bns(net):
+        mod.momentum = float(momentum)
 
 
 def init_loss():
@@ -631,6 +656,7 @@ if __name__ == "__main__":
     best_map50 = 0.0
     best_map75 = 0.0
     best_map50_95 = 0.0
+    best_fitness = 0.0
     best_model_path = None
     last_model_path = None
 
@@ -678,7 +704,8 @@ if __name__ == "__main__":
         )
         f.write(
             f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
-            f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs})\n"
+            f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
+            f"unfreeze_bn_mom={opt.unfreeze_bn_momentum})\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(
@@ -716,14 +743,18 @@ if __name__ == "__main__":
             f"===> [Staged Fine-Tuning] Đóng băng Backbone (giữ BN eval) trong "
             f"{opt.freeze_epochs} epochs đầu (đến epoch {opt.freeze_epochs})."
         )
+    elif not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
+        set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > opt.freeze_epochs:
             set_backbone_trainable(model, True)
             backbone_frozen = False
+            if not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
+                set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
             print(
                 f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
-                f"(freeze_bb_bn={opt.freeze_backbone_bn}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
             )
 
         if (
@@ -799,7 +830,7 @@ if __name__ == "__main__":
                 note_list.append("Best Recall")
             if cur_map50 > best_map50:
                 best_map50 = cur_map50
-                best_model_path = checkpoint(epoch, lr=current_lr, tag="best_mAP50")
+                checkpoint(epoch, lr=current_lr, tag="best_mAP50")
                 note_list.append("Best mAP@0.50")
             if cur_map75 > best_map75:
                 best_map75 = cur_map75
@@ -809,6 +840,11 @@ if __name__ == "__main__":
                 best_map50_95 = cur_map50_95
                 checkpoint(epoch, lr=current_lr, tag="best_mAP50_95")
                 note_list.append("Best mAP@50:95")
+            cur_fitness = 0.3 * cur_map50 + 0.7 * cur_map50_95
+            if cur_fitness > best_fitness:
+                best_fitness = cur_fitness
+                best_model_path = checkpoint(epoch, lr=current_lr, tag="best_fitness")
+                note_list.append("Best Fitness")
             note_str = ", ".join(note_list) if note_list else "-"
 
             with open(metrics_md_path, "a", encoding="utf-8") as f:

@@ -53,6 +53,7 @@ from .common import (
     GhostBottleneck,
     GhostConv,
     IGSCGA,
+    LateralP2N3IGSCGA,
     LayerNorm2d,
     LightConv,
     Proto,
@@ -101,31 +102,31 @@ def get_yolov11_cfg_dict(
             # [from, repeats, module, args]
             [-1, 1, "Conv", [64, 3, 2]],               # 0-P1/2
             [-1, 1, "Conv", [128, 3, 2]],              # 1-P2/4
-            [-1, 2, "C3k2", [256, False, 0.25]],       # 2-P2/4
-            [-1, 1, "IGSCGA", [4, False, 2]],          # 3-P2/4 (160x160 Illumination-Guided Spatial-Channel Gated Adapter)
-            [-1, 1, "Conv", [256, 3, 2]],              # 4-P3/8
-            [-1, 2, "C3k2", [512, False, 0.25]],       # 5-P3/8
-            [-1, 1, "Conv", [512, 3, 2]],              # 6-P4/16
-            [-1, 2, "C3k2", [512, True]],              # 7-P4/16
-            [-1, 1, "Conv", [1024, 3, 2]],             # 8-P5/32
-            [-1, 2, "C3k2", [1024, True]],             # 9-P5/32
-            [-1, 1, "SPPF", [1024, 5]],                # 10
-            [-1, 2, "C2PSA", [1024]],                  # 11
+            [-1, 2, "C3k2", [256, False, 0.25]],       # 2-P2/4 (160x160)
+            [-1, 1, "Conv", [256, 3, 2]],              # 3-P3/8
+            [-1, 2, "C3k2", [512, False, 0.25]],       # 4-P3/8
+            [-1, 1, "Conv", [512, 3, 2]],              # 5-P4/16
+            [-1, 2, "C3k2", [512, True]],              # 6-P4/16
+            [-1, 1, "Conv", [1024, 3, 2]],             # 7-P5/32
+            [-1, 2, "C3k2", [1024, True]],             # 8-P5/32
+            [-1, 1, "SPPF", [1024, 5]],                # 9
+            [-1, 2, "C2PSA", [1024]],                  # 10
         ],
         "head": [
-            [-1, 1, "nn.Upsample", [None, 2, "nearest"]],  # 12
-            [[-1, 7], 1, "Concat", [1]],                   # 13 cat backbone P4
-            [-1, 2, "C3k2", [512, False]],                 # 14
-            [-1, 1, "nn.Upsample", [None, 2, "nearest"]],  # 15
-            [[-1, 5], 1, "Concat", [1]],                   # 16 cat backbone P3
-            [-1, 2, "C3k2", [256, False]],                 # 17 (P3/8-small)
-            [-1, 1, "Conv", [256, 3, 2]],                  # 18
-            [[-1, 14], 1, "Concat", [1]],                  # 19 cat head P4
-            [-1, 2, "C3k2", [512, False]],                 # 20 (P4/16-medium)
-            [-1, 1, "Conv", [512, 3, 2]],                  # 21
-            [[-1, 11], 1, "Concat", [1]],                  # 22 cat head P5
-            [-1, 2, "C3k2", [1024, True]],                 # 23 (P5/32-large)
-            [[17, 20, 23], 1, "Detect", ["nc"]],           # 24 Detect(P3, P4, P5)
+            [-1, 1, "nn.Upsample", [None, 2, "nearest"]],       # 11
+            [[-1, 6], 1, "Concat", [1]],                        # 12 cat backbone P4
+            [-1, 2, "C3k2", [512, False]],                      # 13
+            [-1, 1, "nn.Upsample", [None, 2, "nearest"]],       # 14
+            [[-1, 4], 1, "Concat", [1]],                        # 15 cat backbone P3
+            [-1, 2, "C3k2", [256, False]],                      # 16 (Standard Neck N3)
+            [[-1, 2], 1, "LateralP2N3IGSCGA", [4, False, 2]],   # 17 (Lateral P2->N3 IG-SCGA)
+            [-1, 1, "Conv", [256, 3, 2]],                       # 18
+            [[-1, 13], 1, "Concat", [1]],                       # 19 cat head P4
+            [-1, 2, "C3k2", [512, False]],                      # 20 (P4/16-medium)
+            [-1, 1, "Conv", [512, 3, 2]],                       # 21
+            [[-1, 10], 1, "Concat", [1]],                       # 22 cat head P5
+            [-1, 2, "C3k2", [1024, True]],                      # 23 (P5/32-large)
+            [[17, 20, 23], 1, "Detect", ["nc"]],                # 24 Detect(P3, P4, P5)
         ],
     }
 
@@ -645,6 +646,7 @@ def parse_model(
         "SAB": SAB,
         "EdgeSAB": EdgeSAB,
         "IGSCGA": IGSCGA,
+        "LateralP2N3IGSCGA": LateralP2N3IGSCGA,
         "LayerNorm2d": LayerNorm2d,
         "Concat": Concat,
         "Proto": Proto,
@@ -689,6 +691,11 @@ def parse_model(
             c1 = ch_list[f] if isinstance(f, int) else ch_list[f[0]]
             c2 = c1
             args = [c1, *args]
+        elif m is LateralP2N3IGSCGA:
+            c_n3 = ch_list[f[0]]
+            c_p2 = ch_list[f[1]]
+            c2 = c_n3
+            args = [c_n3, c_p2, *args]
         elif m in {Detect, Segment, Pose, OBB}:
             args.extend([reg_max, bool(end2end), [ch_list[x] for x in f]])
             if m is Segment:
@@ -1028,6 +1035,7 @@ class YOLOv11Backbone(nn.Module):
         c = lambda x: make_divisible(min(x, max_channels) * width_multiple, 8)
         d = lambda n: max(round(n * depth_multiple), 1)
 
+        self.p2_channels = c(256)
         self.out_channels = (c(512), c(512), c(1024))
 
         # Layer 0: P1/2
@@ -1038,24 +1046,20 @@ class YOLOv11Backbone(nn.Module):
             Conv(c(64), c(128), k=3, s=2),
             C3k2(c(128), c(256), n=d(2), c3k=c3k_override, e=0.25),
         )
-        # Layer 3: P2/4 (160x160) Illumination-Guided Spatial-Channel Gated Adapter
-        self.attn_p2 = IGSCGA(
-            c(256), num_heads=4, bias=False, reduction=2, gamma_init=0.1
-        )
 
-        # Layer 4-5: P3/8
+        # Layer 3-4: P3/8
         self.stage2 = nn.Sequential(
             Conv(c(256), c(256), k=3, s=2),
             C3k2(c(256), c(512), n=d(2), c3k=c3k_override, e=0.25),
         )
 
-        # Layer 6-7: P4/16
+        # Layer 5-6: P4/16
         self.stage3 = nn.Sequential(
             Conv(c(512), c(512), k=3, s=2),
             C3k2(c(512), c(512), n=d(2), c3k=True),
         )
 
-        # Layer 8-11: P5/32 + SPPF + C2PSA
+        # Layer 7-10: P5/32 + SPPF + C2PSA
         self.stage4 = nn.Sequential(
             Conv(c(512), c(1024), k=3, s=2),
             C3k2(c(1024), c(1024), n=d(2), c3k=True),
@@ -1063,22 +1067,27 @@ class YOLOv11Backbone(nn.Module):
             C2PSA(c(1024), c(1024), n=d(2)),
         )
 
+    def forward_with_p2(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self.stem(x)                          # P1/2
+        p2 = self.stage1(x)                       # P2/4
+        p3 = self.stage2(p2)                      # P3/8
+        p4 = self.stage3(p3)                      # P4/16
+        p5 = self.stage4(p4)                      # P5/32
+        return p2, p3, p4, p5
+
     def forward(
         self, x: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x = self.stem(x)                          # P1/2
-        x = self.stage1(x)                        # P2/4
-        x = self.attn_p2(x)                       # P2/4 Pure SAB
-        p3 = self.stage2(x)                       # P3/8
-        p4 = self.stage3(p3)                      # P4/16
-        p5 = self.stage4(p4)                      # P5/32
+        _, p3, p4, p5 = self.forward_with_p2(x)
         return p3, p4, p5
 
 
 class YOLOv11Neck(nn.Module):
     """
     Explicit FPN + PAN Neck of YOLOv11 using C3k2 blocks.
-    Takes (P3, P4, P5) from YOLOv11Backbone and outputs fused [N3, N4, N5].
+    Takes (P3, P4, P5) (and optional high-res P2) from YOLOv11Backbone and outputs fused [N3, N4, N5].
     """
 
     def __init__(
@@ -1089,6 +1098,7 @@ class YOLOv11Neck(nn.Module):
         max_channels: int = 1024,
         c3k_override: bool = False,
         num_heads: int = 4,
+        p2_channels: Optional[int] = None,
     ):
         super().__init__()
         c3, c4, c5 = in_channels
@@ -1099,14 +1109,18 @@ class YOLOv11Neck(nn.Module):
         c3_out = c(256)
         c4_out = c(512)
         c5_out = c(1024)
+        p2_ch = p2_channels if p2_channels is not None else c(256)
         self.out_channels = (c3_out, c4_out, c5_out)
 
         # Top-down FPN pathway
-        self.upsample1 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 12
-        self.c3k2_p4 = C3k2(c5 + c4, c4_fpn, n=d(2), c3k=c3k_override)  # Layer 14
+        self.upsample1 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 11
+        self.c3k2_p4 = C3k2(c5 + c4, c4_fpn, n=d(2), c3k=c3k_override)  # Layer 13
 
-        self.upsample2 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 15
-        self.c3k2_p3 = C3k2(c4_fpn + c3, c3_out, n=d(2), c3k=c3k_override)  # Layer 17 (N3/8)
+        self.upsample2 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 14
+        self.c3k2_p3 = C3k2(c4_fpn + c3, c3_out, n=d(2), c3k=c3k_override)  # Layer 16 (N3/8)
+        self.attn_p3 = LateralP2N3IGSCGA(
+            c3_out, p2_ch, num_heads=num_heads, bias=False, reduction=2, gamma_init=0.1
+        )  # Layer 17 (Lateral P2->N3 IG-SCGA Adapter)
 
         # Bottom-up PAN pathway
         self.down_p3 = Conv(c3_out, c3_out, k=3, s=2)  # Layer 18
@@ -1117,13 +1131,19 @@ class YOLOv11Neck(nn.Module):
 
     def forward(
         self,
-        features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        features: Tuple[torch.Tensor, ...],
+        p2: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
-        p3, p4, p5 = features
+        if len(features) == 4:
+            p2, p3, p4, p5 = features
+        else:
+            p3, p4, p5 = features
 
         # Top-down FPN
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        if p2 is not None:
+            n3 = self.attn_p3([n3, p2])
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
@@ -1176,6 +1196,7 @@ class YOLOv11(nn.Module):
             width_multiple=width_multiple,
             max_channels=max_channels,
             c3k_override=c3k_override,
+            p2_channels=self.backbone.p2_channels,
         )
         self.head = Detect(
             nc=num_classes,
@@ -1209,13 +1230,13 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
-        backbone_feats = self.backbone(x)
-        neck_feats = self.neck(backbone_feats)
-        return backbone_feats, neck_feats
+        p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
+        neck_feats = self.neck((p3, p4, p5), p2=p2)
+        return (p3, p4, p5), neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
-        neck_feats = self.neck((p3, p4, p5))
+        p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
+        neck_feats = self.neck((p3, p4, p5), p2=p2)
         return self.head(neck_feats)
 
     def fuse(self):
