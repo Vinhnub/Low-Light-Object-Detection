@@ -731,6 +731,26 @@ class C2PSA(nn.Module):
         return self.cv2(torch.cat((a, b), 1))
 
 
+class LayerNorm2d(nn.Module):
+    """Channel-wise LayerNorm for 2D feature maps `(B, C, H, W)` computed in FP32."""
+
+    def __init__(self, num_channels: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(num_channels))
+        self.bias = nn.Parameter(torch.zeros(num_channels))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
+        x_fp32 = x.float()
+        mean = x_fp32.mean(dim=1, keepdim=True)
+        var = x_fp32.var(dim=1, unbiased=False, keepdim=True)
+        norm = (x_fp32 - mean) / torch.sqrt(var + self.eps)
+        w = self.weight.float().view(1, -1, 1, 1)
+        b = self.bias.float().view(1, -1, 1, 1)
+        return (norm * w + b).to(dtype)
+
+
 class SAB(nn.Module):
     """
     Transposed Channel Self-Attention Block (MDTA-style)
@@ -1067,6 +1087,142 @@ class EdgeSAB(nn.Module):
 
         if edge_scaled is not None:
             out = out * self.edge_gate(edge_scaled.to(x.dtype))
+
+        return x + self.gamma * out
+
+
+class IGSCGA(nn.Module):
+    """
+    Illumination-Guided Spatial-Channel Gated Adapter (IG-SCGA).
+    Addresses P2-SAB failure modes under frozen backbone BN:
+      1. Pre-Norm (`LayerNorm2d`) decouples attention from small-batch BN shifts.
+      2. Spatial Noise-Suppression Gate (`spatial_gate`) suppresses flat dark ISO noise
+         before channel correlation and output injection.
+      3. Mean-centered Pearson transposed attention + learnable `logit_scale` +
+         per-head identity shortcut prevent key-sink attention collapse.
+      4. Bounded normalized gating (`LayerNorm2d` + `Sigmoid`) removes quadratic blow-up.
+      5. Zero-init `gamma=0.0` guarantees exact COCO identity at epoch 1 step 0.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 4,
+        bias: bool = False,
+        reduction: int = 2,
+        kv_dim: Optional[int] = None,
+        gamma_init: float = 0.0,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        inner_dim = max(dim // max(reduction, 1), num_heads)
+        inner_dim = max(num_heads, (inner_dim // num_heads) * num_heads)
+        assert inner_dim % num_heads == 0, (
+            f"inner_dim ({inner_dim}) must be divisible by num_heads ({num_heads})"
+        )
+
+        kv_in = kv_dim or dim
+        self.dim = dim
+        self.inner_dim = inner_dim
+        self.num_heads = num_heads
+        self.head_dim = inner_dim // num_heads
+
+        self.norm = LayerNorm2d(dim)
+        self.kv_norm = LayerNorm2d(kv_in) if kv_dim is not None else None
+
+        self.spatial_gate = nn.Sequential(
+            nn.Conv2d(4, 16, kernel_size=3, padding=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(16, 1, kernel_size=3, padding=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.q = nn.Conv2d(dim, inner_dim, kernel_size=1, bias=bias)
+        self.q_dwconv = nn.Conv2d(
+            inner_dim, inner_dim, kernel_size=3, stride=1, padding=1, groups=inner_dim, bias=bias
+        )
+        self.kv = nn.Conv2d(kv_in, inner_dim * 2, kernel_size=1, bias=bias)
+        self.kv_dwconv = nn.Conv2d(
+            inner_dim * 2,
+            inner_dim * 2,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            groups=inner_dim * 2,
+            bias=bias,
+        )
+
+        self.logit_scale = nn.Parameter(
+            torch.full((num_heads, 1, 1), math.log(max(10.0, math.sqrt(self.head_dim))))
+        )
+        self.id_logit = nn.Parameter(torch.full((num_heads, 1, 1), -2.0))
+
+        self.ffn_norm = LayerNorm2d(inner_dim)
+        self.ffn_gate = nn.Conv2d(
+            inner_dim, inner_dim, kernel_size=3, stride=1, padding=1, groups=inner_dim, bias=True
+        )
+        self.project_out = nn.Conv2d(inner_dim, dim, kernel_size=1, bias=bias)
+        self.gamma = nn.Parameter(torch.full((1, dim, 1, 1), float(gamma_init)))
+
+    def forward(
+        self,
+        x: Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor, ...]],
+        y: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if isinstance(x, (list, tuple)):
+            if y is None and len(x) >= 2:
+                x, y = x[0], x[1]
+            else:
+                x = x[0]
+
+        b, _, h, w = x.shape
+        x_norm = self.norm(x)
+        if y is None:
+            y_norm = x_norm
+        elif self.kv_norm is not None:
+            y_norm = self.kv_norm(y)
+        else:
+            y_norm = self.norm(y)
+
+        # Illumination & local structure cues in FP32
+        x_fp32 = x.float()
+        xn_fp32 = x_norm.float()
+        e = torch.sqrt((x_fp32 ** 2).mean(dim=1, keepdim=True) + 1e-6)
+        c = torch.abs(e - F.avg_pool2d(e, kernel_size=3, stride=1, padding=1))
+        m = xn_fp32.mean(dim=1, keepdim=True)
+        mx = xn_fp32.amax(dim=1, keepdim=True)
+        cues = torch.cat([e, c, m, mx], dim=1).to(x.dtype)
+        spatial_mask = self.spatial_gate(cues)
+
+        q = self.q_dwconv(self.q(x_norm)) * spatial_mask
+        kv = self.kv_dwconv(self.kv(y_norm))
+        k, v = kv.chunk(2, dim=1)
+        if k.shape[-2:] == (h, w):
+            k = k * spatial_mask
+
+        qf = q.reshape(b, self.num_heads, self.head_dim, h * w).float()
+        kf = k.reshape(b, self.num_heads, self.head_dim, h * w).float()
+        vf = v.reshape(b, self.num_heads, self.head_dim, h * w).float()
+
+        # Centered Pearson channel correlation in FP32
+        qf = qf - qf.mean(dim=-1, keepdim=True)
+        kf = kf - kf.mean(dim=-1, keepdim=True)
+        q_norm = F.normalize(qf, dim=-1, eps=1e-6)
+        k_norm = F.normalize(kf, dim=-1, eps=1e-6)
+
+        scale = torch.exp(self.logit_scale.float().clamp(max=math.log(20.0)))
+        attn = F.softmax((q_norm @ k_norm.transpose(-2, -1)) * scale, dim=-1)
+
+        id_w = torch.sigmoid(self.id_logit.float())
+        eye = torch.eye(self.head_dim, device=attn.device, dtype=attn.dtype).view(
+            1, 1, self.head_dim, self.head_dim
+        )
+        attn = (1.0 - id_w) * attn + id_w * eye
+
+        out = (attn @ vf).to(x.dtype).reshape(b, self.inner_dim, h, w)
+        out_n = self.ffn_norm(out)
+        out = out_n * torch.sigmoid(self.ffn_gate(out_n))
+        out = self.project_out(out) * spatial_mask
 
         return x + self.gamma * out
 

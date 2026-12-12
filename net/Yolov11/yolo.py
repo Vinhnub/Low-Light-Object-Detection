@@ -52,6 +52,8 @@ from .common import (
     Focus,
     GhostBottleneck,
     GhostConv,
+    IGSCGA,
+    LayerNorm2d,
     LightConv,
     Proto,
     PSABlock,
@@ -100,7 +102,7 @@ def get_yolov11_cfg_dict(
             [-1, 1, "Conv", [64, 3, 2]],               # 0-P1/2
             [-1, 1, "Conv", [128, 3, 2]],              # 1-P2/4
             [-1, 2, "C3k2", [256, False, 0.25]],       # 2-P2/4
-            [-1, 1, "SAB", [4, False, 2]],             # 3-P2/4 (160x160 Pure Transposed SAB, gamma=0.2, no Edge)
+            [-1, 1, "IGSCGA", [4, False, 2]],          # 3-P2/4 (160x160 Illumination-Guided Spatial-Channel Gated Adapter)
             [-1, 1, "Conv", [256, 3, 2]],              # 4-P3/8
             [-1, 2, "C3k2", [512, False, 0.25]],       # 5-P3/8
             [-1, 1, "Conv", [512, 3, 2]],              # 6-P4/16
@@ -642,6 +644,8 @@ def parse_model(
         "CBAM": CBAM,
         "SAB": SAB,
         "EdgeSAB": EdgeSAB,
+        "IGSCGA": IGSCGA,
+        "LayerNorm2d": LayerNorm2d,
         "Concat": Concat,
         "Proto": Proto,
         "Detect": Detect,
@@ -681,7 +685,7 @@ def parse_model(
             args = [ch_list[f]]
         elif m is Concat:
             c2 = sum(ch_list[x] for x in f)
-        elif m in {SAB, EdgeSAB}:
+        elif m in {SAB, EdgeSAB, IGSCGA}:
             c1 = ch_list[f] if isinstance(f, int) else ch_list[f[0]]
             c2 = c1
             args = [c1, *args]
@@ -1034,9 +1038,9 @@ class YOLOv11Backbone(nn.Module):
             Conv(c(64), c(128), k=3, s=2),
             C3k2(c(128), c(256), n=d(2), c3k=c3k_override, e=0.25),
         )
-        # Layer 3: P2/4 (160x160) Pure Transposed Self-Attention (no Edge)
-        self.attn_p2 = SAB(
-            c(256), num_heads=4, bias=False, reduction=2, gamma_init=0.2
+        # Layer 3: P2/4 (160x160) Illumination-Guided Spatial-Channel Gated Adapter
+        self.attn_p2 = IGSCGA(
+            c(256), num_heads=4, bias=False, reduction=2, gamma_init=0.0
         )
 
         # Layer 4-5: P3/8

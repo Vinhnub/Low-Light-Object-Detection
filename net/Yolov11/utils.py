@@ -96,7 +96,7 @@ def smart_optimizer(
 
     new_param_ids = set()
     for mod in raw_model.modules():
-        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor"}:
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor", "IGSCGA"}:
             for p in mod.parameters():
                 new_param_ids.add(id(p))
     if getattr(raw_model, "edge_extractor", None) is not None:
@@ -109,7 +109,7 @@ def smart_optimizer(
     for v in raw_model.modules():
         if hasattr(v, "bias") and isinstance(v.bias, nn.Parameter):
             no_decay_ids.add(id(v.bias))
-        if isinstance(v, bn_types):
+        if isinstance(v, bn_types) or "Norm" in type(v).__name__:
             if hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
                 no_decay_ids.add(id(v.weight))
         elif hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
@@ -222,6 +222,8 @@ def _register_ultralytics_unpickle_aliases() -> None:
         "C3k2",
         "C3x",
         "SAB",
+        "IGSCGA",
+        "LayerNorm2d",
         "DFL",
         "EdgeSAB",
         "EdgeExtractor",
