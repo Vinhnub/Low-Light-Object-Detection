@@ -1040,7 +1040,7 @@ class YOLOv11Backbone(nn.Module):
         )
         # Layer 3: P2/4 (160x160) Illumination-Guided Spatial-Channel Gated Adapter
         self.attn_p2 = IGSCGA(
-            c(256), num_heads=4, bias=False, reduction=2, gamma_init=0.0
+            c(256), num_heads=4, bias=False, reduction=2, gamma_init=0.1
         )
 
         # Layer 4-5: P3/8

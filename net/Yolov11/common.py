@@ -1101,7 +1101,7 @@ class IGSCGA(nn.Module):
       3. Mean-centered Pearson transposed attention + learnable `logit_scale` +
          per-head identity shortcut prevent key-sink attention collapse.
       4. Bounded normalized gating (`LayerNorm2d` + `Sigmoid`) removes quadratic blow-up.
-      5. Zero-init `gamma=0.0` guarantees exact COCO identity at epoch 1 step 0.
+      5. Residual gating with `gamma_init=0.1` for gentle initial injection.
     """
 
     def __init__(
@@ -1111,7 +1111,7 @@ class IGSCGA(nn.Module):
         bias: bool = False,
         reduction: int = 2,
         kv_dim: Optional[int] = None,
-        gamma_init: float = 0.0,
+        gamma_init: float = 0.1,
     ):
         super().__init__()
         self.is_new_module = True
