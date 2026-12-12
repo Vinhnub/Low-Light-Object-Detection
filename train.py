@@ -406,7 +406,7 @@ def build_model(num_classes: int):
         f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
         f"physics_prior={prior_cfg['use_physics_prior']} "
         f"[illum={prior_cfg['use_illum']}, edge={prior_cfg['use_edge']}, "
-        f"bg={prior_cfg['use_bg_gate']}, bnd={prior_cfg['use_boundary']}, aux={opt.use_prior_aux}])"
+        f"bg={prior_cfg['use_bg_gate']}, bnd={prior_cfg['use_boundary']}])"
     )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -459,6 +459,8 @@ def make_scheduler(
     backbone_lr_mult: float = 1.0,
     neck_lr_mult: float = 1.0,
     new_lr_mult: float = 1.0,
+    adapter_lr_mult: float = None,
+    adapter_decay: float = None,
 ):
     train_lr = lr if lr is not None else opt.lr
     optimizer = smart_optimizer(
@@ -470,6 +472,8 @@ def make_scheduler(
         backbone_lr_mult=backbone_lr_mult,
         neck_lr_mult=neck_lr_mult,
         new_lr_mult=new_lr_mult,
+        adapter_lr_mult=adapter_lr_mult,
+        adapter_decay=adapter_decay,
         verbose=True,
     )
 
@@ -572,6 +576,8 @@ if __name__ == "__main__":
     backbone_lr_mult = 0.1 if freeze_epochs > 0 else 1.0
     neck_lr_mult = 0.25 if freeze_epochs > 0 else 1.0
     new_lr_mult = 1.5 if freeze_epochs > 0 else 1.0
+    adapter_lr_mult = 0.5 if freeze_epochs > 0 else 1.0
+    adapter_decay = max(opt.weight_decay * 10.0, 5e-4) if freeze_epochs > 0 else opt.weight_decay
     l2sp_weight = 2.0 if freeze_epochs > 0 else 0.0
 
     optimizer, scheduler = make_scheduler(
@@ -579,6 +585,8 @@ if __name__ == "__main__":
         backbone_lr_mult=backbone_lr_mult,
         neck_lr_mult=neck_lr_mult,
         new_lr_mult=new_lr_mult,
+        adapter_lr_mult=adapter_lr_mult,
+        adapter_decay=adapter_decay,
     )
 
     if (
@@ -655,8 +663,9 @@ if __name__ == "__main__":
         f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n"
         f"cls_weight: {opt.cls_weight} | label_smoothing: {opt.label_smoothing} | vfl: {opt.use_vfl}\n"
         f"physics_prior: {opt.use_physics_prior} (illum={opt.use_illum}, edge={opt.use_edge}, "
-        f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}, aux={opt.use_prior_aux}) | freeze_epochs={freeze_epochs} "
-        f"(bb={backbone_lr_mult}x, neck={neck_lr_mult}x, new={new_lr_mult}x, l2sp={l2sp_weight}) | freeze_backbone_bn={freeze_bn}\n"
+        f"bg={opt.use_bg_gate}, bnd={opt.use_boundary}) | freeze_epochs={freeze_epochs} "
+        f"(bb={backbone_lr_mult}x, neck={neck_lr_mult}x, new={new_lr_mult}x, "
+        f"adapter={adapter_lr_mult}x/wd={adapter_decay:g}, l2sp={l2sp_weight}) | freeze_backbone_bn={freeze_bn}\n"
         f"mosaic: {opt.mosaic} | gamma: {opt.gamma} | ema: {opt.ema}(0.997@300)\n\n"
         f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
         f"|---|---|---|---|---|---|---|---|---|---|---|---|\n"

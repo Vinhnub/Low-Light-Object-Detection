@@ -206,12 +206,6 @@ def option():
         help="Enable M4: Decoupled Axial Boundary Box Injector for Detect.cv2",
     )
     parser.add_argument(
-        "--use_prior_aux",
-        type=_str2bool,
-        default=True,
-        help="Enable train-only PhysicsPriorAuxLoss supervising M3 FG gate & M4 boundary head (default: True)",
-    )
-    parser.add_argument(
         "--side_base",
         type=int,
         default=None,

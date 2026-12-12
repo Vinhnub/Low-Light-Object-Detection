@@ -9,7 +9,6 @@ Includes:
   - Unified `ComputeLoss` auto-dispatching based on model head architecture
 """
 
-import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -39,7 +38,7 @@ DEFAULT_HYP: Dict[str, float] = {
     "label_smoothing": 0.0, # label smoothing epsilon
 }
 
-# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + VFL + Prior Aux)
+# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + VFL)
 DEFAULT_V11_HYP: Dict[str, float] = {
     "box": 7.5,              # box loss gain
     "cls": 0.5,              # cls loss gain
@@ -48,7 +47,6 @@ DEFAULT_V11_HYP: Dict[str, float] = {
     "use_vfl": 1.0,          # 1.0 enables Quality-Aware VarifocalBCELoss (0.0 = standard BCE)
     "vfl_alpha": 0.75,       # Varifocal background scaling alpha
     "vfl_gamma": 1.0,        # Varifocal background focusing gamma
-    "use_prior_aux": 1.0,    # 1.0 enables train-only PhysicsPriorAuxLoss for M3/M4
 }
 
 
@@ -74,7 +72,7 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
     h = dict(DEFAULT_V11_HYP)
     if hyp is None:
         return h
-    extra_keys = ("label_smoothing", "use_vfl", "vfl_alpha", "vfl_gamma", "use_prior_aux")
+    extra_keys = ("label_smoothing", "use_vfl", "vfl_alpha", "vfl_gamma")
     if isinstance(hyp, dict):
         for k in ("box", "cls", "dfl", *extra_keys):
             if hyp.get(k) is not None:
@@ -97,206 +95,6 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         if val is not None:
             h[k] = float(val)
     return h
-
-
-class PhysicsPriorAuxLoss(nn.Module):
-    """
-    Train-Only Recall-First Asymmetric Tversky + Cosine-Annealed Auxiliary Supervision for
-    Parallel Physics-Prior Side-Adapter (zero inference cost).
-
-    Synthesizes vectorized ground-truth targets directly from detection bounding boxes at each
-    pyramid scale (`P3/8, P4/16, P5/32`):
-      1. Foreground / Background Binary Mask (`gt_fg`) -> supervises `SemanticBGSuppressionGate`
-         with Recall-first Asymmetric Tversky Loss (`alpha=0.25, beta=0.75`) so missed dark objects
-         are penalized 3x more than background false positives.
-      2. Box-Boundary Ring Mask (`gt_bnd`) -> supervises `AxialBoundaryBoxInjector` with
-         Boundary Tversky (`alpha=0.40, beta=0.60`).
-
-    Cosine weight annealing (`1.0 -> min_ratio` over `anneal_epochs`) gives strong early gradient
-    flow to warm up Zero-Conv adapters while letting Detection Loss dominate final mAP.
-    """
-
-    def __init__(
-        self,
-        fg_weight: float = 0.15,
-        bnd_weight: float = 0.15,
-        scale_weights: Tuple[float, ...] = (0.50, 0.35, 0.15),
-        anneal: bool = True,
-        anneal_epochs: int = 20,
-        min_ratio: float = 0.10,
-        tversky_alpha: float = 0.25,
-    ):
-        super().__init__()
-        self.fg_weight = float(fg_weight)
-        self.bnd_weight = float(bnd_weight)
-        self.scale_weights = tuple(float(w) for w in scale_weights)
-        self.anneal = bool(anneal)
-        self.anneal_epochs = max(int(anneal_epochs), 1)
-        self.min_ratio = float(min_ratio)
-        self.fg_alpha = float(min(max(tversky_alpha, 0.05), 0.95))
-        self.fg_beta = 1.0 - self.fg_alpha
-        self.bnd_alpha = 0.40
-        self.bnd_beta = 0.60
-        self.completed_epochs: int = 0
-
-    def update(self) -> None:
-        self.completed_epochs += 1
-
-    def sync_updates(self, completed_epochs: int) -> None:
-        self.completed_epochs = max(int(completed_epochs), 0)
-
-    def current_scale(self) -> float:
-        if not self.anneal:
-            return 1.0
-        progress = min(float(self.completed_epochs) / float(self.anneal_epochs), 1.0)
-        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return self.min_ratio + (1.0 - self.min_ratio) * cosine
-
-    @staticmethod
-    @torch.no_grad()
-    def _build_masks(
-        gt_bboxes: torch.Tensor,
-        mask_gt: torch.Tensor,
-        img_h: float,
-        img_w: float,
-        feat_h: int,
-        feat_w: int,
-        need_fg: bool,
-        need_bnd: bool,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        bs, n_gt, _ = gt_bboxes.shape
-        device = gt_bboxes.device
-        fg_out = torch.zeros((bs, 1, feat_h, feat_w), dtype=torch.float32, device=device) if need_fg else None
-        bnd_out = torch.zeros((bs, 1, feat_h, feat_w), dtype=torch.float32, device=device) if need_bnd else None
-
-        if n_gt == 0:
-            return fg_out, bnd_out
-
-        sx = float(feat_w) / max(float(img_w), 1.0)
-        sy = float(feat_h) / max(float(img_h), 1.0)
-        gx = torch.arange(feat_w, device=device, dtype=torch.float32).view(1, 1, 1, feat_w) + 0.5
-        gy = torch.arange(feat_h, device=device, dtype=torch.float32).view(1, 1, feat_h, 1) + 0.5
-
-        valid_all = mask_gt.squeeze(-1).bool()
-        # Process in chunks of 128 GT boxes to guarantee low peak VRAM even on dense DarkFace mosaics
-        chunk = 128
-        for start in range(0, n_gt, chunk):
-            end = min(start + chunk, n_gt)
-            boxes = gt_bboxes[:, start:end, :].float()
-            valid = valid_all[:, start:end]
-            if not valid.any():
-                continue
-
-            x1 = boxes[..., 0] * sx
-            y1 = boxes[..., 1] * sy
-            x2 = boxes[..., 2] * sx
-            y2 = boxes[..., 3] * sy
-
-            if need_fg:
-                cx = 0.5 * (x1 + x2)
-                cy = 0.5 * (y1 + y2)
-                hw = torch.maximum(0.5 * (x2 - x1), torch.full_like(x1, 0.55))
-                hh = torch.maximum(0.5 * (y2 - y1), torch.full_like(y1, 0.55))
-                in_x = (gx >= (cx - hw)[..., None, None]) & (gx <= (cx + hw)[..., None, None])
-                in_y = (gy >= (cy - hh)[..., None, None]) & (gy <= (cy + hh)[..., None, None])
-                fg_chunk = ((in_x & in_y) & valid[..., None, None]).any(dim=1, keepdim=True).float()
-                fg_out = torch.maximum(fg_out, fg_chunk)
-
-            if need_bnd:
-                bw = (x2 - x1).clamp(min=0.0)
-                bh = (y2 - y1).clamp(min=0.0)
-                r_out = 0.75
-                in_outer = (
-                    (gx >= (x1 - r_out)[..., None, None])
-                    & (gx <= (x2 + r_out)[..., None, None])
-                    & (gy >= (y1 - r_out)[..., None, None])
-                    & (gy <= (y2 + r_out)[..., None, None])
-                )
-                r_in_x = torch.minimum(torch.full_like(bw, 1.0), bw * 0.30)
-                r_in_y = torch.minimum(torch.full_like(bh, 1.0), bh * 0.30)
-                ix1 = x1 + r_in_x
-                ix2 = x2 - r_in_x
-                iy1 = y1 + r_in_y
-                iy2 = y2 - r_in_y
-                has_core = (bw > 2.2) & (bh > 2.2) & (ix2 > ix1) & (iy2 > iy1)
-                in_inner = (
-                    has_core[..., None, None]
-                    & (gx >= ix1[..., None, None])
-                    & (gx <= ix2[..., None, None])
-                    & (gy >= iy1[..., None, None])
-                    & (gy <= iy2[..., None, None])
-                )
-                bnd_chunk = (
-                    (in_outer & (~in_inner) & valid[..., None, None]).any(dim=1, keepdim=True).float()
-                )
-                bnd_out = torch.maximum(bnd_out, bnd_chunk)
-
-        return fg_out, bnd_out
-
-    @staticmethod
-    def _bce_tversky_loss(
-        logits: torch.Tensor,
-        target: torch.Tensor,
-        alpha: float = 0.25,
-        beta: float = 0.75,
-    ) -> torch.Tensor:
-        """Combined BCE + Recall-First Asymmetric Tversky Loss in FP32."""
-        logit_f = logits.float()
-        bce = F.binary_cross_entropy_with_logits(logit_f, target, reduction="mean")
-        prob = torch.sigmoid(logit_f)
-        tp = (prob * target).sum(dim=(1, 2, 3))
-        fp = (prob * (1.0 - target)).sum(dim=(1, 2, 3))
-        fn = ((1.0 - prob) * target).sum(dim=(1, 2, 3))
-        tversky = 1.0 - (tp + 1.0) / (tp + alpha * fp + beta * fn + 1.0)
-        return 0.35 * bce + 0.65 * tversky.mean()
-
-    def forward(
-        self,
-        aux_prior: Dict[str, List[torch.Tensor]],
-        gt_bboxes: torch.Tensor,
-        mask_gt: torch.Tensor,
-        imgsz: torch.Tensor,
-    ) -> torch.Tensor:
-        device = gt_bboxes.device
-        total = torch.zeros(1, device=device, dtype=torch.float32)
-        fg_logits = aux_prior.get("fg_logits", []) if self.fg_weight > 0.0 else []
-        bnd_logits = aux_prior.get("bnd_logits", []) if self.bnd_weight > 0.0 else []
-        n_scales = max(len(fg_logits), len(bnd_logits))
-        if n_scales == 0:
-            return total.squeeze(0)
-
-        anneal_mult = self.current_scale()
-        img_h = float(imgsz[0].item())
-        img_w = float(imgsz[1].item())
-        for idx in range(n_scales):
-            fg_l = fg_logits[idx] if idx < len(fg_logits) else None
-            bnd_l = bnd_logits[idx] if idx < len(bnd_logits) else None
-            ref = fg_l if fg_l is not None else bnd_l
-            if ref is None:
-                continue
-            fh, fw = int(ref.shape[-2]), int(ref.shape[-1])
-            sw = self.scale_weights[idx] if idx < len(self.scale_weights) else (1.0 / n_scales)
-
-            gt_fg, gt_bnd = self._build_masks(
-                gt_bboxes,
-                mask_gt,
-                img_h=img_h,
-                img_w=img_w,
-                feat_h=fh,
-                feat_w=fw,
-                need_fg=(fg_l is not None),
-                need_bnd=(bnd_l is not None),
-            )
-            if fg_l is not None and gt_fg is not None:
-                total = total + (self.fg_weight * anneal_mult * sw) * self._bce_tversky_loss(
-                    fg_l, gt_fg, alpha=self.fg_alpha, beta=self.fg_beta
-                )
-            if bnd_l is not None and gt_bnd is not None:
-                total = total + (self.bnd_weight * anneal_mult * sw) * self._bce_tversky_loss(
-                    bnd_l, gt_bnd, alpha=self.bnd_alpha, beta=self.bnd_beta
-                )
-
-        return total.squeeze(0)
 
 
 # ==================================================================================================
@@ -938,42 +736,6 @@ class YOLOv11DetectionLoss(nn.Module):
         self.bbox_loss = BboxLoss(m.reg_max, iou_type=iou_type).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
 
-        # Train-only auxiliary FG/BG & Boundary supervision for Parallel Physics-Prior Adapter
-        self.use_prior_aux = bool(self.hyp.get("use_prior_aux", 1.0) > 0.5)
-        n_epochs = 50
-        if hyp is not None:
-            if isinstance(hyp, dict) and hyp.get("nEpochs") is not None:
-                n_epochs = int(hyp["nEpochs"])
-            elif getattr(hyp, "nEpochs", None) is not None:
-                n_epochs = int(hyp.nEpochs)
-        anneal_epochs = max(10, int(round(0.4 * n_epochs)))
-        self.prior_aux_loss: Optional[PhysicsPriorAuxLoss] = (
-            PhysicsPriorAuxLoss(
-                fg_weight=0.15,
-                bnd_weight=0.15,
-                anneal=True,
-                anneal_epochs=anneal_epochs,
-                min_ratio=0.10,
-                tversky_alpha=0.25,
-            )
-            if self.use_prior_aux
-            else None
-        )
-        self.updates = 0
-        self.last_aux_loss = 0.0
-
-    def update(self) -> None:
-        """Advance auxiliary loss cosine annealing once per epoch."""
-        self.updates += 1
-        if self.prior_aux_loss is not None:
-            self.prior_aux_loss.update()
-
-    def sync_updates(self, completed_epochs: int) -> None:
-        """Synchronize auxiliary loss annealing when resuming from a checkpoint."""
-        self.updates = max(int(completed_epochs), 0)
-        if self.prior_aux_loss is not None:
-            self.prior_aux_loss.sync_updates(self.updates)
-
     def preprocess(
         self,
         targets: Union[torch.Tensor, Dict[str, torch.Tensor]],
@@ -1097,15 +859,8 @@ class YOLOv11DetectionLoss(nn.Module):
         loss[1] *= self.hyp["cls"]
         loss[2] *= self.hyp["dfl"]
 
-        # Train-only Physics-Prior Auxiliary Loss (zero inference cost)
-        aux_loss = torch.zeros((), device=device, dtype=loss.dtype)
-        aux_prior = preds.get("aux_prior")
-        if self.prior_aux_loss is not None and isinstance(aux_prior, dict):
-            aux_loss = self.prior_aux_loss(aux_prior, gt_bboxes, mask_gt, imgsz).to(loss.dtype)
-        self.last_aux_loss = float(aux_loss.detach().item())
-
         # Return (box, dfl_or_l1, cls) ordering so train.py logs [box, aux, cls] uniformly
-        return (loss.sum() + aux_loss) * batch_size, torch.stack((loss[0], loss[2], loss[1])).detach()
+        return loss.sum() * batch_size, torch.stack((loss[0], loss[2], loss[1])).detach()
 
 
 v8DetectionLoss = YOLOv11DetectionLoss
@@ -1151,7 +906,6 @@ class YOLOv26DetectionLoss(nn.Module):
         progress = min(self.updates / self.total_updates, 1.0)
         self.o2m = self.initial_o2m - (self.initial_o2m - self.final_o2m) * progress
         self.o2o = 1.0 - self.o2m
-        self.one2many.update()
 
     def sync_updates(self, completed_epochs: int) -> None:
         """Synchronize decay schedule when resuming from an existing epoch."""
@@ -1159,7 +913,6 @@ class YOLOv26DetectionLoss(nn.Module):
         progress = min(self.updates / self.total_updates, 1.0)
         self.o2m = self.initial_o2m - (self.initial_o2m - self.final_o2m) * progress
         self.o2o = 1.0 - self.o2m
-        self.one2many.sync_updates(self.updates)
 
     def forward(
         self,

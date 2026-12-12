@@ -681,10 +681,10 @@ def run_final_test_suite(
     fallback_ckpt: Optional[str] = None,
 ) -> None:
     """
-    Evaluate best_mAP50.pth, best_mAP75.pth, and best_mAP50_95.pth on the Test split,
-    reusing results when multiple tags peaked at the same epoch, and append rows to `metrics_paths`.
+    Evaluate best_mAP50.pth, best_mAP75.pth, best_mAP50_95.pth, and last.pth on the Test split,
+    reusing results when multiple tags share the same epoch, and append rows to `metrics_paths`.
     """
-    tags = ["best_mAP50.pth", "best_mAP75.pth", "best_mAP50_95.pth"]
+    tags = ["best_mAP50.pth", "best_mAP75.pth", "best_mAP50_95.pth", "last.pth"]
     candidates: List[Tuple[str, str]] = []
     for fname in tags:
         p = os.path.join(save_folder, fname)
@@ -750,18 +750,45 @@ def run_final_test_suite(
 
 
 def package_best_artifacts(save_folder: str, metrics_paths: Sequence[str]) -> Optional[str]:
-    """Bundle the 3 best mAP weights + metrics.md into a zip archive and remove rolling last.pth."""
+    """Bundle the 3 best mAP weights (+ lightweight last_ema.pth if distinct) + metrics.md into a zip and remove heavy last.pth."""
     if not save_folder or not os.path.isdir(save_folder):
         return None
 
     best_tags = ["best_mAP50.pth", "best_mAP75.pth", "best_mAP50_95.pth"]
     files_to_zip: List[Tuple[str, str]] = []
+    best_epochs = set()
     has_best_weight = False
     for fname in best_tags:
         fpath = os.path.join(save_folder, fname)
         if os.path.exists(fpath):
             files_to_zip.append((fpath, fname))
             has_best_weight = True
+            try:
+                meta = torch.load(fpath, map_location="cpu", weights_only=False)
+                if isinstance(meta, dict) and meta.get("epoch") is not None:
+                    best_epochs.add(int(meta["epoch"]))
+            except Exception:
+                pass
+
+    # If last.pth is a distinct epoch (e.g., ep 50 after mosaic close), include a lightweight weights-only copy
+    last_ckpt = os.path.join(save_folder, "last.pth")
+    tmp_last_ema = None
+    if os.path.exists(last_ckpt):
+        try:
+            last_meta = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+            last_ep = int(last_meta["epoch"]) if isinstance(last_meta, dict) and last_meta.get("epoch") is not None else None
+            if last_ep is None or last_ep not in best_epochs:
+                if isinstance(last_meta, dict) and "state_dict" in last_meta:
+                    lite_last = {
+                        k: last_meta[k]
+                        for k in ("epoch", "lr", "state_dict", "model_name", "prior_cfg")
+                        if k in last_meta
+                    }
+                    tmp_last_ema = os.path.join(save_folder, "last_ema.pth")
+                    torch.save(lite_last, tmp_last_ema)
+                    files_to_zip.append((tmp_last_ema, "last_ema.pth"))
+        except Exception:
+            tmp_last_ema = None
 
     metrics_file = os.path.join(save_folder, "metrics.md")
     if not os.path.exists(metrics_file):
@@ -781,7 +808,12 @@ def package_best_artifacts(save_folder: str, metrics_paths: Sequence[str]) -> Op
         for src_path, arc_name in files_to_zip:
             zf.write(src_path, arcname=arc_name)
 
-    last_ckpt = os.path.join(save_folder, "last.pth")
+    if tmp_last_ema and os.path.exists(tmp_last_ema):
+        try:
+            os.remove(tmp_last_ema)
+        except OSError:
+            pass
+
     if has_best_weight and os.path.exists(last_ckpt):
         try:
             os.remove(last_ckpt)

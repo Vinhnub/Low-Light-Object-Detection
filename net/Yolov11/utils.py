@@ -142,19 +142,26 @@ def smart_optimizer(
     backbone_lr_mult: float = 1.0,
     neck_lr_mult: float = 1.0,
     new_lr_mult: float = 1.0,
+    adapter_lr_mult: Optional[float] = None,
+    adapter_decay: Optional[float] = None,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics smart optimizer with optional 3-tier Differential Learning Rates:
+    Ultralytics smart optimizer with optional Differential Learning Rates:
       - `neck_head`: Pretrained Neck & Head parameters (`lr * neck_lr_mult`)
       - `backbone`: Pretrained Backbone parameters (`lr * backbone_lr_mult`)
-      - `new`: Newly added modules (`physics_adapter.*`) & final classifier (`cv3.*.2.*`) (`lr * new_lr_mult`)
+      - `new`: Newly initialized final classifier (`cv3.*.2.*`) (`lr * new_lr_mult`)
+      - `adapter`: Parallel physics-prior side-adapter (`physics_adapter.*`)
+        (`lr * adapter_lr_mult`, optional separate `adapter_decay`; defaults to `new` if None)
     """
     raw_model = de_parallel(model)
+    eff_adapter_lr_mult = float(new_lr_mult if adapter_lr_mult is None else adapter_lr_mult)
+    eff_adapter_decay = float(decay if adapter_decay is None else adapter_decay)
     use_diff_lr = (
         abs(float(backbone_lr_mult) - 1.0) > 1e-9
         or abs(float(neck_lr_mult) - 1.0) > 1e-9
         or abs(float(new_lr_mult) - 1.0) > 1e-9
+        or abs(eff_adapter_lr_mult - 1.0) > 1e-9
     )
 
     n_backbone = 11
@@ -183,7 +190,7 @@ def smart_optimizer(
         if not use_diff_lr:
             return "neck_head"
         if id(param) in new_param_ids or param_name.startswith("physics_adapter."):
-            return "new"
+            return "adapter" if adapter_lr_mult is not None else "new"
         if ".cv3." in param_name and ".2." in param_name:
             return "new"
         if param_name.startswith("backbone."):
@@ -198,6 +205,7 @@ def smart_optimizer(
         "neck_head": float(neck_lr_mult),
         "backbone": float(backbone_lr_mult),
         "new": float(new_lr_mult),
+        "adapter": eff_adapter_lr_mult,
     }
     buckets: Dict[Tuple[str, bool], List[nn.Parameter]] = {}
     for pname, p in raw_model.named_parameters():
@@ -212,19 +220,25 @@ def smart_optimizer(
         ("backbone", True),
         ("new", False),
         ("new", True),
+        ("adapter", False),
+        ("adapter", True),
     ]
     param_groups = []
+    has_adapter_group = False
     for key in ordered_keys:
         params = buckets.get(key, [])
         if not params:
             continue
         tier, apply_wd = key
         mult = tier_mults[tier]
+        wd_val = (eff_adapter_decay if tier == "adapter" else decay) if apply_wd else 0.0
+        if tier == "adapter":
+            has_adapter_group = True
         param_groups.append(
             {
                 "params": params,
                 "lr": lr * mult,
-                "weight_decay": decay if apply_wd else 0.0,
+                "weight_decay": wd_val,
                 "tier": tier,
                 "lr_mult": mult,
                 "is_backbone": (tier == "backbone"),
@@ -242,8 +256,13 @@ def smart_optimizer(
         raise NotImplementedError(f"Optimizer {name} not implemented.")
 
     if verbose:
+        adapter_msg = (
+            f", adapter={eff_adapter_lr_mult}x(wd={eff_adapter_decay:g})"
+            if has_adapter_group
+            else ""
+        )
         diff_msg = (
-            f" | tiers(bb={backbone_lr_mult}x, neck={neck_lr_mult}x, new={new_lr_mult}x)"
+            f" | tiers(bb={backbone_lr_mult}x, neck={neck_lr_mult}x, new={new_lr_mult}x{adapter_msg})"
             if use_diff_lr
             else ""
         )
