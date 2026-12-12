@@ -110,7 +110,9 @@ def build_eval_model(
     prior_cfg = None
     if isinstance(ckpt_meta, dict):
         if "prior_cfg" in ckpt_meta and isinstance(ckpt_meta["prior_cfg"], dict):
-            prior_cfg = ckpt_meta["prior_cfg"]
+            prior_cfg = dict(ckpt_meta["prior_cfg"])
+            if prior_cfg.get("use_physics_prior", False):
+                prior_cfg.setdefault("use_input_enhance", False)
         elif "state_dict" in ckpt_meta and isinstance(ckpt_meta["state_dict"], dict):
             if not any(k.startswith("physics_adapter.") for k in ckpt_meta["state_dict"].keys()):
                 prior_cfg = {"use_physics_prior": False}

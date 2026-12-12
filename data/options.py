@@ -182,6 +182,12 @@ def option():
         help="Enable Parallel Physics-Prior Side-Adapter on YOLOv11 (False = pure YOLOv11 baseline)",
     )
     parser.add_argument(
+        "--use_input_enhance",
+        type=_str2bool,
+        default=True,
+        help="Enable Pre-Backbone Zero-Init Local Retinex Tone-Curve Enhancer (requires use_physics_prior=True)",
+    )
+    parser.add_argument(
         "--use_illum",
         type=_str2bool,
         default=True,

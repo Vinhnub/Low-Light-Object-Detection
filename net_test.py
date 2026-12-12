@@ -115,6 +115,7 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--use_physics_prior", type=_str2bool, default=True)
+    parser.add_argument("--use_input_enhance", type=_str2bool, default=True)
     parser.add_argument("--use_illum", type=_str2bool, default=True)
     parser.add_argument("--use_edge", type=_str2bool, default=True)
     parser.add_argument("--use_bg_gate", type=_str2bool, default=True)
@@ -125,6 +126,7 @@ if __name__ == "__main__":
 
     prior_cfg = {
         "use_physics_prior": bool(args.use_physics_prior),
+        "use_input_enhance": bool(args.use_input_enhance),
         "use_illum": bool(args.use_illum),
         "use_edge": bool(args.use_edge),
         "use_bg_gate": bool(args.use_bg_gate),

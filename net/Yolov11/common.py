@@ -1036,9 +1036,12 @@ class AxialBoundaryBoxInjector(nn.Module):
 
 class ParallelPhysicsPriorAdapter(nn.Module):
     """
-    Minimal 4-module Parallel Physics-Prior Side-Adapter for YOLOv11:
+    Dual-Stage Parallel Physics-Prior Side-Adapter for YOLOv11:
       - M1 (`use_illum`): Retinex illumination & reflectance prior
       - M2 (`use_edge`): Fast 2D Haar wavelet noise-gated edge prior
+      - Pre-Backbone (`use_input_enhance`): Zero-Init 3-step Local Retinex Tone-Curve Enhancer
+        conditioned on fused M1+M2 features (`s2` at H/4), preserving exact Epoch-0 identity
+        while letting frozen COCO Backbone gradients teach task-driven low-light enhancement
       - M3 (`use_bg_gate`): Soft-residual semantic FG/BG gate at P3/P4/P5
       - M4 (`use_boundary`): Decoupled axial boundary box injector at Detect.cv2
     """
@@ -1049,6 +1052,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         neck_channels: Tuple[int, int, int] = (128, 256, 512),
         in_channels: int = 3,
         side_base: int = 32,
+        use_input_enhance: bool = True,
         use_illum: bool = True,
         use_edge: bool = True,
         use_bg_gate: bool = True,
@@ -1059,6 +1063,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         self.neck_channels = tuple(int(c) for c in neck_channels)
         self.in_channels = int(in_channels)
         self.side_base = int(side_base)
+        self.use_input_enhance = bool(use_input_enhance)
         self.use_illum = bool(use_illum)
         self.use_edge = bool(use_edge)
         self.use_bg_gate = bool(use_bg_gate)
@@ -1091,6 +1096,13 @@ class ParallelPhysicsPriorAdapter(nn.Module):
                 _DWConvGN(s2, s2, k=3, s=2),
             )
 
+        if self.use_input_enhance:
+            self.curve_refine: Optional[nn.Module] = _DWConvGN(s2, s2, k=3, s=1)
+            self.curve_zero: Optional[nn.Conv2d] = _make_zero_conv(s2, 4 * in_channels, k=1)
+        else:
+            self.curve_refine = None
+            self.curve_zero = None
+
         self.side_p3 = _DWConvGN(s2, s3, k=3, s=2)
         self.side_p4 = _DWConvGN(s3, s4, k=3, s=2)
         self.side_p5 = _DWConvGN(s4, s5, k=3, s=2)
@@ -1118,6 +1130,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
     def get_config(self) -> Dict[str, Any]:
         return {
             "use_physics_prior": True,
+            "use_input_enhance": self.use_input_enhance,
             "use_illum": self.use_illum,
             "use_edge": self.use_edge,
             "use_bg_gate": self.use_bg_gate,
@@ -1126,13 +1139,16 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         }
 
     def reset_zero_convs(self) -> None:
+        if self.curve_zero is not None:
+            nn.init.zeros_(self.curve_zero.weight)
+            nn.init.zeros_(self.curve_zero.bias)
         for inj in self.injectors:
             inj.reset_zero_convs()
         if self.boundary_injectors is not None:
             for binj in self.boundary_injectors:
                 binj.reset_zero_convs()
 
-    def _extract_side_pyramid(self, x_in: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _extract_s2(self, x_in: torch.Tensor) -> torch.Tensor:
         if self.illum_prior is not None:
             illum_p2, reflectance, dark_map = self.illum_prior(x_in)
         else:
@@ -1143,23 +1159,70 @@ class ParallelPhysicsPriorAdapter(nn.Module):
 
         edge_p2 = self.edge_prior(reflectance, dark_map) if self.edge_prior is not None else None
         if illum_p2 is not None and edge_p2 is not None:
-            s2 = self.p2_fuse(torch.cat((illum_p2, edge_p2), dim=1))
-        elif illum_p2 is not None:
-            s2 = illum_p2
-        elif edge_p2 is not None:
-            s2 = edge_p2
-        else:
-            s2 = self.fallback_stem(x_in.to(dtype=self.fallback_stem[0].weight.dtype))
+            return self.p2_fuse(torch.cat((illum_p2, edge_p2), dim=1))
+        if illum_p2 is not None:
+            return illum_p2
+        if edge_p2 is not None:
+            return edge_p2
+        return self.fallback_stem(x_in.to(dtype=self.fallback_stem[0].weight.dtype))
 
+    def _apply_input_curve(self, x_in: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
+        if self.curve_zero is None or self.curve_refine is None:
+            return x_in
+        # Run smooth 4-step Retinex/Zero-DCE local tone curve in FP32 for AMP GradScaler stability
+        w_dtype = self.curve_zero.weight.dtype
+        with torch.amp.autocast(device_type=x_in.device.type, enabled=False):
+            raw_curve = self.curve_zero(self.curve_refine(s2.to(dtype=w_dtype))).float()
+            # Bounded in (-0.5, 0.5) with 0.25 logit damping so 4 steps lift dark pixels up to ~4.8x
+            # while keeping gradients smooth and preventing early tanh saturation
+            alphas_low = 0.5 * torch.tanh(0.25 * raw_curve)
+            alphas = F.interpolate(
+                alphas_low, size=x_in.shape[-2:], mode="bilinear", align_corners=False
+            )
+            a1, a2, a3, a4 = alphas.chunk(4, dim=1)
+            x_f = x_in.float().clamp(0.0, 1.0)
+            x_f = x_f + a1 * x_f * (1.0 - x_f)
+            x_f = x_f + a2 * x_f * (1.0 - x_f)
+            x_f = x_f + a3 * x_f * (1.0 - x_f)
+            x_f = x_f + a4 * x_f * (1.0 - x_f)
+        return x_f.to(dtype=x_in.dtype)
+
+    def enhance_input(self, x_in: torch.Tensor) -> torch.Tensor:
+        """Return pre-backbone Retinex-curve enhanced RGB input (for visualization / inspection)."""
+        s2 = self._extract_s2(x_in)
+        return self._apply_input_curve(x_in, s2)
+
+    def enhance_and_extract(
+        self, x_in: torch.Tensor
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """
+        Single-pass M1+M2 extraction before Backbone:
+          1. Applies Zero-Init 3-step local tone-curve enhancement to `x_in` for Backbone input.
+          2. Builds the `(s3, s4, s5)` side-pyramid reused at P3/P4/P5 (zero duplicate M1/M2 work).
+        """
+        s2 = self._extract_s2(x_in)
+        x_enh = self._apply_input_curve(x_in, s2)
+        s3 = self.side_p3(s2)
+        s4 = self.side_p4(s3)
+        s5 = self.side_p5(s4)
+        return x_enh, (s3, s4, s5)
+
+    def _extract_side_pyramid(self, x_in: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        s2 = self._extract_s2(x_in)
         s3 = self.side_p3(s2)
         s4 = self.side_p4(s3)
         s5 = self.side_p5(s4)
         return s3, s4, s5
 
     def inject_backbone(
-        self, x_in: torch.Tensor, p3: torch.Tensor, p4: torch.Tensor, p5: torch.Tensor
+        self,
+        x_in: torch.Tensor,
+        p3: torch.Tensor,
+        p4: torch.Tensor,
+        p5: torch.Tensor,
+        side_pyramid: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], List[torch.Tensor]]:
-        s3, s4, s5 = self._extract_side_pyramid(x_in)
+        s3, s4, s5 = side_pyramid if side_pyramid is not None else self._extract_side_pyramid(x_in)
         p_outs: List[torch.Tensor] = []
         side_cleans: List[torch.Tensor] = []
         for b_feat, s_feat, inj in zip((p3, p4, p5), (s3, s4, s5), self.injectors):
