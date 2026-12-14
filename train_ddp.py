@@ -867,7 +867,8 @@ if __name__ == "__main__":
             f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
             f.write(
                 f"cls_weight: {opt.cls_weight} | cls_pw: {opt.cls_pw} | "
-                f"label_smoothing: {opt.label_smoothing} | rce_weight: {opt.rce_weight}\n"
+                f"cls_iou_alpha: {opt.cls_iou_alpha} | label_smoothing: {opt.label_smoothing} | "
+                f"rce_weight: {opt.rce_weight}\n"
             )
             f.write(
                 f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "

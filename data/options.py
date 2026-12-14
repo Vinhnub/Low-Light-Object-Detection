@@ -434,6 +434,12 @@ def option():
         default=3.0,
         help="Wise-IoU v3 outlier threshold delta for suppressing noisy GT boxes (default: 3.0)",
     )
+    parser.add_argument(
+        "--cls_iou_alpha",
+        type=float,
+        default=0.0,
+        help="IoU-aware classification target sharpening exponent (0.0 disables, 0.5 recommended to suppress low-IoU LocErr tail)",
+    )
 
     # 5. Data Augmentation & Low-Light Enhancement Curve settings
     parser.add_argument(
