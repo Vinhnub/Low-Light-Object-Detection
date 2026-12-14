@@ -14,9 +14,11 @@ side-by-side Ground Truth vs Output comparison images.
 import argparse
 import json
 import os
+import shutil
 import time
+import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -106,6 +108,16 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    prior_cfg = None
+    if isinstance(ckpt_meta, dict):
+        if "prior_cfg" in ckpt_meta and isinstance(ckpt_meta["prior_cfg"], dict):
+            prior_cfg = dict(ckpt_meta["prior_cfg"])
+        elif "state_dict" in ckpt_meta and isinstance(ckpt_meta["state_dict"], dict):
+            if not any(k.startswith("physics_adapter.") for k in ckpt_meta["state_dict"].keys()):
+                prior_cfg = {"use_physics_prior": False}
+        elif "model" in ckpt_meta:
+            prior_cfg = {"use_physics_prior": False}
+
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +125,7 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        prior_cfg=prior_cfg,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)
@@ -129,6 +142,51 @@ def _ensure_parent_dir(file_path: str) -> None:
     parent = os.path.dirname(file_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
+
+
+def package_best_artifacts(save_folder: str, metrics_paths: Sequence[str]) -> Optional[str]:
+    """Bundle the 3 best mAP weights + metrics.md into a single zip archive and clean heavy last.pth."""
+    if not save_folder or not os.path.isdir(save_folder):
+        return None
+
+    best_tags = ["best_mAP50.pth", "best_mAP75.pth", "best_mAP50_95.pth"]
+    files_to_zip: List[Tuple[str, str]] = []
+    has_best_weight = False
+    for fname in best_tags:
+        fpath = os.path.join(save_folder, fname)
+        if os.path.exists(fpath):
+            files_to_zip.append((fpath, fname))
+            has_best_weight = True
+
+    metrics_file = os.path.join(save_folder, "metrics.md")
+    for cand in metrics_paths:
+        if cand and os.path.exists(cand):
+            if os.path.abspath(cand) != os.path.abspath(metrics_file):
+                shutil.copy2(cand, metrics_file)
+            break
+    if os.path.exists(metrics_file):
+        files_to_zip.append((metrics_file, "metrics.md"))
+
+    if not files_to_zip:
+        return None
+
+    folder_name = os.path.basename(os.path.abspath(save_folder)) or "training"
+    zip_path = os.path.join(save_folder, f"{folder_name}_best.zip")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for src_path, arc_name in files_to_zip:
+            zf.write(src_path, arcname=arc_name)
+
+    last_ckpt = os.path.join(save_folder, "last.pth")
+    if has_best_weight and os.path.exists(last_ckpt):
+        try:
+            os.remove(last_ckpt)
+        except OSError:
+            pass
+
+    size_mb = os.path.getsize(zip_path) / (1024.0 * 1024.0)
+    names = ", ".join(arc for _, arc in files_to_zip)
+    print(f"\n===> [Packaged] Đã nén ({names}) -> {zip_path} ({size_mb:.2f} MB)")
+    return zip_path
 
 
 def _draw_boxes(
