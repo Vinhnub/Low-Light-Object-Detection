@@ -798,7 +798,7 @@ def _resolve_prior_cfg(
     prior_cfg: Optional[Dict[str, Any]], variant: str = "s"
 ) -> Dict[str, Any]:
     """Resolve Parallel Physics-Prior Side-Adapter configuration."""
-    default_side_base = {"n": 24, "s": 32, "m": 40, "l": 48, "x": 56}.get(variant, 32)
+    default_side_base = {"n": 32, "s": 48, "m": 56, "l": 64, "x": 72}.get(variant, 48)
     cfg: Dict[str, Any] = {
         "use_physics_prior": True,
         "use_input_enhance": True,

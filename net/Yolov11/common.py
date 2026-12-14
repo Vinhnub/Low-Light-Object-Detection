@@ -855,6 +855,65 @@ class _DWConvGN(nn.Module):
         return self.act(self.norm(self.pw(self.dw(x))))
 
 
+class _SideResSEBlock(nn.Module):
+    """
+    BN-free Residual Large-Kernel (DWConv 5x5) + Inverted Bottleneck + Squeeze-and-Excitation block.
+    Provides wide spatial receptive field and per-image channel recalibration for the parallel
+    low-light Side-Encoder without BatchNorm shock under frozen-backbone DDP training.
+    """
+
+    def __init__(self, channels: int, expand_ratio: float = 2.0, kernel_size: int = 5):
+        super().__init__()
+        mid = max(channels, int(round(channels * expand_ratio)))
+        se_dim = max(8, channels // 4)
+        self.dw = nn.Conv2d(
+            channels,
+            channels,
+            kernel_size=kernel_size,
+            stride=1,
+            padding=kernel_size // 2,
+            groups=channels,
+            bias=False,
+        )
+        self.norm1 = nn.GroupNorm(_gn_groups(channels), channels)
+        self.pw1 = nn.Conv2d(channels, mid, kernel_size=1, bias=False)
+        self.act = nn.SiLU(inplace=True)
+        self.pw2 = nn.Conv2d(mid, channels, kernel_size=1, bias=False)
+        self.norm2 = nn.GroupNorm(_gn_groups(channels), channels)
+        self.se = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(channels, se_dim, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(se_dim, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(self.dw(x))
+        h = self.norm2(self.pw2(self.act(self.pw1(h))))
+        return x + h * self.se(h)
+
+
+class _SideEncoderStage(nn.Module):
+    """
+    Upgraded Low-Light Side-Encoder stage:
+    Full 3x3 stride-2 Conv downsample (GroupNorm + SiLU) followed by `num_blocks`
+    Residual DWConv-5x5 + SE blocks for strong parallel dark-domain feature learning.
+    """
+
+    def __init__(self, c1: int, c2: int, num_blocks: int = 2):
+        super().__init__()
+        self.down = nn.Sequential(
+            nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(c2), c2),
+            nn.SiLU(inplace=True),
+        )
+        self.blocks = nn.Sequential(*(_SideResSEBlock(c2) for _ in range(num_blocks)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.blocks(self.down(x))
+
+
 def _make_zero_conv(c1: int, c2: int, k: int = 1) -> nn.Conv2d:
     """Zero-initialized Conv2d preserving exact COCO pretrained output at Epoch 0."""
     conv = nn.Conv2d(c1, c2, kernel_size=k, stride=1, padding=k // 2, bias=True)
@@ -1245,9 +1304,9 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         else:
             self.input_frontend = None
 
-        self.side_p3 = _DWConvGN(s2, s3, k=3, s=2)
-        self.side_p4 = _DWConvGN(s3, s4, k=3, s=2)
-        self.side_p5 = _DWConvGN(s4, s5, k=3, s=2)
+        self.side_p3 = _SideEncoderStage(s2, s3, num_blocks=2)
+        self.side_p4 = _SideEncoderStage(s3, s4, num_blocks=2)
+        self.side_p5 = _SideEncoderStage(s4, s5, num_blocks=2)
 
         sem_ch = self.backbone_channels[2]
         if self.use_bg_gate:
