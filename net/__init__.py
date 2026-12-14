@@ -117,6 +117,7 @@ def build_yolo_model(
     end2end: Optional[bool] = None,
     use_input_isp: Optional[bool] = None,
     isp_num_curves: Optional[int] = None,
+    isp_max_ccm_delta: Optional[float] = None,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
@@ -136,6 +137,8 @@ def build_yolo_model(
                 kwargs["use_input_isp"] = use_input_isp
             if isp_num_curves is not None:
                 kwargs["isp_num_curves"] = isp_num_curves
+            if isp_max_ccm_delta is not None:
+                kwargs["isp_max_ccm_delta"] = isp_max_ccm_delta
             return Yolov11.DetectionModel(**kwargs)
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
@@ -153,6 +156,8 @@ def build_yolo_model(
             kwargs["use_input_isp"] = use_input_isp
         if isp_num_curves is not None:
             kwargs["isp_num_curves"] = isp_num_curves
+        if isp_max_ccm_delta is not None:
+            kwargs["isp_max_ccm_delta"] = isp_max_ccm_delta
     return builder(**kwargs)
 
 

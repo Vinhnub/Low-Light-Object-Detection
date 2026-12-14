@@ -168,7 +168,7 @@ def train(epoch, backbone_frozen: bool = False):
     device = torch.device("cuda" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
-    aux_reg_acc = torch.zeros(2, device=device)  # [bn_align, tv]
+    aux_reg_acc = torch.zeros(3, device=device)  # [bn_align, tv, edge]
     pic_cnt = 0
     pic_last_10 = 0
     raw_model = de_parallel(model)
@@ -196,6 +196,7 @@ def train(epoch, backbone_frozen: bool = False):
         optimizer.zero_grad(set_to_none=True)
         bn_align_loss = torch.zeros((), device=device, dtype=torch.float32)
         tv_loss = torch.zeros((), device=device, dtype=torch.float32)
+        edge_loss = torch.zeros((), device=device, dtype=torch.float32)
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
@@ -217,6 +218,11 @@ def train(epoch, backbone_frozen: bool = False):
                         tv_loss = popped_tv
                         if opt.isp_tv_weight > 0:
                             loss = loss + opt.isp_tv_weight * tv_loss
+                    popped_edge = input_adapter.pop_edge_loss()
+                    if popped_edge is not None:
+                        edge_loss = popped_edge
+                        if opt.isp_edge_weight > 0:
+                            loss = loss + opt.isp_edge_weight * edge_loss
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
@@ -242,6 +248,11 @@ def train(epoch, backbone_frozen: bool = False):
                     tv_loss = popped_tv
                     if opt.isp_tv_weight > 0:
                         loss = loss + opt.isp_tv_weight * tv_loss
+                popped_edge = input_adapter.pop_edge_loss()
+                if popped_edge is not None:
+                    edge_loss = popped_edge
+                    if opt.isp_edge_weight > 0:
+                        loss = loss + opt.isp_edge_weight * edge_loss
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
@@ -255,6 +266,7 @@ def train(epoch, backbone_frozen: bool = False):
         loss_items_last10 += loss_items
         aux_reg_acc[0] += bn_align_loss.detach()
         aux_reg_acc[1] += tv_loss.detach()
+        aux_reg_acc[2] += edge_loss.detach()
         iter_cnt += 1
         pic_cnt += 1
         pic_last_10 += 1
@@ -268,21 +280,27 @@ def train(epoch, backbone_frozen: bool = False):
                 "Cls": f"{lcls_avg:.4f}",
                 "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
             }
-            if bn_align_tracker is not None or (input_adapter is not None and opt.isp_tv_weight > 0):
-                bna_avg, tv_avg = (aux_reg_acc / pic_cnt).detach().cpu().tolist()
+            if bn_align_tracker is not None or (
+                input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0)
+            ):
+                bna_avg, tv_avg, edge_avg = (aux_reg_acc / pic_cnt).detach().cpu().tolist()
                 if bn_align_tracker is not None:
                     postfix["BNal"] = f"{bna_avg:.3f}"
                 if input_adapter is not None and opt.isp_tv_weight > 0:
                     postfix["TV"] = f"{tv_avg:.4f}"
+                if input_adapter is not None and opt.isp_edge_weight > 0:
+                    postfix["Edge"] = f"{edge_avg:.4f}"
             pbar.set_postfix(postfix)
 
         if iter_cnt == train_len:
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
-            bna_avg, tv_avg = (aux_reg_acc / max(1, pic_cnt)).detach().cpu().tolist()
+            bna_avg, tv_avg, edge_avg = (aux_reg_acc / max(1, pic_cnt)).detach().cpu().tolist()
             last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
             aux_str = ""
-            if bn_align_tracker is not None or (input_adapter is not None and opt.isp_tv_weight > 0):
-                aux_str = f" | BNalign: {bna_avg:.4f} | TV: {tv_avg:.5f}"
+            if bn_align_tracker is not None or (
+                input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0)
+            ):
+                aux_str = f" | BNalign: {bna_avg:.4f} | TV: {tv_avg:.5f} | Edge: {edge_avg:.4f}"
             print(
                 "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
@@ -447,6 +465,7 @@ def build_model(num_classes: int):
         end2end=opt.end2end,
         use_input_isp=opt.use_input_isp,
         isp_num_curves=opt.isp_num_curves,
+        isp_max_ccm_delta=opt.isp_max_ccm_delta,
     )
 
     if opt.gpu_mode:
@@ -488,6 +507,7 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        isp_lr_mult=opt.isp_lr_mult,
         verbose=True,
     )
 
@@ -681,7 +701,7 @@ if __name__ == "__main__":
             optimizer.load_state_dict(checkpoint_data["optimizer"])
             target_lr = resume_lr if resume_lr is not None else opt.lr
             for param_group in optimizer.param_groups:
-                param_group["lr"] = target_lr
+                param_group["lr"] = target_lr * param_group.get("lr_mult", 1.0)
             print("===> Đã khôi phục trạng thái optimizer từ checkpoint")
         except Exception as e:
             print(f"===> Không thể nạp trạng thái optimizer ({e}), sử dụng optimizer mới")
@@ -713,8 +733,10 @@ if __name__ == "__main__":
         hooks_cnt = bn_align_tracker.num_hooks if bn_align_tracker is not None else 0
         print(
             f"===> [Input ISP] AdaptiveISPInputAdapter active (params={isp_params:,}, "
-            f"curves={opt.isp_num_curves}, tv_w={opt.isp_tv_weight}, "
-            f"bn_align_w={opt.bn_align_weight}, bn_hooks={hooks_cnt} across L0..L{max(0, opt.bn_align_layers - 1)})"
+            f"curves={opt.isp_num_curves}, lr_mult={opt.isp_lr_mult}, "
+            f"ccm_delta={opt.isp_max_ccm_delta}, tv_w={opt.isp_tv_weight}, "
+            f"edge_w={opt.isp_edge_weight}, bn_align_w={opt.bn_align_weight}, "
+            f"bn_hooks={hooks_cnt} across L0..L{max(0, opt.bn_align_layers - 1)})"
         )
 
     """
@@ -768,7 +790,8 @@ if __name__ == "__main__":
         f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
         f.write(
             f"cls_weight: {opt.cls_weight} | cls_pw: {opt.cls_pw} | "
-            f"label_smoothing: {opt.label_smoothing} | rce_weight: {opt.rce_weight}\n"
+            f"cls_iou_alpha: {opt.cls_iou_alpha} | label_smoothing: {opt.label_smoothing} | "
+            f"rce_weight: {opt.rce_weight}\n"
         )
         f.write(
             f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "
@@ -780,8 +803,9 @@ if __name__ == "__main__":
             f"unfreeze_bn_mom={opt.unfreeze_bn_momentum})\n"
         )
         f.write(
-            f"input_isp: use={opt.use_input_isp} (curves={opt.isp_num_curves}, "
-            f"bn_align_w={opt.bn_align_weight}, layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight})\n"
+            f"input_isp: use={opt.use_input_isp} (curves={opt.isp_num_curves}, lr_mult={opt.isp_lr_mult}, "
+            f"ccm_delta={opt.isp_max_ccm_delta}, bn_align_w={opt.bn_align_weight}, "
+            f"layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight}, edge_w={opt.isp_edge_weight})\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(

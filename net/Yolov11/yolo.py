@@ -811,6 +811,7 @@ class DetectionModel(BaseModel):
         nc: Optional[int] = None,
         use_input_isp: bool = True,
         isp_num_curves: int = 3,
+        isp_max_ccm_delta: float = 0.15,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -853,7 +854,11 @@ class DetectionModel(BaseModel):
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
         self.input_adapter = (
-            AdaptiveISPInputAdapter(in_channels=ch, num_curves=isp_num_curves)
+            AdaptiveISPInputAdapter(
+                in_channels=ch,
+                num_curves=isp_num_curves,
+                max_ccm_delta=isp_max_ccm_delta,
+            )
             if (use_input_isp and ch == 3)
             else None
         )
@@ -1182,6 +1187,7 @@ class YOLOv11(nn.Module):
         inplace: bool = True,
         use_input_isp: bool = True,
         isp_num_curves: int = 3,
+        isp_max_ccm_delta: float = 0.15,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1198,7 +1204,11 @@ class YOLOv11(nn.Module):
         self.inplace = inplace
 
         self.input_adapter = (
-            AdaptiveISPInputAdapter(in_channels=in_channels, num_curves=isp_num_curves)
+            AdaptiveISPInputAdapter(
+                in_channels=in_channels,
+                num_curves=isp_num_curves,
+                max_ccm_delta=isp_max_ccm_delta,
+            )
             if (use_input_isp and in_channels == 3)
             else None
         )

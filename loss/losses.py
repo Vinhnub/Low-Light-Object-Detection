@@ -45,6 +45,7 @@ DEFAULT_HYP: Dict[str, float] = {
     "blur_warmup_epochs": 15.0, # Warmup epochs before activating high-conf negative blur
     "wiou_alpha": 1.9,          # Wise-IoU v3 alpha
     "wiou_delta": 3.0,          # Wise-IoU v3 delta
+    "cls_iou_alpha": 0.0,       # IoU-aware classification target sharpening exponent (0.0 disables)
 }
 
 # Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + Group 1 extensions)
@@ -62,6 +63,7 @@ DEFAULT_V11_HYP: Dict[str, float] = {
     "blur_warmup_epochs": 15.0, # Warmup epochs before activating high-conf negative blur
     "wiou_alpha": 1.9,          # Wise-IoU v3 alpha
     "wiou_delta": 3.0,          # Wise-IoU v3 delta
+    "cls_iou_alpha": 0.0,       # IoU-aware classification target sharpening exponent (0.0 disables)
 }
 
 
@@ -98,6 +100,7 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         "blur_warmup_epochs",
         "wiou_alpha",
         "wiou_delta",
+        "cls_iou_alpha",
     )
     if isinstance(hyp, dict):
         for k in ("box", "cls", "dfl", *extra_keys):
@@ -834,6 +837,7 @@ class YOLOv11DetectionLoss(nn.Module):
 
         self.hyp = _resolve_v11_hyp(hyp)
         self.label_smoothing = float(self.hyp.get("label_smoothing", 0.0))
+        self.cls_iou_alpha = float(self.hyp.get("cls_iou_alpha", 0.0))
         self.cp, self.cn = smooth_BCE(eps=self.label_smoothing)
 
         self.bce = BlurredAsymmetricBCELoss(
@@ -968,15 +972,32 @@ class YOLOv11DetectionLoss(nn.Module):
         target_scores_sum = max(target_scores.sum(), 1)
         loss = torch.zeros(3, device=device)
 
-        # Cls loss (with optional foreground label smoothing + Group 1 Asymmetric/Blurred/Symmetric BCE)
+        # Cls loss (with optional IoU-aware sharpening + foreground label smoothing + Group 1 Asymmetric/Blurred/Symmetric BCE)
+        cls_base = target_scores
+        if self.cls_iou_alpha > 0.0 and fg_mask.any():
+            fg_iou = (
+                bbox_iou(
+                    pred_bboxes[fg_mask].detach(),
+                    (target_bboxes / stride_tensor)[fg_mask],
+                    xywh=False,
+                    CIoU=False,
+                )
+                .squeeze(-1)
+                .clamp(0.0, 1.0)
+                .pow(self.cls_iou_alpha)
+                .to(target_scores.dtype)
+            )
+            cls_base = target_scores.clone()
+            cls_base[fg_mask] = cls_base[fg_mask] * fg_iou.unsqueeze(-1)
+
         if self.label_smoothing > 0.0:
-            fg_quality = target_scores.sum(dim=-1, keepdim=True)
+            fg_quality = cls_base.sum(dim=-1, keepdim=True)
             if self.nc > 1:
-                cls_targets = target_scores * (self.cp - self.cn) + fg_quality * self.cn
+                cls_targets = cls_base * (self.cp - self.cn) + fg_quality * self.cn
             else:
-                cls_targets = target_scores * self.cp
+                cls_targets = cls_base * self.cp
         else:
-            cls_targets = target_scores
+            cls_targets = cls_base
 
         loss[1] = (
             self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask).sum()

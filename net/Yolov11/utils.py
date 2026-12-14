@@ -80,13 +80,15 @@ def smart_optimizer(
     lr: float = 1e-4,
     momentum: float = 0.937,
     decay: float = 5e-5,
+    isp_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `backbone`)
+    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `input_isp`, `backbone`)
     and weight decay (`wd` on Conv/Linear weights, `no_wd` on Norm weights, biases,
     and standalone `nn.Parameter` attributes such as `SAB.temperature` / `gamma`).
-    Newly added SAB/Edge modules inside the backbone stay in `neck_head`.
+    Newly added SAB/Edge modules inside the backbone stay in `neck_head`, while
+    `AdaptiveISPInputAdapter` parameters get their own `input_isp` tier scaled by `isp_lr_mult`.
     """
     raw_model = de_parallel(model)
 
@@ -94,8 +96,12 @@ def smart_optimizer(
     if hasattr(raw_model, "yaml") and isinstance(raw_model.yaml, dict) and "backbone" in raw_model.yaml:
         n_backbone = len(raw_model.yaml["backbone"])
 
+    isp_param_ids = set()
     new_param_ids = set()
     for mod in raw_model.modules():
+        if type(mod).__name__ == "AdaptiveISPInputAdapter":
+            for p in mod.parameters():
+                isp_param_ids.add(id(p))
         if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
             "EdgeSAB",
             "SAB",
@@ -111,6 +117,7 @@ def smart_optimizer(
             new_param_ids.add(id(p))
     if getattr(raw_model, "input_adapter", None) is not None:
         for p in raw_model.input_adapter.parameters():
+            isp_param_ids.add(id(p))
             new_param_ids.add(id(p))
 
     bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
@@ -126,6 +133,8 @@ def smart_optimizer(
             decay_ids.add(id(v.weight))
 
     def _classify_tier(param_name: str, param: nn.Parameter) -> str:
+        if id(param) in isp_param_ids:
+            return "input_isp"
         if id(param) in new_param_ids:
             return "neck_head"
         if param_name.startswith("backbone."):
@@ -146,6 +155,8 @@ def smart_optimizer(
     ordered_keys = [
         ("neck_head", False),
         ("neck_head", True),
+        ("input_isp", False),
+        ("input_isp", True),
         ("backbone", False),
         ("backbone", True),
     ]
@@ -155,10 +166,12 @@ def smart_optimizer(
         if not params:
             continue
         tier, apply_wd = key
+        mult = float(isp_lr_mult) if tier == "input_isp" else 1.0
         param_groups.append(
             {
                 "params": params,
-                "lr": lr,
+                "lr": lr * mult,
+                "lr_mult": mult,
                 "weight_decay": decay if apply_wd else 0.0,
                 "tier": tier,
             }
@@ -854,6 +867,7 @@ class FrozenBNAlignmentTracker:
 
     def __init__(self, model: nn.Module, num_layers: int = 3):
         raw_net = de_parallel(model)
+        self._input_adapter = getattr(raw_net, "input_adapter", None)
         layers: List[nn.Module] = []
         if hasattr(raw_net, "model") and isinstance(raw_net.model, nn.Sequential):
             layers = list(raw_net.model[: max(1, int(num_layers))])
@@ -904,8 +918,31 @@ class FrozenBNAlignmentTracker:
             if not self.active or mod.training or not inputs:
                 return
             z = inputs[0].float()
-            cur_mean = z.mean(dim=(0, 2, 3))
-            cur_std = torch.sqrt(z.var(dim=(0, 2, 3), unbiased=False) + mod.eps)
+            valid_mask = getattr(self._input_adapter, "last_valid_mask", None)
+            if valid_mask is not None and valid_mask.shape[0] == z.shape[0]:
+                m_z = (
+                    F.adaptive_avg_pool2d(
+                        valid_mask.to(device=z.device, dtype=torch.float32),
+                        z.shape[-2:],
+                    )
+                    > 0.5
+                ).float()
+                valid_cnt = m_z.sum()
+                if valid_cnt >= 1.0:
+                    cur_mean = (z * m_z).sum(dim=(0, 2, 3)) / valid_cnt
+                    cur_var = (
+                        ((z - cur_mean.view(1, -1, 1, 1)) * m_z)
+                        .pow(2)
+                        .sum(dim=(0, 2, 3))
+                        / valid_cnt
+                    )
+                    cur_std = torch.sqrt(cur_var + mod.eps)
+                else:
+                    cur_mean = z.mean(dim=(0, 2, 3))
+                    cur_std = torch.sqrt(z.var(dim=(0, 2, 3), unbiased=False) + mod.eps)
+            else:
+                cur_mean = z.mean(dim=(0, 2, 3))
+                cur_std = torch.sqrt(z.var(dim=(0, 2, 3), unbiased=False) + mod.eps)
             tgt_mean = mod.running_mean.detach().float()
             tgt_std = torch.sqrt(mod.running_var.detach().float() + mod.eps)
             denom = tgt_std.clamp(min=1e-3)

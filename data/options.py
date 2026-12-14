@@ -200,7 +200,7 @@ def option():
     parser.add_argument(
         "--bn_align_weight",
         type=float,
-        default=0.05,
+        default=0.15,
         help="Weight for FrozenBNAlignmentTracker loss aligning early backbone stats to COCO running stats (0 disables)",
     )
     parser.add_argument(
@@ -214,6 +214,24 @@ def option():
         type=float,
         default=0.05,
         help="Spatial Total Variation smoothness regularization weight for ISP local curve maps (0 disables)",
+    )
+    parser.add_argument(
+        "--isp_lr_mult",
+        type=float,
+        default=5.0,
+        help="Learning rate multiplier for AdaptiveISPInputAdapter parameter group (default: 5.0)",
+    )
+    parser.add_argument(
+        "--isp_edge_weight",
+        type=float,
+        default=0.15,
+        help="Edge orientation & sharpness preservation regularization weight for AdaptiveISPInputAdapter (0 disables)",
+    )
+    parser.add_argument(
+        "--isp_max_ccm_delta",
+        type=float,
+        default=0.15,
+        help="Maximum bounded delta on AdaptiveISPInputAdapter 3x3 CCM off-identity entries (default: 0.15)",
     )
 
     # 3. Dataset paths & Selection
@@ -453,6 +471,12 @@ def option():
         type=float,
         default=3.0,
         help="Wise-IoU v3 outlier threshold delta for suppressing noisy GT boxes (default: 3.0)",
+    )
+    parser.add_argument(
+        "--cls_iou_alpha",
+        type=float,
+        default=0.0,
+        help="IoU-aware classification target sharpening exponent (0.0 disables, 0.5 recommended to suppress low-IoU LocErr tail)",
     )
 
     # 5. Data Augmentation & Low-Light Enhancement Curve settings

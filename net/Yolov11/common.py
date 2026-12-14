@@ -1132,10 +1132,10 @@ class IGSCGA(nn.Module):
 
         gate_in_ch = 6 if kv_dim is not None else 4
         self.spatial_gate = nn.Sequential(
-            nn.Conv2d(gate_in_ch, 16, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(gate_in_ch, 16, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
             nn.GroupNorm(4, 16),
             nn.SiLU(inplace=True),
-            nn.Conv2d(16, 1, kernel_size=3, padding=1, bias=True),
+            nn.Conv2d(16, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
             nn.Sigmoid(),
         )
         nn.init.normal_(self.spatial_gate[3].weight, mean=0.0, std=0.02)
@@ -1143,7 +1143,14 @@ class IGSCGA(nn.Module):
 
         self.q = nn.Conv2d(dim, inner_dim, kernel_size=1, bias=bias)
         self.q_dwconv = nn.Conv2d(
-            inner_dim, inner_dim, kernel_size=3, stride=1, padding=1, groups=inner_dim, bias=bias
+            inner_dim,
+            inner_dim,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            groups=inner_dim,
+            padding_mode="replicate",
+            bias=bias,
         )
         self.kv = nn.Conv2d(kv_in, inner_dim * 2, kernel_size=1, bias=bias)
         self.kv_dwconv = nn.Conv2d(
@@ -1153,6 +1160,7 @@ class IGSCGA(nn.Module):
             stride=1,
             padding=1,
             groups=inner_dim * 2,
+            padding_mode="replicate",
             bias=bias,
         )
 
@@ -1163,7 +1171,14 @@ class IGSCGA(nn.Module):
 
         self.ffn_norm = LayerNorm2d(inner_dim)
         self.ffn_gate = nn.Conv2d(
-            inner_dim, inner_dim, kernel_size=3, stride=1, padding=1, groups=inner_dim, bias=True
+            inner_dim,
+            inner_dim,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            groups=inner_dim,
+            padding_mode="replicate",
+            bias=True,
         )
         self.project_out = nn.Conv2d(inner_dim, dim, kernel_size=1, bias=bias)
         self.gamma = nn.Parameter(torch.full((1, dim, 1, 1), float(gamma_init)))
@@ -1192,7 +1207,7 @@ class IGSCGA(nn.Module):
         x_fp32 = x.float()
         xn_fp32 = x_norm.float()
         e = torch.sqrt((x_fp32 ** 2).mean(dim=1, keepdim=True) + 1e-6)
-        c = torch.abs(e - F.avg_pool2d(e, kernel_size=3, stride=1, padding=1))
+        c = torch.abs(e - F.avg_pool2d(F.pad(e, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1))
         m = xn_fp32.mean(dim=1, keepdim=True)
         mx = xn_fp32.amax(dim=1, keepdim=True)
         cue_list = [e, c, m, mx]
@@ -1201,7 +1216,7 @@ class IGSCGA(nn.Module):
             if yf.shape[-2:] != (h, w):
                 yf = F.interpolate(yf, size=(h, w), mode="bilinear", align_corners=False)
             e_y = torch.sqrt((yf ** 2).mean(dim=1, keepdim=True) + 1e-6)
-            c_y = torch.abs(e_y - F.avg_pool2d(e_y, kernel_size=3, stride=1, padding=1))
+            c_y = torch.abs(e_y - F.avg_pool2d(F.pad(e_y, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1))
             cue_list.extend([e_y, c_y])
 
         raw_cues = torch.cat(cue_list, dim=1)
@@ -1327,7 +1342,7 @@ class AdaptiveISPInputAdapter(nn.Module):
         base_ch: int = 32,
         feat_ch: int = 64,
         num_curves: int = 3,
-        max_ccm_delta: float = 0.25,
+        max_ccm_delta: float = 0.15,
         max_log_gamma: float = 0.5,
     ):
         super().__init__()
@@ -1424,30 +1439,151 @@ class AdaptiveISPInputAdapter(nn.Module):
         nn.init.normal_(self.global_head[2].weight, mean=0.0, std=0.05)
         nn.init.zeros_(self.global_head[2].bias)
 
+        self.register_buffer(
+            "_rgb_to_y",
+            torch.tensor([0.299, 0.587, 0.114], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_sobel_x",
+            torch.tensor(
+                [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+                dtype=torch.float32,
+            ).view(1, 1, 3, 3),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_sobel_y",
+            torch.tensor(
+                [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]],
+                dtype=torch.float32,
+            ).view(1, 1, 3, 3),
+            persistent=False,
+        )
+
         self._last_curve_map: Optional[torch.Tensor] = None
+        self._last_valid_mask_low: Optional[torch.Tensor] = None
+        self._last_edge_loss: Optional[torch.Tensor] = None
+        self.last_valid_mask: Optional[torch.Tensor] = None
+
+    @staticmethod
+    @torch.no_grad()
+    def _detect_valid_mask(x_fp32: torch.Tensor) -> torch.Tensor:
+        """
+        Detect valid image pixels vs flat gray letterbox borders (both exact 114/255
+        and gamma/HSV-shifted flat corner borders).
+        """
+        b, _, h, w = x_fp32.shape
+        is_gray = (x_fp32.amax(dim=1, keepdim=True) - x_fp32.amin(dim=1, keepdim=True)) < 2e-3
+        luma = x_fp32.mean(dim=1, keepdim=True)
+        is_mid_gray = is_gray & (luma > 0.15) & (luma < 0.85)
+        luma_pad = F.pad(luma, (1, 1, 1, 1), mode="replicate")
+        is_flat = (F.max_pool2d(luma_pad, 3, stride=1) - (-F.max_pool2d(-luma_pad, 3, stride=1))) < 2e-3
+        cand_pad = is_mid_gray & is_flat
+
+        r0, r1 = min(1, h - 1), max(0, h - 2)
+        c0, c1 = min(1, w - 1), max(0, w - 2)
+        corner_luma = torch.stack(
+            [luma[:, 0, r0, c0], luma[:, 0, r0, c1], luma[:, 0, r1, c0], luma[:, 0, r1, c1]],
+            dim=1,
+        ).view(b, 4, 1, 1)
+        corner_valid = torch.stack(
+            [
+                cand_pad[:, 0, r0, c0],
+                cand_pad[:, 0, r0, c1],
+                cand_pad[:, 0, r1, c0],
+                cand_pad[:, 0, r1, c1],
+            ],
+            dim=1,
+        ).view(b, 4, 1, 1)
+        matches_corner = (((luma - corner_luma).abs() < 2e-3) & corner_valid).any(
+            dim=1, keepdim=True
+        )
+        pad_core = cand_pad & matches_corner
+        pad_adj = F.max_pool2d(pad_core.float(), kernel_size=3, stride=1, padding=1) > 0.5
+        is_pad = pad_core | (is_mid_gray & matches_corner & pad_adj)
+        valid_mask = (~is_pad).float()
+        too_small = valid_mask.mean(dim=(2, 3), keepdim=True) < 0.05
+        return torch.where(too_small, torch.ones_like(valid_mask), valid_mask)
+
+    def _compute_edge_loss(
+        self, x_in: torch.Tensor, x_out: torch.Tensor, valid_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute orientation consistency + one-sided sharpness preservation loss on valid pixels."""
+        _, _, h, w = x_in.shape
+        if min(h, w) >= 5:
+            valid_int = -F.max_pool2d(-valid_mask, kernel_size=5, stride=1, padding=2)
+            if valid_int.sum() < 16.0:
+                valid_int = valid_mask
+        else:
+            valid_int = valid_mask
+
+        y_in = (x_in * self._rgb_to_y).sum(dim=1, keepdim=True)
+        y_out = (x_out * self._rgb_to_y).sum(dim=1, keepdim=True)
+
+        y_in_p = F.pad(y_in, (1, 1, 1, 1), mode="replicate")
+        y_out_p = F.pad(y_out, (1, 1, 1, 1), mode="replicate")
+
+        gx_in = F.conv2d(y_in_p, self._sobel_x)
+        gy_in = F.conv2d(y_in_p, self._sobel_y)
+        gx_out = F.conv2d(y_out_p, self._sobel_x)
+        gy_out = F.conv2d(y_out_p, self._sobel_y)
+
+        mag_in = torch.sqrt(gx_in.pow(2) + gy_in.pow(2) + 1e-6)
+        mag_out = torch.sqrt(gx_out.pow(2) + gy_out.pow(2) + 1e-6)
+
+        cos_sim = (gx_in * gx_out + gy_in * gy_out) / (mag_in * mag_out)
+        w_edge = valid_int * mag_in.detach()
+        loss_dir = ((1.0 - cos_sim) * w_edge).sum() / w_edge.sum().clamp(min=1e-4)
+
+        w_sharp = w_edge * (y_in.detach() < 0.85).float()
+        loss_sharp = (
+            F.relu(1.0 - mag_out / (mag_in.detach() + 1e-3)) * w_sharp
+        ).sum() / w_sharp.sum().clamp(min=1e-4)
+        return loss_dir + loss_sharp
 
     def pop_tv_loss(self) -> Optional[torch.Tensor]:
-        """Return and clear spatial Total Variation smoothness loss on the last curve map."""
+        """Return and clear spatial Total Variation smoothness loss on valid curve map pixels."""
         curve = self._last_curve_map
+        mask = self._last_valid_mask_low
         self._last_curve_map = None
+        self._last_valid_mask_low = None
         if curve is None:
             return None
         curve_fp32 = curve.float()
-        tv_h = (
-            (curve_fp32[:, :, 1:, :] - curve_fp32[:, :, :-1, :]).pow(2).mean()
-            if curve_fp32.shape[-2] > 1
-            else curve_fp32.new_zeros(())
-        )
-        tv_w = (
-            (curve_fp32[:, :, :, 1:] - curve_fp32[:, :, :, :-1]).pow(2).mean()
-            if curve_fp32.shape[-1] > 1
-            else curve_fp32.new_zeros(())
-        )
+        if curve_fp32.shape[-2] > 1:
+            diff_h = (curve_fp32[:, :, 1:, :] - curve_fp32[:, :, :-1, :]).pow(2)
+            if mask is not None and mask.shape[-2:] == curve_fp32.shape[-2:]:
+                mh = mask[:, :, 1:, :] * mask[:, :, :-1, :]
+                tv_h = (diff_h * mh).sum() / (mh.sum() * curve_fp32.shape[1]) if mh.sum() >= 1.0 else diff_h.mean()
+            else:
+                tv_h = diff_h.mean()
+        else:
+            tv_h = curve_fp32.new_zeros(())
+
+        if curve_fp32.shape[-1] > 1:
+            diff_w = (curve_fp32[:, :, :, 1:] - curve_fp32[:, :, :, :-1]).pow(2)
+            if mask is not None and mask.shape[-2:] == curve_fp32.shape[-2:]:
+                mw = mask[:, :, :, 1:] * mask[:, :, :, :-1]
+                tv_w = (diff_w * mw).sum() / (mw.sum() * curve_fp32.shape[1]) if mw.sum() >= 1.0 else diff_w.mean()
+            else:
+                tv_w = diff_w.mean()
+        else:
+            tv_w = curve_fp32.new_zeros(())
         return tv_h + tv_w
+
+    def pop_edge_loss(self) -> Optional[torch.Tensor]:
+        """Return and clear edge structure preservation loss and valid mask from last forward pass."""
+        edge_loss = self._last_edge_loss
+        self._last_edge_loss = None
+        self.last_valid_mask = None
+        return edge_loss
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, _, h, w = x.shape
         x_fp32 = x.float().clamp(0.0, 1.0)
+        valid_mask = self._detect_valid_mask(x_fp32)
+        self.last_valid_mask = valid_mask if self.training else None
 
         if min(h, w) >= 8:
             x_low = F.avg_pool2d(x_fp32, kernel_size=4, stride=4)
@@ -1458,13 +1594,31 @@ class AdaptiveISPInputAdapter(nn.Module):
                 mode="bilinear",
                 align_corners=False,
             )
-        lum = x_low.amax(dim=1, keepdim=True)
-        feat_in = torch.cat([x_low, lum], dim=1).to(x.dtype)
+        valid_low = (F.adaptive_avg_pool2d(valid_mask, x_low.shape[-2:]) > 0.5).float()
+        valid_low = torch.where(
+            valid_low.sum(dim=(2, 3), keepdim=True) < 1.0,
+            torch.ones_like(valid_low),
+            valid_low,
+        )
+        valid_rgb_mean = (x_fp32 * valid_mask).sum(dim=(2, 3), keepdim=True) / valid_mask.sum(
+            dim=(2, 3), keepdim=True
+        ).clamp(min=1.0)
+        x_low_clean = x_low * valid_low + valid_rgb_mean * (1.0 - valid_low)
+
+        lum = x_low_clean.amax(dim=1, keepdim=True)
+        feat_in = torch.cat([x_low_clean, lum], dim=1).to(x.dtype)
 
         feat = self.enc4(self.enc3(self.enc2(self.enc1(feat_in))))
+        m_f = (F.adaptive_avg_pool2d(valid_mask, feat.shape[-2:]) > 0.5).float()
+        m_f = torch.where(
+            m_f.sum(dim=(2, 3), keepdim=True) < 1.0,
+            torch.ones_like(m_f),
+            m_f,
+        )
 
         alpha_low = torch.tanh(self.local_head(feat).float())
         self._last_curve_map = alpha_low if self.training else None
+        self._last_valid_mask_low = m_f if self.training else None
 
         alpha = F.interpolate(alpha_low, size=(h, w), mode="bilinear", align_corners=False)
         out = x_fp32
@@ -1473,15 +1627,23 @@ class AdaptiveISPInputAdapter(nn.Module):
             out = out + a_k * out * (1.0 - out)
 
         feat_fp32 = feat.float()
-        g_in = torch.cat([feat_fp32.mean(dim=(2, 3)), feat_fp32.amax(dim=(2, 3))], dim=1)
+        g_mean = (feat_fp32 * m_f).sum(dim=(2, 3)) / m_f.sum(dim=(2, 3)).clamp(min=1.0)
+        g_max = feat_fp32.masked_fill(m_f < 0.5, -1e4).amax(dim=(2, 3))
+        g_in = torch.cat([g_mean, g_max], dim=1)
         g = self.global_head(g_in.to(feat.dtype)).float()
 
         eye = torch.eye(3, device=x.device, dtype=torch.float32).unsqueeze(0)
-        ccm = eye + self.max_ccm_delta * torch.tanh(g[:, :9].view(b, 3, 3))
+        raw_delta = self.max_ccm_delta * torch.tanh(g[:, :9].view(b, 3, 3))
+        diag_mean = torch.diagonal(raw_delta, dim1=1, dim2=2).mean(dim=1, keepdim=True)
+        ccm = eye + raw_delta - diag_mean.view(b, 1, 1) * eye
         gamma = torch.exp(self.max_log_gamma * torch.tanh(g[:, 9:10]))
 
         out = torch.einsum("bij,bjhw->bihw", ccm, out).clamp(1e-4, 1.0)
         out = out.pow(gamma.view(b, 1, 1, 1)).clamp(0.0, 1.0)
+        out = torch.where(valid_mask > 0.5, out, x_fp32)
+        self._last_edge_loss = (
+            self._compute_edge_loss(x_fp32, out, valid_mask) if self.training else None
+        )
         return out.to(x.dtype)
 
 
