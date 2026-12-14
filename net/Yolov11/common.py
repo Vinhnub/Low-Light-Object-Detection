@@ -1317,7 +1317,8 @@ class AdaptiveISPInputAdapter(nn.Module):
         amplification and highlight saturation.
       - Global pooling head predicts bounded residual Color Correction Matrix (`CCM`) and
         log-gamma exposure adjustment.
-      - Final prediction layers are zero-initialized for exact identity at epoch 0.
+      - Final prediction layers use small Gaussian weights (std=0.05, bias=0) for a
+        near-identity start while ensuring immediate non-zero gradients at step 0.
     """
 
     def __init__(
@@ -1412,7 +1413,7 @@ class AdaptiveISPInputAdapter(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(self.base_ch, 3 * self.num_curves, kernel_size=1, bias=True),
         )
-        nn.init.zeros_(self.local_head[3].weight)
+        nn.init.normal_(self.local_head[3].weight, mean=0.0, std=0.05)
         nn.init.zeros_(self.local_head[3].bias)
 
         self.global_head = nn.Sequential(
@@ -1420,7 +1421,7 @@ class AdaptiveISPInputAdapter(nn.Module):
             nn.SiLU(inplace=True),
             nn.Linear(self.feat_ch, 10),
         )
-        nn.init.zeros_(self.global_head[2].weight)
+        nn.init.normal_(self.global_head[2].weight, mean=0.0, std=0.05)
         nn.init.zeros_(self.global_head[2].bias)
 
         self._last_curve_map: Optional[torch.Tensor] = None
