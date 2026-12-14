@@ -186,6 +186,15 @@ def option():
         help="BatchNorm running-stat momentum applied to pretrained backbone BN layers after unfreezing when --freeze_backbone_bn is False (0.01 prevents Mosaic BN shock while eliminating frozen-BN covariate shift; <=0 keeps default 0.1)",
     )
 
+    # 2b. Parallel Physics-Prior Side-Adapter toggles (M1..M4 + Pre-Backbone Curve)
+    parser.add_argument("--use_physics_prior", type=_str2bool, default=True, help="Enable Parallel Physics-Prior Side-Adapter on YOLOv11 (False = pure YOLOv11 baseline)")
+    parser.add_argument("--use_input_enhance", type=_str2bool, default=True, help="Enable Pre-Backbone Zero-Init Local Retinex Tone-Curve Enhancer")
+    parser.add_argument("--use_illum", type=_str2bool, default=True, help="Enable M1: Retinex Illumination Prior")
+    parser.add_argument("--use_edge", type=_str2bool, default=True, help="Enable M2: Fast 2D Haar Noise-Gated Edge Prior")
+    parser.add_argument("--use_bg_gate", type=_str2bool, default=True, help="Enable M3: Soft-Residual Semantic BG Suppression Gate")
+    parser.add_argument("--use_boundary", type=_str2bool, default=True, help="Enable M4: Decoupled Axial Boundary Box Injector for Detect.cv2")
+    parser.add_argument("--side_base", type=int, default=None, help="Optional side pyramid base width (default: auto by model scale, 32 for yolov11s)")
+
     # 3. Dataset paths & Selection
     parser.add_argument(
         "--dataset",

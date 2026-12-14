@@ -498,9 +498,12 @@ def load_datasets():
 
 
 def build_model(local_rank: int, num_classes: int):
+    from net.Yolov11.utils import get_prior_cfg_from_opt
+    prior_cfg = get_prior_cfg_from_opt(opt)
     if is_master():
         print(
-            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})"
+            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
+            f"physics_prior={prior_cfg['use_physics_prior']})"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -510,6 +513,7 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        prior_cfg=prior_cfg,
     )
 
     if opt.gpu_mode:

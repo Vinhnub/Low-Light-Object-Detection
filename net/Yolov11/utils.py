@@ -831,3 +831,16 @@ def non_max_suppression(
         if (time.time() - t) > time_limit:
             break
     return output
+
+
+def get_prior_cfg_from_opt(opt: Any) -> Dict[str, Any]:
+    """Extract Parallel Physics-Prior flags from parsed training options."""
+    return {
+        "use_physics_prior": bool(getattr(opt, "use_physics_prior", True)),
+        "use_input_enhance": bool(getattr(opt, "use_input_enhance", True)),
+        "use_illum": bool(getattr(opt, "use_illum", True)),
+        "use_edge": bool(getattr(opt, "use_edge", True)),
+        "use_bg_gate": bool(getattr(opt, "use_bg_gate", True)),
+        "use_boundary": bool(getattr(opt, "use_boundary", True)),
+        "side_base": getattr(opt, "side_base", None),
+    }
