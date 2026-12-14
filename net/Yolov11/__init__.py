@@ -43,6 +43,7 @@ from .common import (
     PSA,
     PSABlock,
     ParallelPhysicsPriorAdapter,
+    PreBackboneLowLightFrontend,
     Proto,
     RetinexIlluminationPrior,
     SCDown,
@@ -154,6 +155,7 @@ __all__ = [
     "ZeroControlInjector",
     "SemanticBGSuppressionGate",
     "AxialBoundaryBoxInjector",
+    "PreBackboneLowLightFrontend",
     "ParallelPhysicsPriorAdapter",
     # Heads & Models
     "YOLOV11_SCALES",

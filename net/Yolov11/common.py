@@ -1060,14 +1060,126 @@ class AxialBoundaryBoxInjector(nn.Module):
         return neck_feat + self.alpha.to(dtype=neck_feat.dtype) * self.proj_out(h_axial)
 
 
+class PreBackboneLowLightFrontend(nn.Module):
+    """
+    Upgraded Pre-Backbone Physics-Guided Low-Light Frontend.
+    Conditioned on fused M1 (Retinex) + M2 (Haar Edge) features `s2` (H/4),
+    adapts raw low-light RGB inputs before the frozen COCO YOLOv11 backbone in 3 steps:
+      1. Darkness- & Edge-Aware High-Frequency Denoise/Sharpen (suppresses dark sensor
+         noise before tone-curve amplification while preserving/sharpening true silhouettes).
+      2. Multi-Scale Scene-Aware 4-Step Retinex/Zero-DCE Tone Curve fusing local (3x3),
+         wide-context (dilated 3x3, d=2), and global scene exposure (GAP) features.
+      3. Global Residual 3x3 Color Correction Matrix + bounded local RGB detail refinement
+         to align low-light color casts toward COCO daytime RGB statistics.
+    All pixel-space operations execute in FP32 for AMP GradScaler stability and stay strictly
+    bounded within [0, 1].
+    """
+
+    def __init__(self, feat_ch: int = 32, in_channels: int = 3, alpha_init: float = 0.01):
+        super().__init__()
+        self.feat_ch = int(feat_ch)
+        self.in_channels = int(in_channels)
+        self.alpha_init = float(alpha_init)
+
+        # Multi-scale context extraction on s2 (H/4): local + dilated wide-context + global scene exposure
+        self.local_branch = _DWConvGN(feat_ch, feat_ch, k=3, s=1)
+        self.ctx_branch = nn.Sequential(
+            nn.Conv2d(feat_ch, feat_ch, kernel_size=3, stride=1, padding=2, dilation=2, groups=feat_ch, bias=False),
+            nn.Conv2d(feat_ch, feat_ch, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.GroupNorm(_gn_groups(feat_ch), feat_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.global_fc = nn.Sequential(
+            nn.Linear(feat_ch, feat_ch, bias=True),
+            nn.SiLU(inplace=True),
+        )
+        self.fuse = nn.Sequential(
+            nn.Conv2d(feat_ch * 2, feat_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(_gn_groups(feat_ch), feat_ch),
+            nn.SiLU(inplace=True),
+        )
+
+        # Prediction heads (Kaiming-initialized + learnable alpha_init residual scales)
+        self.curve_head = nn.Conv2d(feat_ch, 4 * in_channels, kernel_size=1, bias=True)
+        self.denoise_head = nn.Conv2d(feat_ch, 2 * in_channels, kernel_size=1, bias=True)
+        self.ccm_head = nn.Linear(feat_ch, in_channels * in_channels + in_channels, bias=True)
+
+        self.curve_alpha = nn.Parameter(torch.tensor(self.alpha_init))
+        self.denoise_alpha = nn.Parameter(torch.tensor(self.alpha_init))
+        self.ccm_alpha = nn.Parameter(torch.tensor(self.alpha_init))
+
+    def reset_zero_convs(self) -> None:
+        for head in (self.curve_head, self.denoise_head, self.ccm_head):
+            nn.init.kaiming_normal_(head.weight, mode="fan_out", nonlinearity="linear")
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
+        self.curve_alpha.data.fill_(self.alpha_init)
+        self.denoise_alpha.data.fill_(self.alpha_init)
+        self.ccm_alpha.data.fill_(self.alpha_init)
+
+    def forward(self, x_in: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
+        w_dtype = self.curve_head.weight.dtype
+        s2_t = s2.to(dtype=w_dtype)
+
+        f_local = self.local_branch(s2_t)
+        f_ctx = self.ctx_branch(s2_t)
+        g_vec = self.global_fc(s2_t.mean(dim=(-2, -1)))
+        feat = self.fuse(torch.cat((f_local, f_ctx), dim=1)) + g_vec.unsqueeze(-1).unsqueeze(-1)
+        g_fused = feat.mean(dim=(-2, -1))
+
+        # Run pixel-space denoising, 4-step tone curve, and CCM in FP32 for AMP stability
+        with torch.amp.autocast(device_type=x_in.device.type, enabled=False):
+            feat_w = feat.to(dtype=w_dtype)
+            g_fused_w = g_fused.to(dtype=w_dtype)
+            raw_curve = self.curve_head(feat_w).float()
+            raw_dn = self.denoise_head(feat_w).float()
+            raw_ccm_all = self.ccm_head(g_fused_w).float()
+
+            c_alpha = self.curve_alpha.float()
+            d_alpha = self.denoise_alpha.float()
+            m_alpha = self.ccm_alpha.float()
+
+            x_f = x_in.float().clamp(0.0, 1.0)
+            hw = x_f.shape[-2:]
+            bs, ch = x_f.shape[0], self.in_channels
+
+            # Step 1: Darkness- & Edge-Aware High-Frequency Denoise / Sharpen (pre-curve)
+            hf_logit, res_rgb_low = raw_dn.chunk(2, dim=1)
+            hf_gain_low = 1.0 + 0.5 * torch.tanh(0.5 * d_alpha * hf_logit)
+            hf_gain = F.interpolate(hf_gain_low, size=hw, mode="bilinear", align_corners=False)
+            x_base = F.avg_pool2d(x_f, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+            x_f = (x_base + hf_gain * (x_f - x_base)).clamp(0.0, 1.0)
+
+            # Step 2: Scene-Aware 4-Step Retinex / Zero-DCE Local Tone Curve
+            alphas_low = 0.85 * torch.tanh(0.5 * c_alpha * raw_curve)
+            alphas = F.interpolate(alphas_low, size=hw, mode="bilinear", align_corners=False)
+            a1, a2, a3, a4 = alphas.chunk(4, dim=1)
+            x_f = x_f + a1 * x_f * (1.0 - x_f)
+            x_f = x_f + a2 * x_f * (1.0 - x_f)
+            x_f = x_f + a3 * x_f * (1.0 - x_f)
+            x_f = x_f + a4 * x_f * (1.0 - x_f)
+
+            # Step 3: Global Residual 3x3 Color Alignment (CCM) + Local Detail Refinement
+            ccm_mat = 0.20 * torch.tanh(0.5 * m_alpha * raw_ccm_all[:, : ch * ch]).view(bs, ch, ch)
+            ccm_bias = 0.10 * torch.tanh(0.5 * m_alpha * raw_ccm_all[:, ch * ch :]).view(bs, ch, 1, 1)
+            res_rgb = F.interpolate(
+                0.15 * torch.tanh(0.5 * d_alpha * res_rgb_low),
+                size=hw,
+                mode="bilinear",
+                align_corners=False,
+            )
+            x_f = (x_f + torch.einsum("bij,bjhw->bihw", ccm_mat, x_f) + ccm_bias + res_rgb).clamp(0.0, 1.0)
+
+        return x_f.to(dtype=x_in.dtype)
+
+
 class ParallelPhysicsPriorAdapter(nn.Module):
     """
     Dual-Stage Parallel Physics-Prior Side-Adapter for YOLOv11:
       - M1 (`use_illum`): Retinex illumination & reflectance prior
       - M2 (`use_edge`): Fast 2D Haar wavelet noise-gated edge prior
-      - Pre-Backbone (`use_input_enhance`): Zero-Init 3-step Local Retinex Tone-Curve Enhancer
-        conditioned on fused M1+M2 features (`s2` at H/4), preserving exact Epoch-0 identity
-        while letting frozen COCO Backbone gradients teach task-driven low-light enhancement
+      - Pre-Backbone (`use_input_enhance`): Multi-Scale Retinex Tone-Curve + High-Freq Denoise +
+        Residual 3x3 CCM Frontend conditioned on fused M1+M2 features (`s2` at H/4)
       - M3 (`use_bg_gate`): Soft-residual semantic FG/BG gate at P3/P4/P5
       - M4 (`use_boundary`): Decoupled axial boundary box injector at Detect.cv2
     """
@@ -1125,13 +1237,13 @@ class ParallelPhysicsPriorAdapter(nn.Module):
             )
 
         if self.use_input_enhance:
-            self.curve_refine: Optional[nn.Module] = _DWConvGN(s2, s2, k=3, s=1)
-            self.curve_zero: Optional[nn.Conv2d] = nn.Conv2d(s2, 4 * in_channels, kernel_size=1, bias=True)
-            self.curve_alpha: Optional[nn.Parameter] = nn.Parameter(torch.tensor(self.alpha_init))
+            self.input_frontend: Optional[PreBackboneLowLightFrontend] = PreBackboneLowLightFrontend(
+                feat_ch=s2,
+                in_channels=in_channels,
+                alpha_init=self.alpha_init,
+            )
         else:
-            self.curve_refine = None
-            self.curve_zero = None
-            self.curve_alpha = None
+            self.input_frontend = None
 
         self.side_p3 = _DWConvGN(s2, s3, k=3, s=2)
         self.side_p4 = _DWConvGN(s3, s4, k=3, s=2)
@@ -1170,12 +1282,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         }
 
     def reset_zero_convs(self) -> None:
-        if self.curve_zero is not None:
-            nn.init.kaiming_normal_(self.curve_zero.weight, mode="fan_out", nonlinearity="linear")
-            if self.curve_zero.bias is not None:
-                nn.init.zeros_(self.curve_zero.bias)
-            if self.curve_alpha is not None:
-                self.curve_alpha.data.fill_(self.alpha_init)
+        if self.input_frontend is not None:
+            self.input_frontend.reset_zero_convs()
         for inj in self.injectors:
             inj.reset_zero_convs()
         if self.boundary_injectors is not None:
@@ -1201,26 +1309,9 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         return self.fallback_stem(x_in.to(dtype=self.fallback_stem[0].weight.dtype))
 
     def _apply_input_curve(self, x_in: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
-        if self.curve_zero is None or self.curve_refine is None:
+        if self.input_frontend is None:
             return x_in
-        # Run smooth 4-step Retinex/Zero-DCE local tone curve in FP32 for AMP GradScaler stability
-        w_dtype = self.curve_zero.weight.dtype
-        with torch.amp.autocast(device_type=x_in.device.type, enabled=False):
-            raw_curve = self.curve_zero(self.curve_refine(s2.to(dtype=w_dtype))).float()
-            # Alpha-scaled (init=0.01) 4-step Retinex/Zero-DCE curve: immediate Step-0 grad flow
-            # into M1/M2 while bounding initial perturbation to ~1%
-            alpha_scale = self.curve_alpha.float() if self.curve_alpha is not None else 1.0
-            alphas_low = 0.5 * torch.tanh(0.25 * alpha_scale * raw_curve)
-            alphas = F.interpolate(
-                alphas_low, size=x_in.shape[-2:], mode="bilinear", align_corners=False
-            )
-            a1, a2, a3, a4 = alphas.chunk(4, dim=1)
-            x_f = x_in.float().clamp(0.0, 1.0)
-            x_f = x_f + a1 * x_f * (1.0 - x_f)
-            x_f = x_f + a2 * x_f * (1.0 - x_f)
-            x_f = x_f + a3 * x_f * (1.0 - x_f)
-            x_f = x_f + a4 * x_f * (1.0 - x_f)
-        return x_f.to(dtype=x_in.dtype)
+        return self.input_frontend(x_in, s2)
 
     def enhance_input(self, x_in: torch.Tensor) -> torch.Tensor:
         """Return pre-backbone Retinex-curve enhanced RGB input (for visualization / inspection)."""
