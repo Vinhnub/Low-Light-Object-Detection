@@ -96,11 +96,21 @@ def smart_optimizer(
 
     new_param_ids = set()
     for mod in raw_model.modules():
-        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {"EdgeSAB", "SAB", "EdgeExtractor", "IGSCGA", "LateralP2N3IGSCGA"}:
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
+            "EdgeSAB",
+            "SAB",
+            "EdgeExtractor",
+            "IGSCGA",
+            "LateralP2N3IGSCGA",
+            "AdaptiveISPInputAdapter",
+        }:
             for p in mod.parameters():
                 new_param_ids.add(id(p))
     if getattr(raw_model, "edge_extractor", None) is not None:
         for p in raw_model.edge_extractor.parameters():
+            new_param_ids.add(id(p))
+    if getattr(raw_model, "input_adapter", None) is not None:
+        for p in raw_model.input_adapter.parameters():
             new_param_ids.add(id(p))
 
     bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
@@ -224,6 +234,7 @@ def _register_ultralytics_unpickle_aliases() -> None:
         "SAB",
         "IGSCGA",
         "LateralP2N3IGSCGA",
+        "AdaptiveISPInputAdapter",
         "LayerNorm2d",
         "DFL",
         "EdgeSAB",
@@ -831,3 +842,93 @@ def non_max_suppression(
         if (time.time() - t) > time_limit:
             break
     return output
+
+
+class FrozenBNAlignmentTracker:
+    """
+    Direction B: Aligns early-backbone pre-BN feature statistics (mean and std)
+    of adapted low-light inputs to the COCO running_mean / running_var stored inside
+    frozen pretrained BatchNorm layers.
+    Must be instantiated AFTER `ModelEMA` so EMA copies never inherit forward hooks.
+    """
+
+    def __init__(self, model: nn.Module, num_layers: int = 3):
+        raw_net = de_parallel(model)
+        layers: List[nn.Module] = []
+        if hasattr(raw_net, "model") and isinstance(raw_net.model, nn.Sequential):
+            layers = list(raw_net.model[: max(1, int(num_layers))])
+        elif hasattr(raw_net, "backbone"):
+            bb = raw_net.backbone
+            for attr in ("stem", "stage1", "stage2", "stage3", "stage4"):
+                if hasattr(bb, attr) and len(layers) < max(1, int(num_layers)):
+                    layers.append(getattr(bb, attr))
+            if not layers:
+                layers = [bb]
+
+        new_bn_ids = set()
+        for layer in layers:
+            for mod in layer.modules():
+                if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
+                    "EdgeSAB",
+                    "SAB",
+                    "EdgeExtractor",
+                    "IGSCGA",
+                    "LateralP2N3IGSCGA",
+                    "AdaptiveISPInputAdapter",
+                }:
+                    for sub in mod.modules():
+                        if isinstance(sub, nn.modules.batchnorm._BatchNorm):
+                            new_bn_ids.add(id(sub))
+
+        self.active: bool = False
+        self._layer_losses: List[torch.Tensor] = []
+        self._handles: List[Any] = []
+
+        seen_bn_ids = set()
+        for layer in layers:
+            for mod in layer.modules():
+                if (
+                    isinstance(mod, nn.modules.batchnorm._BatchNorm)
+                    and id(mod) not in new_bn_ids
+                    and id(mod) not in seen_bn_ids
+                    and getattr(mod, "running_mean", None) is not None
+                    and getattr(mod, "running_var", None) is not None
+                ):
+                    seen_bn_ids.add(id(mod))
+                    self._handles.append(mod.register_forward_pre_hook(self._make_hook()))
+
+        self.num_hooks: int = len(self._handles)
+
+    def _make_hook(self):
+        def _hook(mod: nn.modules.batchnorm._BatchNorm, inputs: Tuple[torch.Tensor, ...]):
+            if not self.active or mod.training or not inputs:
+                return
+            z = inputs[0].float()
+            cur_mean = z.mean(dim=(0, 2, 3))
+            cur_std = torch.sqrt(z.var(dim=(0, 2, 3), unbiased=False) + mod.eps)
+            tgt_mean = mod.running_mean.detach().float()
+            tgt_std = torch.sqrt(mod.running_var.detach().float() + mod.eps)
+            denom = tgt_std.clamp(min=1e-3)
+            loss_l = ((cur_mean - tgt_mean) / denom).pow(2).mean() + (
+                (cur_std - tgt_std) / denom
+            ).pow(2).mean()
+            self._layer_losses.append(loss_l)
+
+        return _hook
+
+    def reset(self) -> None:
+        self._layer_losses.clear()
+
+    def compute_loss(self, device: torch.device) -> torch.Tensor:
+        if not self._layer_losses:
+            return torch.zeros((), device=device, dtype=torch.float32)
+        loss = torch.stack(self._layer_losses).mean()
+        self._layer_losses.clear()
+        return loss
+
+    def remove(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        self._layer_losses.clear()
+        self.num_hooks = 0

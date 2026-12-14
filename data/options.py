@@ -185,6 +185,36 @@ def option():
         default=0.01,
         help="BatchNorm running-stat momentum applied to pretrained backbone BN layers after unfreezing when --freeze_backbone_bn is False (0.01 prevents Mosaic BN shock while eliminating frozen-BN covariate shift; <=0 keeps default 0.1)",
     )
+    parser.add_argument(
+        "--use_input_isp",
+        type=_str2bool,
+        default=True,
+        help="Enable BN-free AdaptiveISPInputAdapter before YOLOv11 backbone (default: True)",
+    )
+    parser.add_argument(
+        "--isp_num_curves",
+        type=int,
+        default=3,
+        help="Number of sequential bounded DCE curves in AdaptiveISPInputAdapter (default: 3)",
+    )
+    parser.add_argument(
+        "--bn_align_weight",
+        type=float,
+        default=0.05,
+        help="Weight for FrozenBNAlignmentTracker loss aligning early backbone stats to COCO running stats (0 disables)",
+    )
+    parser.add_argument(
+        "--bn_align_layers",
+        type=int,
+        default=3,
+        help="Number of early backbone layers (from L0) hooked by FrozenBNAlignmentTracker (default: 3)",
+    )
+    parser.add_argument(
+        "--isp_tv_weight",
+        type=float,
+        default=0.05,
+        help="Spatial Total Variation smoothness regularization weight for ISP local curve maps (0 disables)",
+    )
 
     # 3. Dataset paths & Selection
     parser.add_argument(

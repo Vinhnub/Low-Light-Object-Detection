@@ -1307,6 +1307,183 @@ class LateralP2N3IGSCGA(nn.Module):
         return self.igscga(n3, p2_proj)
 
 
+class AdaptiveISPInputAdapter(nn.Module):
+    """
+    Lightweight BN-free Local-Global Differentiable ISP Input Adapter (Direction A + B).
+    Maps low-light RGB inputs smoothly into the daytime distribution expected by a frozen
+    COCO backbone:
+      - Smooth low-resolution (1/8 res) encoder with replicate padding & GroupNorm predicts
+        multi-step bounded Zero-DCE curve maps (`I + a * I * (1 - I)`), avoiding ISO noise
+        amplification and highlight saturation.
+      - Global pooling head predicts bounded residual Color Correction Matrix (`CCM`) and
+        log-gamma exposure adjustment.
+      - Final prediction layers are zero-initialized for exact identity at epoch 0.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        base_ch: int = 32,
+        feat_ch: int = 64,
+        num_curves: int = 3,
+        max_ccm_delta: float = 0.25,
+        max_log_gamma: float = 0.5,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.in_channels = int(in_channels)
+        self.base_ch = int(base_ch)
+        self.feat_ch = int(feat_ch)
+        self.num_curves = int(num_curves)
+        self.max_ccm_delta = float(max_ccm_delta)
+        self.max_log_gamma = float(max_log_gamma)
+
+        self.enc1 = nn.Sequential(
+            nn.Conv2d(
+                self.in_channels + 1,
+                self.base_ch,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                padding_mode="replicate",
+                bias=False,
+            ),
+            nn.GroupNorm(4, self.base_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.enc2 = nn.Sequential(
+            nn.Conv2d(
+                self.base_ch,
+                self.base_ch,
+                kernel_size=3,
+                stride=2,
+                padding=1,
+                groups=self.base_ch,
+                padding_mode="replicate",
+                bias=False,
+            ),
+            nn.Conv2d(self.base_ch, 48, kernel_size=1, bias=False),
+            nn.GroupNorm(8, 48),
+            nn.SiLU(inplace=True),
+        )
+        self.enc3 = nn.Sequential(
+            nn.Conv2d(
+                48,
+                48,
+                kernel_size=3,
+                stride=1,
+                padding=2,
+                dilation=2,
+                groups=48,
+                padding_mode="replicate",
+                bias=False,
+            ),
+            nn.Conv2d(48, self.feat_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(8, self.feat_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.enc4 = nn.Sequential(
+            nn.Conv2d(
+                self.feat_ch,
+                self.feat_ch,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                groups=self.feat_ch,
+                padding_mode="replicate",
+                bias=False,
+            ),
+            nn.Conv2d(self.feat_ch, self.feat_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(8, self.feat_ch),
+            nn.SiLU(inplace=True),
+        )
+
+        self.local_head = nn.Sequential(
+            nn.Conv2d(
+                self.feat_ch,
+                self.base_ch,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                padding_mode="replicate",
+                bias=False,
+            ),
+            nn.GroupNorm(4, self.base_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(self.base_ch, 3 * self.num_curves, kernel_size=1, bias=True),
+        )
+        nn.init.zeros_(self.local_head[3].weight)
+        nn.init.zeros_(self.local_head[3].bias)
+
+        self.global_head = nn.Sequential(
+            nn.Linear(self.feat_ch * 2, self.feat_ch),
+            nn.SiLU(inplace=True),
+            nn.Linear(self.feat_ch, 10),
+        )
+        nn.init.zeros_(self.global_head[2].weight)
+        nn.init.zeros_(self.global_head[2].bias)
+
+        self._last_curve_map: Optional[torch.Tensor] = None
+
+    def pop_tv_loss(self) -> Optional[torch.Tensor]:
+        """Return and clear spatial Total Variation smoothness loss on the last curve map."""
+        curve = self._last_curve_map
+        self._last_curve_map = None
+        if curve is None:
+            return None
+        curve_fp32 = curve.float()
+        tv_h = (
+            (curve_fp32[:, :, 1:, :] - curve_fp32[:, :, :-1, :]).pow(2).mean()
+            if curve_fp32.shape[-2] > 1
+            else curve_fp32.new_zeros(())
+        )
+        tv_w = (
+            (curve_fp32[:, :, :, 1:] - curve_fp32[:, :, :, :-1]).pow(2).mean()
+            if curve_fp32.shape[-1] > 1
+            else curve_fp32.new_zeros(())
+        )
+        return tv_h + tv_w
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        x_fp32 = x.float().clamp(0.0, 1.0)
+
+        if min(h, w) >= 8:
+            x_low = F.avg_pool2d(x_fp32, kernel_size=4, stride=4)
+        else:
+            x_low = F.interpolate(
+                x_fp32,
+                size=(max(2, h // 4), max(2, w // 4)),
+                mode="bilinear",
+                align_corners=False,
+            )
+        lum = x_low.amax(dim=1, keepdim=True)
+        feat_in = torch.cat([x_low, lum], dim=1).to(x.dtype)
+
+        feat = self.enc4(self.enc3(self.enc2(self.enc1(feat_in))))
+
+        alpha_low = torch.tanh(self.local_head(feat).float())
+        self._last_curve_map = alpha_low if self.training else None
+
+        alpha = F.interpolate(alpha_low, size=(h, w), mode="bilinear", align_corners=False)
+        out = x_fp32
+        for k in range(self.num_curves):
+            a_k = alpha[:, k * 3 : (k + 1) * 3]
+            out = out + a_k * out * (1.0 - out)
+
+        feat_fp32 = feat.float()
+        g_in = torch.cat([feat_fp32.mean(dim=(2, 3)), feat_fp32.amax(dim=(2, 3))], dim=1)
+        g = self.global_head(g_in.to(feat.dtype)).float()
+
+        eye = torch.eye(3, device=x.device, dtype=torch.float32).unsqueeze(0)
+        ccm = eye + self.max_ccm_delta * torch.tanh(g[:, :9].view(b, 3, 3))
+        gamma = torch.exp(self.max_log_gamma * torch.tanh(g[:, 9:10]))
+
+        out = torch.einsum("bij,bjhw->bihw", ccm, out).clamp(1e-4, 1.0)
+        out = out.pow(gamma.view(b, 1, 1, 1)).clamp(0.0, 1.0)
+        return out.to(x.dtype)
+
+
 class C3k2(C2f):
     """
     C2f variant whose inner blocks are Bottleneck, C3k, or Bottleneck + PSABlock attention modules.

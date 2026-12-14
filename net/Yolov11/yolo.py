@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 
 from .common import (
+    AdaptiveISPInputAdapter,
     C1,
     C2,
     C2PSA,
@@ -647,6 +648,7 @@ def parse_model(
         "EdgeSAB": EdgeSAB,
         "IGSCGA": IGSCGA,
         "LateralP2N3IGSCGA": LateralP2N3IGSCGA,
+        "AdaptiveISPInputAdapter": AdaptiveISPInputAdapter,
         "LayerNorm2d": LayerNorm2d,
         "Concat": Concat,
         "Proto": Proto,
@@ -736,6 +738,8 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        if hasattr(self, "input_adapter") and self.input_adapter is not None:
+            x = self.input_adapter(x)
         edge_map = (
             self.edge_extractor(x)
             if hasattr(self, "edge_extractor") and self.edge_extractor is not None
@@ -805,6 +809,8 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_input_isp: bool = True,
+        isp_num_curves: int = 3,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -846,6 +852,11 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.input_adapter = (
+            AdaptiveISPInputAdapter(in_channels=ch, num_curves=isp_num_curves)
+            if (use_input_isp and ch == 3)
+            else None
+        )
         self.edge_extractor = (
             EdgeExtractor(in_channels=ch, rgb_to_gray=(ch == 3))
             if any(isinstance(m, EdgeSAB) for m in self.model)
@@ -868,13 +879,14 @@ class DetectionModel(BaseModel):
                     out = out["one2many"]
                 return out["feats"]
 
-            self.model.eval()
+            self.eval()
             m.training = True
-            m.stride = torch.tensor(
-                [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
-            )
+            with torch.no_grad():
+                m.stride = torch.tensor(
+                    [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
+                )
             self.stride = m.stride
-            self.model.train()
+            self.train()
             m.bias_init()
         else:
             self.stride = torch.tensor([32.0])
@@ -1008,6 +1020,7 @@ class ClassificationModel(BaseModel):
         c.i, c.f, c.type = m.i, m.f, "Classify"
         model.model[-1] = c
         self.model = model.model
+        self.input_adapter = getattr(model, "input_adapter", None)
         self.stride = model.stride
         self.save = []
         self.nc = nc
@@ -1167,6 +1180,8 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_input_isp: bool = True,
+        isp_num_curves: int = 3,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1182,6 +1197,11 @@ class YOLOv11(nn.Module):
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
 
+        self.input_adapter = (
+            AdaptiveISPInputAdapter(in_channels=in_channels, num_curves=isp_num_curves)
+            if (use_input_isp and in_channels == 3)
+            else None
+        )
         self.edge_extractor = None
         self.backbone = YOLOv11Backbone(
             in_channels=in_channels,
@@ -1230,11 +1250,15 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
+        if self.input_adapter is not None:
+            x = self.input_adapter(x)
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
         neck_feats = self.neck((p3, p4, p5), p2=p2)
         return (p3, p4, p5), neck_feats
 
     def forward(self, x: torch.Tensor):
+        if self.input_adapter is not None:
+            x = self.input_adapter(x)
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
         neck_feats = self.neck((p3, p4, p5), p2=p2)
         return self.head(neck_feats)

@@ -43,6 +43,7 @@ from net import (
     non_max_suppression,
     smart_optimizer,
 )
+from net.Yolov11.utils import FrozenBNAlignmentTracker
 
 opt = option().parse_args()
 if opt.box_weight is None:
@@ -216,8 +217,11 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     device = torch.device(f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
+    aux_reg_acc = torch.zeros(2, device=device)  # [bn_align, tv]
     pic_cnt = 0
     pic_last_10 = 0
+    raw_model = get_model_module(model)
+    input_adapter = getattr(raw_model, "input_adapter", None)
 
     train_len = len(training_data_loader)
     iter_cnt = 0
@@ -256,11 +260,29 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
         optimizer.zero_grad(set_to_none=True)
+        bn_align_loss = torch.zeros((), device=device, dtype=torch.float32)
+        tv_loss = torch.zeros((), device=device, dtype=torch.float32)
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
-                preds = model(imgs)
+                if bn_align_tracker is not None:
+                    bn_align_tracker.reset()
+                    bn_align_tracker.active = True
+                try:
+                    preds = model(imgs)
+                finally:
+                    if bn_align_tracker is not None:
+                        bn_align_tracker.active = False
                 loss, loss_items = criterion(preds, targets)
+                if bn_align_tracker is not None:
+                    bn_align_loss = bn_align_tracker.compute_loss(device)
+                    loss = loss + opt.bn_align_weight * bn_align_loss
+                if input_adapter is not None:
+                    popped_tv = input_adapter.pop_tv_loss()
+                    if popped_tv is not None:
+                        tv_loss = popped_tv
+                        if opt.isp_tv_weight > 0:
+                            loss = loss + opt.isp_tv_weight * tv_loss
                 # Nhân với world_size để bù lại việc DDP lấy trung bình gradient giữa các GPU
                 loss = loss * get_world_size()
             scaler.scale(loss).backward()
@@ -270,8 +292,24 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             scaler.step(optimizer)
             scaler.update()
         else:
-            preds = model(imgs)
+            if bn_align_tracker is not None:
+                bn_align_tracker.reset()
+                bn_align_tracker.active = True
+            try:
+                preds = model(imgs)
+            finally:
+                if bn_align_tracker is not None:
+                    bn_align_tracker.active = False
             loss, loss_items = criterion(preds, targets)
+            if bn_align_tracker is not None:
+                bn_align_loss = bn_align_tracker.compute_loss(device)
+                loss = loss + opt.bn_align_weight * bn_align_loss
+            if input_adapter is not None:
+                popped_tv = input_adapter.pop_tv_loss()
+                if popped_tv is not None:
+                    tv_loss = popped_tv
+                    if opt.isp_tv_weight > 0:
+                        loss = loss + opt.isp_tv_weight * tv_loss
             loss = loss * get_world_size()
             loss.backward()
             if opt.grad_clip:
@@ -283,33 +321,45 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
 
         loss_items_acc += loss_items
         loss_items_last10 += loss_items
+        aux_reg_acc[0] += bn_align_loss.detach()
+        aux_reg_acc[1] += tv_loss.detach()
         iter_cnt += 1
         pic_cnt += 1
         pic_last_10 += 1
 
         if is_master() and hasattr(data_iterator, "set_postfix") and (iter_cnt % 10 == 0 or iter_cnt == train_len):
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / pic_cnt).detach().cpu().tolist()
-            data_iterator.set_postfix(
-                {
-                    "Total": f"{lbox_avg + lobj_avg + lcls_avg:.4f}",
-                    "Box": f"{lbox_avg:.4f}",
-                    aux_label: f"{lobj_avg:.4f}",
-                    "Cls": f"{lcls_avg:.4f}",
-                    "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
-                }
-            )
+            postfix = {
+                "Total": f"{lbox_avg + lobj_avg + lcls_avg:.4f}",
+                "Box": f"{lbox_avg:.4f}",
+                aux_label: f"{lobj_avg:.4f}",
+                "Cls": f"{lcls_avg:.4f}",
+                "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
+            }
+            if bn_align_tracker is not None or (input_adapter is not None and opt.isp_tv_weight > 0):
+                bna_avg, tv_avg = (aux_reg_acc / pic_cnt).detach().cpu().tolist()
+                if bn_align_tracker is not None:
+                    postfix["BNal"] = f"{bna_avg:.3f}"
+                if input_adapter is not None and opt.isp_tv_weight > 0:
+                    postfix["TV"] = f"{tv_avg:.4f}"
+            data_iterator.set_postfix(postfix)
 
         if iter_cnt == train_len and is_master():
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
+            bna_avg, tv_avg = (aux_reg_acc / max(1, pic_cnt)).detach().cpu().tolist()
             last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
+            aux_str = ""
+            if bn_align_tracker is not None or (input_adapter is not None and opt.isp_tv_weight > 0):
+                aux_str = f" | BNalign: {bna_avg:.4f} | TV: {tv_avg:.5f}"
             print(
-                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f} || lr={:.8f}.".format(
+                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
                     last10_avg,
                     lbox_avg,
                     aux_label,
                     lobj_avg,
                     lcls_avg,
+                    aux_str,
                     optimizer.param_groups[0]["lr"],
                 )
             )
@@ -510,6 +560,8 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_input_isp=opt.use_input_isp,
+        isp_num_curves=opt.isp_num_curves,
     )
 
     if opt.gpu_mode:
@@ -599,11 +651,15 @@ def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
                 "EdgeExtractor",
                 "IGSCGA",
                 "LateralP2N3IGSCGA",
+                "AdaptiveISPInputAdapter",
             }:
                 for p in mod.parameters():
                     p.requires_grad = True
         if getattr(raw_net, "edge_extractor", None) is not None:
             for p in raw_net.edge_extractor.parameters():
+                p.requires_grad = True
+        if getattr(raw_net, "input_adapter", None) is not None:
+            for p in raw_net.input_adapter.parameters():
                 p.requires_grad = True
 
 
@@ -620,6 +676,7 @@ def _iter_pretrained_backbone_bns(net: torch.nn.Module):
             "EdgeExtractor",
             "IGSCGA",
             "LateralP2N3IGSCGA",
+            "AdaptiveISPInputAdapter",
         }:
             for sub in mod.modules():
                 if isinstance(sub, torch.nn.modules.batchnorm._BatchNorm):
@@ -795,6 +852,21 @@ if __name__ == "__main__":
         if is_master():
             print(f"===> Đã khôi phục trạng thái ModelEMA (updates={ema.updates})")
 
+    bn_align_tracker = (
+        FrozenBNAlignmentTracker(model, num_layers=opt.bn_align_layers)
+        if (opt.use_input_isp and opt.bn_align_weight > 0)
+        else None
+    )
+    raw_input_adapter = getattr(get_model_module(model), "input_adapter", None)
+    if raw_input_adapter is not None and is_master():
+        isp_params = sum(p.numel() for p in raw_input_adapter.parameters())
+        hooks_cnt = bn_align_tracker.num_hooks if bn_align_tracker is not None else 0
+        print(
+            f"===> [Input ISP] AdaptiveISPInputAdapter active (params={isp_params:,}, "
+            f"curves={opt.isp_num_curves}, tv_w={opt.isp_tv_weight}, "
+            f"bn_align_w={opt.bn_align_weight}, bn_hooks={hooks_cnt} across L0..L{max(0, opt.bn_align_layers - 1)})"
+        )
+
     map50_history = []
     map75_history = []
     map50_95_history = []
@@ -856,6 +928,10 @@ if __name__ == "__main__":
                 f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
                 f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
                 f"unfreeze_bn_mom={opt.unfreeze_bn_momentum})\n"
+            )
+            f.write(
+                f"input_isp: use={opt.use_input_isp} (curves={opt.isp_num_curves}, "
+                f"bn_align_w={opt.bn_align_weight}, layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight})\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
