@@ -843,4 +843,5 @@ def get_prior_cfg_from_opt(opt: Any) -> Dict[str, Any]:
         "use_bg_gate": bool(getattr(opt, "use_bg_gate", True)),
         "use_boundary": bool(getattr(opt, "use_boundary", True)),
         "side_base": getattr(opt, "side_base", None),
+        "alpha_init": float(getattr(opt, "prior_alpha_init", 0.01)),
     }

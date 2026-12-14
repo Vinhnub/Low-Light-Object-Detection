@@ -807,6 +807,7 @@ def _resolve_prior_cfg(
         "use_bg_gate": True,
         "use_boundary": True,
         "side_base": default_side_base,
+        "alpha_init": 0.01,
     }
     if prior_cfg:
         for k in ("use_physics_prior", "use_input_enhance", "use_illum", "use_edge", "use_bg_gate", "use_boundary"):
@@ -814,6 +815,8 @@ def _resolve_prior_cfg(
                 cfg[k] = bool(prior_cfg[k])
         if prior_cfg.get("side_base") is not None:
             cfg["side_base"] = int(prior_cfg["side_base"])
+        if prior_cfg.get("alpha_init") is not None:
+            cfg["alpha_init"] = float(prior_cfg["alpha_init"])
     return cfg
 
 
@@ -931,6 +934,7 @@ class DetectionModel(BaseModel):
                     use_edge=resolved_prior["use_edge"],
                     use_bg_gate=resolved_prior["use_bg_gate"],
                     use_boundary=resolved_prior["use_boundary"],
+                    alpha_init=resolved_prior["alpha_init"],
                 )
         else:
             self.stride = torch.tensor([32.0])
@@ -1254,6 +1258,7 @@ class YOLOv11(nn.Module):
                 use_edge=resolved_prior["use_edge"],
                 use_bg_gate=resolved_prior["use_bg_gate"],
                 use_boundary=resolved_prior["use_boundary"],
+                alpha_init=resolved_prior["alpha_init"],
             )
             if resolved_prior["use_physics_prior"]
             else None

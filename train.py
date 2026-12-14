@@ -400,7 +400,12 @@ def load_datasets():
 def build_model(num_classes: int):
     from net.Yolov11.utils import get_prior_cfg_from_opt
     prior_cfg = get_prior_cfg_from_opt(opt)
-    print(f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, physics_prior={prior_cfg['use_physics_prior']})")
+    prior_summary = (
+        f"True (alpha_init={prior_cfg['alpha_init']})"
+        if prior_cfg["use_physics_prior"]
+        else "False"
+    )
+    print(f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, physics_prior={prior_summary})")
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
         model_name=opt.model,

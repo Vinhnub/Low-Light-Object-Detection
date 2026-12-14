@@ -194,6 +194,7 @@ def option():
     parser.add_argument("--use_bg_gate", type=_str2bool, default=True, help="Enable M3: Soft-Residual Semantic BG Suppression Gate")
     parser.add_argument("--use_boundary", type=_str2bool, default=True, help="Enable M4: Decoupled Axial Boundary Box Injector for Detect.cv2")
     parser.add_argument("--side_base", type=int, default=None, help="Optional side pyramid base width (default: auto by model scale, 32 for yolov11s)")
+    parser.add_argument("--prior_alpha_init", type=float, default=0.01, help="Initial learnable residual scale alpha for Physics-Prior injectors & Pre-Backbone curve (default: 0.01)")
 
     # 3. Dataset paths & Selection
     parser.add_argument(

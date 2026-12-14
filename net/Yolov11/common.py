@@ -953,8 +953,16 @@ class SemanticBGSuppressionGate(nn.Module):
     so background noise is suppressed while dim foreground recall is preserved.
     """
 
-    def __init__(self, backbone_ch: int, side_ch: int, sem_ch: int, gate_dim: int = 32):
+    def __init__(
+        self,
+        backbone_ch: int,
+        side_ch: int,
+        sem_ch: int,
+        gate_dim: int = 32,
+        alpha_init: float = 0.01,
+    ):
         super().__init__()
+        self.alpha_init = float(alpha_init)
         self.proj_b = nn.Conv2d(backbone_ch, gate_dim, kernel_size=1, bias=False)
         self.proj_s = nn.Conv2d(side_ch, gate_dim, kernel_size=1, bias=False)
         self.proj_sem = nn.Conv2d(sem_ch, gate_dim, kernel_size=1, bias=False)
@@ -963,13 +971,13 @@ class SemanticBGSuppressionGate(nn.Module):
             nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
         )
         self.proj_out = nn.Conv2d(side_ch, backbone_ch, kernel_size=1, bias=True)
-        self.alpha = nn.Parameter(torch.tensor(0.01))
+        self.alpha = nn.Parameter(torch.tensor(self.alpha_init))
 
     def reset_zero_convs(self) -> None:
         nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
         if self.proj_out.bias is not None:
             nn.init.zeros_(self.proj_out.bias)
-        self.alpha.data.fill_(0.01)
+        self.alpha.data.fill_(self.alpha_init)
 
     def forward(
         self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: torch.Tensor
@@ -988,16 +996,17 @@ class SemanticBGSuppressionGate(nn.Module):
 class ZeroControlInjector(nn.Module):
     """Minimal alpha-scaled residual injector used when M3 is ablated off."""
 
-    def __init__(self, side_ch: int, backbone_ch: int):
+    def __init__(self, side_ch: int, backbone_ch: int, alpha_init: float = 0.01):
         super().__init__()
+        self.alpha_init = float(alpha_init)
         self.proj_out = nn.Conv2d(side_ch, backbone_ch, kernel_size=1, bias=True)
-        self.alpha = nn.Parameter(torch.tensor(0.01))
+        self.alpha = nn.Parameter(torch.tensor(self.alpha_init))
 
     def reset_zero_convs(self) -> None:
         nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
         if self.proj_out.bias is not None:
             nn.init.zeros_(self.proj_out.bias)
-        self.alpha.data.fill_(0.01)
+        self.alpha.data.fill_(self.alpha_init)
 
     def forward(
         self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: Optional[torch.Tensor] = None
@@ -1014,8 +1023,16 @@ class AxialBoundaryBoxInjector(nn.Module):
     Enhances bounding-box edge localization without perturbing classification features (`Detect.cv3`).
     """
 
-    def __init__(self, neck_ch: int, side_ch: int, bnd_dim: int = 32, strip_kernel: int = 7):
+    def __init__(
+        self,
+        neck_ch: int,
+        side_ch: int,
+        bnd_dim: int = 32,
+        strip_kernel: int = 7,
+        alpha_init: float = 0.01,
+    ):
         super().__init__()
+        self.alpha_init = float(alpha_init)
         pad = strip_kernel // 2
         self.proj_n = nn.Conv2d(neck_ch, bnd_dim, kernel_size=1, bias=False)
         self.proj_s = nn.Conv2d(side_ch, bnd_dim, kernel_size=1, bias=False)
@@ -1027,13 +1044,13 @@ class AxialBoundaryBoxInjector(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.proj_out = nn.Conv2d(bnd_dim, neck_ch, kernel_size=1, bias=True)
-        self.alpha = nn.Parameter(torch.tensor(0.01))
+        self.alpha = nn.Parameter(torch.tensor(self.alpha_init))
 
     def reset_zero_convs(self) -> None:
         nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
         if self.proj_out.bias is not None:
             nn.init.zeros_(self.proj_out.bias)
-        self.alpha.data.fill_(0.01)
+        self.alpha.data.fill_(self.alpha_init)
 
     def forward(self, neck_feat: torch.Tensor, side_clean: torch.Tensor) -> torch.Tensor:
         if side_clean.shape[-2:] != neck_feat.shape[-2:]:
@@ -1066,6 +1083,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         use_edge: bool = True,
         use_bg_gate: bool = True,
         use_boundary: bool = True,
+        alpha_init: float = 0.01,
     ):
         super().__init__()
         self.backbone_channels = tuple(int(c) for c in backbone_channels)
@@ -1077,6 +1095,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         self.use_edge = bool(use_edge)
         self.use_bg_gate = bool(use_bg_gate)
         self.use_boundary = bool(use_boundary)
+        self.alpha_init = float(alpha_init)
 
         s2 = max(16, (side_base // 8) * 8)
         s3 = max(32, ((int(side_base * 1.5) + 7) // 8) * 8)
@@ -1108,7 +1127,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         if self.use_input_enhance:
             self.curve_refine: Optional[nn.Module] = _DWConvGN(s2, s2, k=3, s=1)
             self.curve_zero: Optional[nn.Conv2d] = nn.Conv2d(s2, 4 * in_channels, kernel_size=1, bias=True)
-            self.curve_alpha: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.01))
+            self.curve_alpha: Optional[nn.Parameter] = nn.Parameter(torch.tensor(self.alpha_init))
         else:
             self.curve_refine = None
             self.curve_zero = None
@@ -1121,18 +1140,18 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         sem_ch = self.backbone_channels[2]
         if self.use_bg_gate:
             self.injectors = nn.ModuleList(
-                SemanticBGSuppressionGate(b_ch, s_ch, sem_ch, gate_dim=32)
+                SemanticBGSuppressionGate(b_ch, s_ch, sem_ch, gate_dim=32, alpha_init=self.alpha_init)
                 for b_ch, s_ch in zip(self.backbone_channels, self.side_channels)
             )
         else:
             self.injectors = nn.ModuleList(
-                ZeroControlInjector(s_ch, b_ch)
+                ZeroControlInjector(s_ch, b_ch, alpha_init=self.alpha_init)
                 for b_ch, s_ch in zip(self.backbone_channels, self.side_channels)
             )
 
         if self.use_boundary:
             self.boundary_injectors: Optional[nn.ModuleList] = nn.ModuleList(
-                AxialBoundaryBoxInjector(n_ch, s_ch, bnd_dim=32, strip_kernel=7)
+                AxialBoundaryBoxInjector(n_ch, s_ch, bnd_dim=32, strip_kernel=7, alpha_init=self.alpha_init)
                 for n_ch, s_ch in zip(self.neck_channels, self.side_channels)
             )
         else:
@@ -1147,6 +1166,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
             "use_bg_gate": self.use_bg_gate,
             "use_boundary": self.use_boundary,
             "side_base": self.side_base,
+            "alpha_init": self.alpha_init,
         }
 
     def reset_zero_convs(self) -> None:
@@ -1155,7 +1175,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
             if self.curve_zero.bias is not None:
                 nn.init.zeros_(self.curve_zero.bias)
             if self.curve_alpha is not None:
-                self.curve_alpha.data.fill_(0.01)
+                self.curve_alpha.data.fill_(self.alpha_init)
         for inj in self.injectors:
             inj.reset_zero_convs()
         if self.boundary_injectors is not None:
