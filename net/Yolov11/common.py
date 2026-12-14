@@ -962,11 +962,14 @@ class SemanticBGSuppressionGate(nn.Module):
             _DWConvGN(gate_dim, gate_dim, k=3, s=1),
             nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
         )
-        self.zero_inj = _make_zero_conv(side_ch, backbone_ch, k=1)
+        self.proj_out = nn.Conv2d(side_ch, backbone_ch, kernel_size=1, bias=True)
+        self.alpha = nn.Parameter(torch.tensor(0.01))
 
     def reset_zero_convs(self) -> None:
-        nn.init.zeros_(self.zero_inj.weight)
-        nn.init.zeros_(self.zero_inj.bias)
+        nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
+        if self.proj_out.bias is not None:
+            nn.init.zeros_(self.proj_out.bias)
+        self.alpha.data.fill_(0.01)
 
     def forward(
         self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: torch.Tensor
@@ -979,19 +982,22 @@ class SemanticBGSuppressionGate(nn.Module):
         side_t = side_feat.to(dtype=backbone_feat.dtype)
         fg_mask = torch.sigmoid(self.gate(self.proj_b(backbone_feat) + self.proj_s(side_t) + self.proj_sem(sem_feat)))
         side_clean = side_t * (0.5 + 0.5 * fg_mask)
-        return backbone_feat + self.zero_inj(side_clean), side_clean
+        return backbone_feat + self.alpha.to(dtype=backbone_feat.dtype) * self.proj_out(side_clean), side_clean
 
 
 class ZeroControlInjector(nn.Module):
-    """Minimal zero-initialized residual injector used when M3 is ablated off."""
+    """Minimal alpha-scaled residual injector used when M3 is ablated off."""
 
     def __init__(self, side_ch: int, backbone_ch: int):
         super().__init__()
-        self.zero_inj = _make_zero_conv(side_ch, backbone_ch, k=1)
+        self.proj_out = nn.Conv2d(side_ch, backbone_ch, kernel_size=1, bias=True)
+        self.alpha = nn.Parameter(torch.tensor(0.01))
 
     def reset_zero_convs(self) -> None:
-        nn.init.zeros_(self.zero_inj.weight)
-        nn.init.zeros_(self.zero_inj.bias)
+        nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
+        if self.proj_out.bias is not None:
+            nn.init.zeros_(self.proj_out.bias)
+        self.alpha.data.fill_(0.01)
 
     def forward(
         self, backbone_feat: torch.Tensor, side_feat: torch.Tensor, sem_feat: Optional[torch.Tensor] = None
@@ -999,7 +1005,7 @@ class ZeroControlInjector(nn.Module):
         if side_feat.shape[-2:] != backbone_feat.shape[-2:]:
             side_feat = F.interpolate(side_feat, size=backbone_feat.shape[-2:], mode="bilinear", align_corners=False)
         side_t = side_feat.to(dtype=backbone_feat.dtype)
-        return backbone_feat + self.zero_inj(side_t), side_t
+        return backbone_feat + self.alpha.to(dtype=backbone_feat.dtype) * self.proj_out(side_t), side_t
 
 
 class AxialBoundaryBoxInjector(nn.Module):
@@ -1020,18 +1026,21 @@ class AxialBoundaryBoxInjector(nn.Module):
             nn.GroupNorm(_gn_groups(bnd_dim), bnd_dim),
             nn.SiLU(inplace=True),
         )
-        self.zero_out = _make_zero_conv(bnd_dim, neck_ch, k=1)
+        self.proj_out = nn.Conv2d(bnd_dim, neck_ch, kernel_size=1, bias=True)
+        self.alpha = nn.Parameter(torch.tensor(0.01))
 
     def reset_zero_convs(self) -> None:
-        nn.init.zeros_(self.zero_out.weight)
-        nn.init.zeros_(self.zero_out.bias)
+        nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
+        if self.proj_out.bias is not None:
+            nn.init.zeros_(self.proj_out.bias)
+        self.alpha.data.fill_(0.01)
 
     def forward(self, neck_feat: torch.Tensor, side_clean: torch.Tensor) -> torch.Tensor:
         if side_clean.shape[-2:] != neck_feat.shape[-2:]:
             side_clean = F.interpolate(side_clean, size=neck_feat.shape[-2:], mode="bilinear", align_corners=False)
         h = F.silu(self.proj_n(neck_feat) + self.proj_s(side_clean.to(dtype=neck_feat.dtype)), inplace=True)
         h_axial = self.mix(self.dw_horiz(h) + self.dw_vert(h))
-        return neck_feat + self.zero_out(h_axial)
+        return neck_feat + self.alpha.to(dtype=neck_feat.dtype) * self.proj_out(h_axial)
 
 
 class ParallelPhysicsPriorAdapter(nn.Module):
@@ -1098,10 +1107,12 @@ class ParallelPhysicsPriorAdapter(nn.Module):
 
         if self.use_input_enhance:
             self.curve_refine: Optional[nn.Module] = _DWConvGN(s2, s2, k=3, s=1)
-            self.curve_zero: Optional[nn.Conv2d] = _make_zero_conv(s2, 4 * in_channels, k=1)
+            self.curve_zero: Optional[nn.Conv2d] = nn.Conv2d(s2, 4 * in_channels, kernel_size=1, bias=True)
+            self.curve_alpha: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.01))
         else:
             self.curve_refine = None
             self.curve_zero = None
+            self.curve_alpha = None
 
         self.side_p3 = _DWConvGN(s2, s3, k=3, s=2)
         self.side_p4 = _DWConvGN(s3, s4, k=3, s=2)
@@ -1140,8 +1151,11 @@ class ParallelPhysicsPriorAdapter(nn.Module):
 
     def reset_zero_convs(self) -> None:
         if self.curve_zero is not None:
-            nn.init.zeros_(self.curve_zero.weight)
-            nn.init.zeros_(self.curve_zero.bias)
+            nn.init.kaiming_normal_(self.curve_zero.weight, mode="fan_out", nonlinearity="linear")
+            if self.curve_zero.bias is not None:
+                nn.init.zeros_(self.curve_zero.bias)
+            if self.curve_alpha is not None:
+                self.curve_alpha.data.fill_(0.01)
         for inj in self.injectors:
             inj.reset_zero_convs()
         if self.boundary_injectors is not None:
@@ -1173,9 +1187,10 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         w_dtype = self.curve_zero.weight.dtype
         with torch.amp.autocast(device_type=x_in.device.type, enabled=False):
             raw_curve = self.curve_zero(self.curve_refine(s2.to(dtype=w_dtype))).float()
-            # Bounded in (-0.5, 0.5) with 0.25 logit damping (empirically optimal Dual-Stage v1 sweet spot:
-            # lifts dark pixels cleanly without overfitting the 3k-image ExDark train split)
-            alphas_low = 0.5 * torch.tanh(0.25 * raw_curve)
+            # Alpha-scaled (init=0.01) 4-step Retinex/Zero-DCE curve: immediate Step-0 grad flow
+            # into M1/M2 while bounding initial perturbation to ~1%
+            alpha_scale = self.curve_alpha.float() if self.curve_alpha is not None else 1.0
+            alphas_low = 0.5 * torch.tanh(0.25 * alpha_scale * raw_curve)
             alphas = F.interpolate(
                 alphas_low, size=x_in.shape[-2:], mode="bilinear", align_corners=False
             )
