@@ -80,6 +80,7 @@ def smart_optimizer(
     lr: float = 1e-4,
     momentum: float = 0.937,
     decay: float = 5e-5,
+    backbone_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
@@ -141,10 +142,11 @@ def smart_optimizer(
         if not params:
             continue
         tier, apply_wd = key
+        tier_lr = lr * backbone_lr_mult if tier == "backbone" else lr
         param_groups.append(
             {
                 "params": params,
-                "lr": lr,
+                "lr": tier_lr,
                 "weight_decay": decay if apply_wd else 0.0,
                 "tier": tier,
             }

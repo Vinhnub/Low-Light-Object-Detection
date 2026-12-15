@@ -213,8 +213,10 @@ def train(epoch, backbone_frozen: bool = False):
     # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
-            print(f"===> [Epoch {epoch}] Closing Mosaic augmentation for final fine-tuning.")
+            print(f"===> [Epoch {epoch}] Closing Mosaic & MixUp augmentations for final fine-tuning.")
             training_data_loader.dataset.mosaic = False
+            if hasattr(training_data_loader.dataset, "hyp") and isinstance(training_data_loader.dataset.hyp, dict):
+                training_data_loader.dataset.hyp["mixup"] = 0.0
 
     device = torch.device("cuda" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
@@ -236,10 +238,16 @@ def train(epoch, backbone_frozen: bool = False):
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
 
-        # Optional random gamma illumination curve on tensor (matching IGMamba-EdgeLCA-LLIE)
+        # Optional random gamma illumination curve on tensor
         if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
+            if getattr(opt, "per_image_gamma", True):
+                g = torch.empty((imgs.shape[0], 1, 1, 1), device=imgs.device, dtype=imgs.dtype).uniform_(
+                    opt.start_gamma / 100.0, opt.end_gamma / 100.0
+                )
+                imgs = imgs.clamp(1e-6, 1.0).pow(g)
+            else:
+                gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
+                imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
         optimizer.zero_grad(set_to_none=True)
 
@@ -335,6 +343,7 @@ def checkpoint(epoch, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "llod_enhance": bool(getattr(opt, "llod_enhance", True)),
         "state_dict": eval_model.state_dict(),
         "model_state_dict": model.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -447,6 +456,7 @@ def build_model(num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        llod_enhance=getattr(opt, "llod_enhance", True),
     )
 
     if opt.gpu_mode:
@@ -488,6 +498,7 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        backbone_lr_mult=getattr(opt, "backbone_lr_mult", 0.5),
         verbose=True,
     )
 

@@ -281,8 +281,10 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
             if is_master():
-                print(f"===> [Epoch {epoch}] Closing Mosaic augmentation for final fine-tuning.")
+                print(f"===> [Epoch {epoch}] Closing Mosaic & MixUp augmentations for final fine-tuning.")
             training_data_loader.dataset.mosaic = False
+            if hasattr(training_data_loader.dataset, "hyp") and isinstance(training_data_loader.dataset.hyp, dict):
+                training_data_loader.dataset.hyp["mixup"] = 0.0
 
     device = torch.device(f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
@@ -323,8 +325,14 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
 
         # Random gamma illumination curve
         if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
+            if getattr(opt, "per_image_gamma", True):
+                g = torch.empty((imgs.shape[0], 1, 1, 1), device=imgs.device, dtype=imgs.dtype).uniform_(
+                    opt.start_gamma / 100.0, opt.end_gamma / 100.0
+                )
+                imgs = imgs.clamp(1e-6, 1.0).pow(g)
+            else:
+                gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
+                imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
         optimizer.zero_grad(set_to_none=True)
 
@@ -425,6 +433,7 @@ def checkpoint(epoch: int, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "llod_enhance": bool(getattr(opt, "llod_enhance", True)),
         "state_dict": eval_m.state_dict(),
         "model_state_dict": raw_m.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -581,6 +590,7 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        llod_enhance=getattr(opt, "llod_enhance", True),
     )
 
     if opt.gpu_mode:
@@ -635,6 +645,7 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        backbone_lr_mult=getattr(opt, "backbone_lr_mult", 0.5),
         verbose=is_master(),
     )
 
@@ -987,8 +998,14 @@ if __name__ == "__main__":
             if opt.gpu_mode:
                 torch.cuda.empty_cache()
 
+    # Kết thúc DDP trước khi Rank 0 chạy Final Test đơn GPU (tránh NCCL watchdog timeout 10 phút trên Rank 1)
+    run_final_test = is_master()
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
+
     # Tự động đánh giá tập TEST bằng checkpoint tốt nhất trên rank 0 sau khi kết thúc huấn luyện
-    if is_master():
+    if run_final_test:
         final_ckpt = (
             best_model_path
             if (best_model_path and os.path.exists(best_model_path))
@@ -1037,7 +1054,3 @@ if __name__ == "__main__":
                     f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                     f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
                 )
-
-    if dist.is_initialized():
-        dist.barrier()
-        dist.destroy_process_group()

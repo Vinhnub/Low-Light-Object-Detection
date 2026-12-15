@@ -21,6 +21,7 @@ from loss.loss_utils import (
     QFocalLoss,
     bbox_iou,
     smooth_BCE,
+    wiou_loss,
 )
 from net.Yolov11.utils import bbox2dist, dist2bbox, make_anchors, xywh2xyxy
 
@@ -608,13 +609,14 @@ class DFLoss(nn.Module):
 
 
 class BboxLoss(nn.Module):
-    """Bounding Box CIoU + DFL (YOLOv11) / normalized L1 (YOLOv26 `reg_max=1`) loss."""
+    """Bounding Box CIoU/WIoU + DFL (YOLOv11) / normalized L1 (YOLOv26 `reg_max=1`) loss."""
 
     def __init__(self, reg_max: int = 16, iou_type: str = "ciou"):
         super().__init__()
         self.reg_max = reg_max
         self.iou_type = iou_type.lower()
         self.dfl_loss = DFLoss(reg_max) if reg_max > 1 else None
+        self.register_buffer("iou_mean", torch.tensor(1.0))
 
     def forward(
         self,
@@ -627,19 +629,30 @@ class BboxLoss(nn.Module):
         fg_mask: torch.Tensor,
         imgsz: torch.Tensor,
         stride: torch.Tensor,
+        anchor_weights: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
-        iou = bbox_iou(
-            pred_bboxes[fg_mask],
-            target_bboxes[fg_mask],
-            xywh=False,
-            CIoU=(self.iou_type == "ciou"),
-            DIoU=(self.iou_type == "diou"),
-            GIoU=(self.iou_type == "giou"),
-            EIoU=(self.iou_type == "eiou"),
-            SIoU=(self.iou_type == "siou"),
-        )
-        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+        if anchor_weights is not None:
+            weight = weight * anchor_weights
+
+        if self.iou_type == "wiou":
+            l_box, batch_1m_iou = wiou_loss(pred_bboxes[fg_mask], target_bboxes[fg_mask], self.iou_mean)
+            if self.training:
+                with torch.no_grad():
+                    self.iou_mean.mul_(0.95).add_(0.05 * batch_1m_iou.to(self.iou_mean.dtype))
+            loss_iou = (l_box * weight).sum() / target_scores_sum
+        else:
+            iou = bbox_iou(
+                pred_bboxes[fg_mask],
+                target_bboxes[fg_mask],
+                xywh=False,
+                CIoU=(self.iou_type == "ciou"),
+                DIoU=(self.iou_type == "diou"),
+                GIoU=(self.iou_type == "giou"),
+                EIoU=(self.iou_type == "eiou"),
+                SIoU=(self.iou_type == "siou"),
+            )
+            loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
 
         if self.dfl_loss is not None:
             target_ltrb = bbox2dist(anchor_points, target_bboxes, self.dfl_loss.reg_max - 1)
@@ -714,6 +727,12 @@ class YOLOv11DetectionLoss(nn.Module):
         )
         self.bbox_loss = BboxLoss(m.reg_max, iou_type=iou_type).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
+        if isinstance(hyp, dict):
+            self.small_box_boost = float(hyp.get("small_box_boost", 0.0) or 0.0)
+        elif hyp is not None:
+            self.small_box_boost = float(getattr(hyp, "small_box_boost", 0.0) or 0.0)
+        else:
+            self.small_box_boost = 0.0
 
     def preprocess(
         self,
@@ -806,6 +825,13 @@ class YOLOv11DetectionLoss(nn.Module):
 
         # Box & DFL/L1 loss
         if fg_mask.sum():
+            anchor_w = None
+            if self.small_box_boost > 0.0:
+                gt_areas = (
+                    (target_bboxes[..., 2] - target_bboxes[..., 0]).clamp(min=0.0)
+                    * (target_bboxes[..., 3] - target_bboxes[..., 1]).clamp(min=0.0)
+                ) / (imgsz[0] * imgsz[1] + 1e-6)
+                anchor_w = (1.0 + self.small_box_boost * (1.0 - (gt_areas[fg_mask] / 0.01).clamp(0.0, 1.0))).unsqueeze(-1)
             loss[0], loss[2] = self.bbox_loss(
                 pred_distri,
                 pred_bboxes,
@@ -816,6 +842,7 @@ class YOLOv11DetectionLoss(nn.Module):
                 fg_mask,
                 imgsz,
                 stride_tensor,
+                anchor_weights=anchor_w,
             )
 
         loss[0] *= self.hyp["box"]

@@ -209,3 +209,45 @@ def bbox_iou(
         c_area = cw * ch + eps  # convex area
         return iou - (c_area - union) / c_area  # GIoU
     return iou
+
+
+def wiou_loss(
+    pred_bboxes: torch.Tensor,
+    target_bboxes: torch.Tensor,
+    iou_mean: torch.Tensor,
+    alpha: float = 1.9,
+    delta: float = 3.0,
+    eps: float = 1e-7,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Wise-IoU v3 (WIoU-v3) dynamic non-monotonic focusing bounding box regression loss
+    for `(N, 4)` xyxy tensors. Returns `(loss_per_box [N, 1], batch_mean_one_minus_iou)`.
+    """
+    b1_x1, b1_y1, b1_x2, b1_y2 = pred_bboxes.chunk(4, -1)
+    b2_x1, b2_y1, b2_x2, b2_y2 = target_bboxes.chunk(4, -1)
+    w1, h1 = (b1_x2 - b1_x1).clamp(min=eps), (b1_y2 - b1_y1).clamp(min=eps)
+    w2, h2 = (b2_x2 - b2_x1).clamp(min=eps), (b2_y2 - b2_y1).clamp(min=eps)
+
+    inter = (b1_x2.minimum(b2_x2) - b1_x1.maximum(b2_x1)).clamp(min=0) * (
+        b1_y2.minimum(b2_y2) - b1_y1.maximum(b2_y1)
+    ).clamp(min=0)
+    union = w1 * h1 + w2 * h2 - inter + eps
+    iou = (inter / union).clamp(0.0, 1.0)
+    one_minus_iou = 1.0 - iou
+
+    cw = (b1_x2.maximum(b2_x2) - b1_x1.minimum(b2_x1)).detach()
+    ch = (b1_y2.maximum(b2_y2) - b1_y1.minimum(b2_y1)).detach()
+    c2 = (cw.pow(2) + ch.pow(2)).clamp(min=eps)
+    rho2 = (
+        (b2_x1 + b2_x2 - b1_x1 - b1_x2).pow(2)
+        + (b2_y1 + b2_y2 - b1_y1 - b1_y2).pow(2)
+    ) / 4.0
+
+    r_wiou = torch.exp((rho2 / c2).clamp(max=4.0))
+    l_wiou_v1 = r_wiou * one_minus_iou
+
+    beta = (one_minus_iou.detach() / iou_mean.detach().clamp(min=0.05)).clamp(0.1, 10.0)
+    focus = (beta / (delta * torch.pow(torch.tensor(alpha, device=beta.device, dtype=beta.dtype), beta - delta))).clamp(
+        0.5, 1.8
+    )
+    return focus * l_wiou_v1, one_minus_iou.detach().mean()

@@ -179,6 +179,18 @@ def option():
         default=5,
         help="Ramp-up epochs for backbone LR right after unfreezing (default: 5, 0 disables)",
     )
+    parser.add_argument(
+        "--backbone_lr_mult",
+        type=float,
+        default=0.5,
+        help="Differential learning rate multiplier for pretrained backbone parameters (default: 0.5)",
+    )
+    parser.add_argument(
+        "--llod_enhance",
+        type=_str2bool,
+        default=True,
+        help="Enable DualRange-YCbCr stem, P2->P3 SPD-Edge bridge, and DarkContrastGate on YOLOv11 (default: True)",
+    )
 
     # 3. Dataset paths & Selection
     parser.add_argument(
@@ -361,8 +373,14 @@ def option():
         "--iou_type",
         type=str,
         default="ciou",
-        choices=["ciou", "diou", "giou", "eiou", "siou"],
+        choices=["ciou", "diou", "giou", "eiou", "siou", "wiou"],
         help="IoU loss formulation for bounding box regression (default: ciou)",
+    )
+    parser.add_argument(
+        "--small_box_boost",
+        type=float,
+        default=0.30,
+        help="Extra box loss weighting for small/medium GT boxes (<64x64 at 640px, default: 0.30, 0 disables)",
     )
 
     # 5. Data Augmentation & Low-Light Enhancement Curve settings
@@ -442,6 +460,12 @@ def option():
     )
     parser.add_argument("--start_gamma", type=int, default=60)
     parser.add_argument("--end_gamma", type=int, default=120)
+    parser.add_argument(
+        "--per_image_gamma",
+        type=_str2bool,
+        default=True,
+        help="Sample continuous float32 gamma independently per image on GPU instead of batch-uniform integer gamma",
+    )
 
     # 6. Gradient & Evaluation / NMS settings
     parser.add_argument(

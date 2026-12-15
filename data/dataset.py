@@ -32,7 +32,6 @@ from data.util import (
     is_image_file,
     letterbox,
     parse_label_file,
-    random_gamma,
     random_perspective,
     xywhn2xyxy,
     xyxy2xywhn,
@@ -52,9 +51,6 @@ DEFAULT_AUG_HYP: Dict[str, Any] = {
     "hsv_v": 0.4,
     "fliplr": 0.5,
     "flipud": 0.0,
-    "gamma": False,
-    "start_gamma": 60,
-    "end_gamma": 120,
     "cache_images": False,
 }
 
@@ -494,13 +490,8 @@ class YOLODataset(Dataset):
             )
 
         if self.augment:
-            # Random Gamma curve for low-light illumination generalization
-            if hyp.get("gamma", False):
-                img = random_gamma(
-                    img,
-                    start_gamma=int(hyp.get("start_gamma", 60)),
-                    end_gamma=int(hyp.get("end_gamma", 120)),
-                )
+            # Random gamma curve (`--gamma`) is applied once in float32 tensor space
+            # inside `train.py` / `train_ddp.py` to avoid double gamma & uint8 quantization loss.
 
             # HSV color-space jitter
             augment_hsv(

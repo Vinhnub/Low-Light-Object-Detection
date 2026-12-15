@@ -47,6 +47,9 @@ from .common import (
     SPPF,
     TransformerBlock,
     TransformerLayer,
+    AdaptiveDualRangeYCbCrStem,
+    LosslessP2ToP3EdgeBridge,
+    DarkContrastGate,
     autopad,
 )
 from .utils import (
@@ -142,6 +145,9 @@ __all__ = [
     "TransformerLayer",
     "TransformerBlock",
     "C3TR",
+    "AdaptiveDualRangeYCbCrStem",
+    "LosslessP2ToP3EdgeBridge",
+    "DarkContrastGate",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

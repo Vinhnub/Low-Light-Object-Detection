@@ -9,6 +9,7 @@ from loss.loss_utils import (
     QFocalLoss,
     bbox_iou,
     smooth_BCE,
+    wiou_loss,
 )
 from loss.losses import (
     DEFAULT_HYP,
@@ -45,6 +46,7 @@ __all__ = [
     "E2ELoss",
     "E2EDetectLoss",
     "bbox_iou",
+    "wiou_loss",
     "smooth_BCE",
     "FocalLoss",
     "QFocalLoss",
