@@ -1305,8 +1305,10 @@ class LateralP2N3IGSCGA(nn.Module):
         if self.phys_out_ch == 0:
             self.phys_out_ch = int(c_n3)
         self._last_phys_feat: Optional[torch.Tensor] = None
+        self._last_extra_cues: Optional[torch.Tensor] = None
 
         extra_cue_ch = (3 if self.use_illum else 0) + (3 if self.use_edge else 0)
+        self.extra_cue_ch = int(extra_cue_ch)
         self.p2_down = nn.Sequential(
             nn.Conv2d(c_p2 * 4, c_n3, kernel_size=1, bias=False),
             LayerNorm2d(c_n3),
@@ -1517,10 +1519,19 @@ class LateralP2N3IGSCGA(nn.Module):
         return f_illum, f_edge, extra_cues
 
     def pop_phys_feat(self) -> Optional[torch.Tensor]:
-        """Return and clear the latest 80x80 physics feature map for downstream Box Boundary injection."""
+        """Return and clear the latest 80x80 physics feature map."""
         feat = self._last_phys_feat
         self._last_phys_feat = None
+        self._last_extra_cues = None
         return feat
+
+    def pop_phys_outputs(self) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Return and clear both the 80x80 physics feature map and explicit physical cues."""
+        feat = self._last_phys_feat
+        cues = self._last_extra_cues
+        self._last_phys_feat = None
+        self._last_extra_cues = None
+        return feat, cues
 
     def forward(
         self,
@@ -1573,6 +1584,7 @@ class LateralP2N3IGSCGA(nn.Module):
                 p2_proj = p2_proj + a_e * self.edge_proj(f_edge)
 
         self._last_phys_feat = torch.cat(phys_parts, dim=1) if phys_parts else p2_proj
+        self._last_extra_cues = extra_cues
         return self.igscga(n3, p2_proj, extra_cues=extra_cues)
 
 
@@ -1704,6 +1716,218 @@ class MultiScaleAxialBoundaryBoxAdapter(nn.Module):
         return [
             inj(nf, pf) for nf, pf, inj in zip(neck_feats, (p3, p4, p5), self.injectors)
         ]
+
+
+class ScalePhysicsFusion(nn.Module):
+    """
+    Lightweight BN-free Physics-Guided Spatial-Channel Fusion for PAN Neck scales (N4 / N5).
+    Injects axial-refined illumination + Haar edge priors directly into unified PAN features
+    so both `Detect.cv2` (Box) and `Detect.cv3` (Cls) remain 100% Task-Aligned:
+      1. Axial strip DWConv (1x5 + 5x1, replicate pad) + GroupNorm refines physics bottleneck `P`.
+      2. Semantic-Physics Spatial Gate `G_sp` combines `[mean(F), max(F), mean(P_ax), cues]`
+         to suppress noisy dark background and focus on foreground objects.
+      3. Unified update: `F * (1 + alpha_s * tanh(G_sp)) + alpha_f * sigmoid(G_sp) * proj(P_ax)`.
+    """
+
+    def __init__(
+        self,
+        feat_ch: int,
+        phys_mid_ch: int = 24,
+        cue_ch: int = 6,
+        strip_kernel: int = 5,
+        alpha_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.feat_ch = int(feat_ch)
+        self.phys_mid_ch = int(phys_mid_ch)
+        self.cue_ch = int(cue_ch)
+        self.alpha_init = float(alpha_init)
+        pad = strip_kernel // 2
+        gn = 8 if self.phys_mid_ch % 8 == 0 else (4 if self.phys_mid_ch % 4 == 0 else 1)
+
+        self.dw_horiz = nn.Conv2d(
+            self.phys_mid_ch,
+            self.phys_mid_ch,
+            kernel_size=(1, strip_kernel),
+            padding=(0, pad),
+            padding_mode="replicate",
+            groups=self.phys_mid_ch,
+            bias=False,
+        )
+        self.dw_vert = nn.Conv2d(
+            self.phys_mid_ch,
+            self.phys_mid_ch,
+            kernel_size=(strip_kernel, 1),
+            padding=(pad, 0),
+            padding_mode="replicate",
+            groups=self.phys_mid_ch,
+            bias=False,
+        )
+        self.mix = nn.Sequential(
+            nn.Conv2d(self.phys_mid_ch, self.phys_mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(gn, self.phys_mid_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.spatial_gate = nn.Conv2d(
+            3 + self.cue_ch,
+            1,
+            kernel_size=3,
+            padding=1,
+            padding_mode="replicate",
+            bias=True,
+        )
+        self.proj_feat = nn.Conv2d(self.phys_mid_ch, self.feat_ch, kernel_size=1, bias=True)
+        self.alpha_s = nn.Parameter(torch.tensor(self.alpha_init))
+        self.alpha_f = nn.Parameter(torch.tensor(self.alpha_init))
+        self.reset_physics_priors()
+
+    def reset_physics_priors(self) -> None:
+        nn.init.kaiming_normal_(self.spatial_gate.weight, mode="fan_out", nonlinearity="linear")
+        if self.spatial_gate.bias is not None:
+            nn.init.zeros_(self.spatial_gate.bias)
+        nn.init.kaiming_normal_(self.proj_feat.weight, mode="fan_out", nonlinearity="linear")
+        if self.proj_feat.bias is not None:
+            nn.init.zeros_(self.proj_feat.bias)
+        self.alpha_s.data.fill_(self.alpha_init)
+        self.alpha_f.data.fill_(self.alpha_init)
+
+    def forward(
+        self,
+        feat: torch.Tensor,
+        phys: torch.Tensor,
+        cues: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        target_hw = feat.shape[-2:]
+        if phys.shape[-2:] != target_hw:
+            phys = F.interpolate(phys, size=target_hw, mode="bilinear", align_corners=False)
+        phys = phys.to(dtype=feat.dtype)
+        p_ax = self.mix(self.dw_horiz(phys) + self.dw_vert(phys))
+
+        f_avg = feat.mean(dim=1, keepdim=True)
+        f_max = feat.amax(dim=1, keepdim=True)
+        p_avg = p_ax.mean(dim=1, keepdim=True)
+        gate_parts = [f_avg, f_max, p_avg]
+        if self.cue_ch > 0:
+            if cues is not None:
+                c_resized = (
+                    F.interpolate(cues, size=target_hw, mode="bilinear", align_corners=False)
+                    if cues.shape[-2:] != target_hw
+                    else cues
+                )
+                gate_parts.append(c_resized.to(dtype=feat.dtype))
+            else:
+                gate_parts.append(
+                    torch.zeros(
+                        feat.shape[0],
+                        self.cue_ch,
+                        target_hw[0],
+                        target_hw[1],
+                        device=feat.device,
+                        dtype=feat.dtype,
+                    )
+                )
+
+        g_raw = self.spatial_gate(torch.cat(gate_parts, dim=1))
+        a_s = self.alpha_s.to(dtype=feat.dtype)
+        a_f = self.alpha_f.to(dtype=feat.dtype)
+        return feat * (1.0 + a_s * torch.tanh(g_raw)) + a_f * torch.sigmoid(g_raw) * self.proj_feat(p_ax)
+
+
+class PANPhysicsGuidedFusion(nn.Module):
+    """
+    Stage 3B (Huong A): Lightweight BN-free Physics-Guided Fusion for PAN Neck N4 (40x40) & N5 (20x20).
+    Reuses the 80x80 Retinex Illumination + 2D Haar Edge features and explicit physical cues computed
+    in `LateralP2N3IGSCGA`, downsamples them cleanly to 40x40 and 20x20, and fuses them directly into
+    `N4` (feeding both `N5` and `Detect`) and `N5` (~24K params total, zero Box-Cls misalignment).
+    """
+
+    def __init__(
+        self,
+        n4_ch: int = 256,
+        n5_ch: int = 512,
+        phys_ch: int = 64,
+        cue_ch: int = 6,
+        phys_mid_ch: int = 24,
+        strip_kernel: int = 5,
+        alpha_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.n4_ch = int(n4_ch)
+        self.n5_ch = int(n5_ch)
+        self.phys_ch = int(phys_ch)
+        self.cue_ch = int(cue_ch)
+        self.phys_mid_ch = int(phys_mid_ch)
+        gn = 8 if self.phys_mid_ch % 8 == 0 else (4 if self.phys_mid_ch % 4 == 0 else 1)
+
+        self.down_n4 = nn.Sequential(
+            nn.Conv2d(
+                self.phys_ch,
+                self.phys_ch,
+                kernel_size=3,
+                stride=2,
+                padding=1,
+                padding_mode="replicate",
+                groups=self.phys_ch,
+                bias=False,
+            ),
+            nn.Conv2d(self.phys_ch, self.phys_mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(gn, self.phys_mid_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.down_n5 = nn.Sequential(
+            nn.Conv2d(
+                self.phys_mid_ch,
+                self.phys_mid_ch,
+                kernel_size=3,
+                stride=2,
+                padding=1,
+                padding_mode="replicate",
+                groups=self.phys_mid_ch,
+                bias=False,
+            ),
+            nn.Conv2d(self.phys_mid_ch, self.phys_mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(gn, self.phys_mid_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.fuse_n4 = ScalePhysicsFusion(
+            feat_ch=self.n4_ch,
+            phys_mid_ch=self.phys_mid_ch,
+            cue_ch=self.cue_ch,
+            strip_kernel=strip_kernel,
+            alpha_init=alpha_init,
+        )
+        self.fuse_n5 = ScalePhysicsFusion(
+            feat_ch=self.n5_ch,
+            phys_mid_ch=self.phys_mid_ch,
+            cue_ch=self.cue_ch,
+            strip_kernel=strip_kernel,
+            alpha_init=alpha_init,
+        )
+
+    def reset_physics_priors(self) -> None:
+        self.fuse_n4.reset_physics_priors()
+        self.fuse_n5.reset_physics_priors()
+
+    def forward_n4(
+        self,
+        n4_feat: torch.Tensor,
+        phys_p3: torch.Tensor,
+        cues_p3: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        phys_n4 = self.down_n4(phys_p3.to(dtype=n4_feat.dtype))
+        n4_out = self.fuse_n4(n4_feat, phys_n4, cues_p3)
+        return n4_out, phys_n4
+
+    def forward_n5(
+        self,
+        n5_feat: torch.Tensor,
+        phys_n4: torch.Tensor,
+        cues_p3: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        phys_n5 = self.down_n5(phys_n4.to(dtype=n5_feat.dtype))
+        return self.fuse_n5(n5_feat, phys_n5, cues_p3)
 
 
 class AdaptiveISPInputAdapter(nn.Module):

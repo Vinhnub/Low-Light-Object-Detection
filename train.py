@@ -469,7 +469,8 @@ def build_model(num_classes: int):
     print(
         f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
         f"p2n3_illum={opt.use_p2n3_illum}, p2n3_edge={opt.use_p2n3_edge}, "
-        f"p2n3_boundary={opt.use_p2n3_boundary}, p2n3_alpha={opt.p2n3_alpha_init})"
+        f"p2n3_boundary={opt.use_p2n3_boundary}, p2n3_pan_fusion={opt.use_p2n3_pan_fusion}, "
+        f"p2n3_alpha={opt.p2n3_alpha_init})"
     )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -485,6 +486,7 @@ def build_model(num_classes: int):
         use_p2n3_illum=opt.use_p2n3_illum,
         use_p2n3_edge=opt.use_p2n3_edge,
         use_p2n3_boundary=opt.use_p2n3_boundary,
+        use_p2n3_pan_fusion=opt.use_p2n3_pan_fusion,
         p2n3_alpha_init=opt.p2n3_alpha_init,
     )
 
@@ -829,7 +831,8 @@ if __name__ == "__main__":
         )
         f.write(
             f"p2n3_physics: illum={opt.use_p2n3_illum} | edge={opt.use_p2n3_edge} | "
-            f"boundary={opt.use_p2n3_boundary} | alpha_init={opt.p2n3_alpha_init}\n"
+            f"boundary={opt.use_p2n3_boundary} | pan_fusion={opt.use_p2n3_pan_fusion} | "
+            f"alpha_init={opt.p2n3_alpha_init}\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(

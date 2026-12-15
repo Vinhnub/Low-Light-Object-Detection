@@ -59,6 +59,7 @@ from .common import (
     LayerNorm2d,
     LightConv,
     MultiScaleAxialBoundaryBoxAdapter,
+    PANPhysicsGuidedFusion,
     Proto,
     PSABlock,
     SCDown,
@@ -763,7 +764,12 @@ class BaseModel(nn.Module):
         )
         y = []
         phys_p3 = None
+        cues_p3 = None
+        phys_n4 = None
         boundary_adapter = getattr(self, "boundary_adapter", None)
+        pan_fusion = getattr(self, "pan_physics_fusion", None)
+        pan_n4_idx = getattr(self, "_pan_n4_idx", -1)
+        pan_n5_idx = getattr(self, "_pan_n5_idx", -1)
         for m in self.model:
             if m.f != -1:
                 x = (
@@ -775,12 +781,19 @@ class BaseModel(nn.Module):
                 x = m(x, edge_map=edge_map)
             elif isinstance(m, LateralP2N3IGSCGA):
                 x = m(x, raw_img=raw_img, isp_img=isp_img)
-                phys_p3 = m.pop_phys_feat()
+                phys_p3, cues_p3 = m.pop_phys_outputs()
             elif isinstance(m, Detect) and boundary_adapter is not None:
                 box_feats = boundary_adapter(x, phys_p3 if phys_p3 is not None else x[0])
                 x = m(x, box_feats=box_feats)
             else:
                 x = m(x)
+
+            if pan_fusion is not None and phys_p3 is not None:
+                if m.i == pan_n4_idx:
+                    x, phys_n4 = pan_fusion.forward_n4(x, phys_p3, cues_p3)
+                elif m.i == pan_n5_idx and phys_n4 is not None:
+                    x = pan_fusion.forward_n5(x, phys_n4, cues_p3)
+
             y.append(x if m.i in self.save else None)
         return x
 
@@ -839,6 +852,7 @@ class DetectionModel(BaseModel):
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_boundary: bool = False,
+        use_p2n3_pan_fusion: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -887,6 +901,7 @@ class DetectionModel(BaseModel):
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_boundary": bool(use_p2n3_boundary),
+            "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
         p2n3_kwargs = {
@@ -911,9 +926,9 @@ class DetectionModel(BaseModel):
             else None
         )
         m = self.model[-1]
+        lat_mod = next((mod for mod in self.model if isinstance(mod, LateralP2N3IGSCGA)), None)
         if use_p2n3_boundary and isinstance(m, Detect):
             neck_channels = tuple(int(branch[0].conv.in_channels) for branch in m.cv2)
-            lat_mod = next((mod for mod in self.model if isinstance(mod, LateralP2N3IGSCGA)), None)
             phys_ch = int(lat_mod.phys_out_ch) if lat_mod is not None else int(neck_channels[0])
             self.boundary_adapter: Optional[MultiScaleAxialBoundaryBoxAdapter] = (
                 MultiScaleAxialBoundaryBoxAdapter(
@@ -924,6 +939,29 @@ class DetectionModel(BaseModel):
             )
         else:
             self.boundary_adapter = None
+
+        self._pan_n4_idx: int = -1
+        self._pan_n5_idx: int = -1
+        if (
+            use_p2n3_pan_fusion
+            and isinstance(m, Detect)
+            and isinstance(m.f, (list, tuple))
+            and len(m.f) >= 3
+        ):
+            neck_channels = tuple(int(branch[0].conv.in_channels) for branch in m.cv2)
+            phys_ch = int(lat_mod.phys_out_ch) if lat_mod is not None else int(neck_channels[0])
+            cue_ch = int(lat_mod.extra_cue_ch) if lat_mod is not None else 0
+            self._pan_n4_idx = int(m.f[1])
+            self._pan_n5_idx = int(m.f[2])
+            self.pan_physics_fusion: Optional[PANPhysicsGuidedFusion] = PANPhysicsGuidedFusion(
+                n4_ch=neck_channels[1],
+                n5_ch=neck_channels[2],
+                phys_ch=phys_ch,
+                cue_ch=cue_ch,
+                alpha_init=float(p2n3_alpha_init),
+            )
+        else:
+            self.pan_physics_fusion = None
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
@@ -954,7 +992,14 @@ class DetectionModel(BaseModel):
 
         initialize_weights(self)
         for mod in self.modules():
-            if isinstance(mod, (LateralP2N3IGSCGA, MultiScaleAxialBoundaryBoxAdapter)):
+            if isinstance(
+                mod,
+                (
+                    LateralP2N3IGSCGA,
+                    MultiScaleAxialBoundaryBoxAdapter,
+                    PANPhysicsGuidedFusion,
+                ),
+            ):
                 mod.reset_physics_priors()
 
     @property
@@ -1178,6 +1223,7 @@ class YOLOv11Neck(nn.Module):
         p2_channels: Optional[int] = None,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
+        use_p2n3_pan_fusion: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1191,6 +1237,7 @@ class YOLOv11Neck(nn.Module):
         c5_out = c(1024)
         p2_ch = p2_channels if p2_channels is not None else c(256)
         self.out_channels = (c3_out, c4_out, c5_out)
+        self._last_phys_p3: Optional[torch.Tensor] = None
 
         # Top-down FPN pathway
         self.upsample1 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 11
@@ -1216,6 +1263,22 @@ class YOLOv11Neck(nn.Module):
 
         self.down_p4 = Conv(c4_out, c4_out, k=3, s=2)  # Layer 21
         self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 23 (N5/32)
+        self.pan_physics_fusion: Optional[PANPhysicsGuidedFusion] = (
+            PANPhysicsGuidedFusion(
+                n4_ch=c4_out,
+                n5_ch=c5_out,
+                phys_ch=self.attn_p3.phys_out_ch,
+                cue_ch=self.attn_p3.extra_cue_ch,
+                alpha_init=float(p2n3_alpha_init),
+            )
+            if use_p2n3_pan_fusion
+            else None
+        )
+
+    def pop_phys_p3(self) -> Optional[torch.Tensor]:
+        feat = self._last_phys_p3
+        self._last_phys_p3 = None
+        return feat
 
     def forward(
         self,
@@ -1232,12 +1295,20 @@ class YOLOv11Neck(nn.Module):
         # Top-down FPN
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        phys_p3, cues_p3 = None, None
         if p2 is not None:
             n3 = self.attn_p3([n3, p2], raw_img=raw_img, isp_img=isp_img)
+            phys_p3, cues_p3 = self.attn_p3.pop_phys_outputs()
+        self._last_phys_p3 = phys_p3
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
+        phys_n4 = None
+        if self.pan_physics_fusion is not None and phys_p3 is not None:
+            n4, phys_n4 = self.pan_physics_fusion.forward_n4(n4, phys_p3, cues_p3)
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
+        if self.pan_physics_fusion is not None and phys_n4 is not None:
+            n5 = self.pan_physics_fusion.forward_n5(n5, phys_n4, cues_p3)
 
         return [n3, n4, n5]
 
@@ -1263,6 +1334,7 @@ class YOLOv11(nn.Module):
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_boundary: bool = False,
+        use_p2n3_pan_fusion: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1285,6 +1357,7 @@ class YOLOv11(nn.Module):
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_boundary": bool(use_p2n3_boundary),
+            "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
 
@@ -1314,6 +1387,7 @@ class YOLOv11(nn.Module):
             p2_channels=self.backbone.p2_channels,
             use_p2n3_illum=use_p2n3_illum,
             use_p2n3_edge=use_p2n3_edge,
+            use_p2n3_pan_fusion=use_p2n3_pan_fusion,
             p2n3_alpha_init=p2n3_alpha_init,
         )
         self.head = Detect(
@@ -1346,7 +1420,14 @@ class YOLOv11(nn.Module):
         self.head.bias_init()
         initialize_weights(self)
         for mod in self.modules():
-            if isinstance(mod, (LateralP2N3IGSCGA, MultiScaleAxialBoundaryBoxAdapter)):
+            if isinstance(
+                mod,
+                (
+                    LateralP2N3IGSCGA,
+                    MultiScaleAxialBoundaryBoxAdapter,
+                    PANPhysicsGuidedFusion,
+                ),
+            ):
                 mod.reset_physics_priors()
 
     @property
@@ -1366,7 +1447,7 @@ class YOLOv11(nn.Module):
         isp_img = x
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
         neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
-        self.neck.attn_p3.pop_phys_feat()
+        self.neck.pop_phys_p3()
         return (p3, p4, p5), neck_feats
 
     def forward(self, x: torch.Tensor):
@@ -1376,7 +1457,7 @@ class YOLOv11(nn.Module):
         isp_img = x
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
         neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
-        phys_p3 = self.neck.attn_p3.pop_phys_feat()
+        phys_p3 = self.neck.pop_phys_p3()
         box_feats = (
             self.boundary_adapter(neck_feats, phys_p3 if phys_p3 is not None else neck_feats[0])
             if self.boundary_adapter is not None
