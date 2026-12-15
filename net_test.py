@@ -44,6 +44,7 @@ def benchmark_model(
     use_input_isp: bool = True,
     use_p2n3_illum: bool = False,
     use_p2n3_edge: bool = False,
+    use_p2n3_boundary: bool = False,
     p2n3_alpha_init: float = 0.1,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -55,6 +56,7 @@ def benchmark_model(
         use_input_isp=use_input_isp,
         use_p2n3_illum=use_p2n3_illum,
         use_p2n3_edge=use_p2n3_edge,
+        use_p2n3_boundary=use_p2n3_boundary,
         p2n3_alpha_init=p2n3_alpha_init,
     ).to(device)
     x = torch.rand(1, 3, img_size, img_size, device=device)
@@ -110,6 +112,7 @@ if __name__ == "__main__":
     parser.add_argument("--use_input_isp", type=_str2bool, default=True)
     parser.add_argument("--use_p2n3_illum", type=_str2bool, default=False)
     parser.add_argument("--use_p2n3_edge", type=_str2bool, default=False)
+    parser.add_argument("--use_p2n3_boundary", type=_str2bool, default=False)
     parser.add_argument("--p2n3_alpha_init", type=float, default=0.1)
     args = parser.parse_args()
 
@@ -127,5 +130,6 @@ if __name__ == "__main__":
             use_input_isp=args.use_input_isp,
             use_p2n3_illum=args.use_p2n3_illum,
             use_p2n3_edge=args.use_p2n3_edge,
+            use_p2n3_boundary=args.use_p2n3_boundary,
             p2n3_alpha_init=args.p2n3_alpha_init,
         )

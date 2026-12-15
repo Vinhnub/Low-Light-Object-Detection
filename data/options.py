@@ -246,10 +246,16 @@ def option():
         help="Stage 2: Enable Darkness-Adaptive 2D Haar Edge Prior inside LateralP2N3IGSCGA (default: False)",
     )
     parser.add_argument(
+        "--use_p2n3_boundary",
+        type=_str2bool,
+        default=False,
+        help="Stage 3: Enable Multi-Scale Axial Boundary Box Adapter for Detect.cv2 (Box Head only, default: False)",
+    )
+    parser.add_argument(
         "--p2n3_alpha_init",
         type=float,
         default=0.1,
-        help="Initial learnable residual scale alpha for P2->N3 Illumination/Edge prior injectors (default: 0.1)",
+        help="Initial learnable residual scale alpha for P2->N3 Illumination/Edge/Boundary prior injectors (default: 0.1)",
     )
 
     # 3. Dataset paths & Selection

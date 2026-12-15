@@ -23,6 +23,7 @@ import torch.nn as nn
 
 from .common import (
     AdaptiveISPInputAdapter,
+    AxialBoundaryBoxInjector,
     C1,
     C2,
     C2PSA,
@@ -57,6 +58,7 @@ from .common import (
     LateralP2N3IGSCGA,
     LayerNorm2d,
     LightConv,
+    MultiScaleAxialBoundaryBoxAdapter,
     Proto,
     PSABlock,
     SCDown,
@@ -231,12 +233,14 @@ class Detect(nn.Module):
         x: List[torch.Tensor],
         box_head: Optional[nn.ModuleList] = None,
         cls_head: Optional[nn.ModuleList] = None,
+        box_feats: Optional[List[torch.Tensor]] = None,
     ) -> Dict[str, Any]:
         if box_head is None or cls_head is None:
             return {}
         bs = x[0].shape[0]
+        bx = box_feats if box_feats is not None else x
         boxes = torch.cat(
-            [box_head[i](x[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)],
+            [box_head[i](bx[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)],
             dim=-1,
         )
         scores = torch.cat(
@@ -246,12 +250,19 @@ class Detect(nn.Module):
         return {"boxes": boxes, "scores": scores, "feats": x}
 
     def forward(
-        self, x: List[torch.Tensor]
+        self,
+        x: List[torch.Tensor],
+        box_feats: Optional[List[torch.Tensor]] = None,
     ) -> Union[Dict[str, Any], torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
-        preds = self.forward_head(x, **self.one2many)
+        preds = self.forward_head(x, **self.one2many, box_feats=box_feats)
         if getattr(self, "one2one_cv2", None) is not None:
             x_detach = [xi.detach() for xi in x] if self.training else x
-            one2one = self.forward_head(x_detach, **self.one2one)
+            bx_detach = (
+                [bi.detach() for bi in box_feats]
+                if (self.training and box_feats is not None)
+                else box_feats
+            )
+            one2one = self.forward_head(x_detach, **self.one2one, box_feats=bx_detach)
             preds = {"one2many": preds, "one2one": one2one}
         if self.training:
             return preds
@@ -751,6 +762,8 @@ class BaseModel(nn.Module):
             else None
         )
         y = []
+        phys_p3 = None
+        boundary_adapter = getattr(self, "boundary_adapter", None)
         for m in self.model:
             if m.f != -1:
                 x = (
@@ -762,6 +775,10 @@ class BaseModel(nn.Module):
                 x = m(x, edge_map=edge_map)
             elif isinstance(m, LateralP2N3IGSCGA):
                 x = m(x, raw_img=raw_img, isp_img=isp_img)
+                phys_p3 = m.pop_phys_feat()
+            elif isinstance(m, Detect) and boundary_adapter is not None:
+                box_feats = boundary_adapter(x, phys_p3 if phys_p3 is not None else x[0])
+                x = m(x, box_feats=box_feats)
             else:
                 x = m(x)
             y.append(x if m.i in self.save else None)
@@ -821,6 +838,7 @@ class DetectionModel(BaseModel):
         isp_max_ccm_delta: float = 0.15,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
+        use_p2n3_boundary: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -868,6 +886,7 @@ class DetectionModel(BaseModel):
             "isp_max_ccm_delta": float(isp_max_ccm_delta),
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
+            "use_p2n3_boundary": bool(use_p2n3_boundary),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
         p2n3_kwargs = {
@@ -891,11 +910,24 @@ class DetectionModel(BaseModel):
             if any(isinstance(m, EdgeSAB) for m in self.model)
             else None
         )
+        m = self.model[-1]
+        if use_p2n3_boundary and isinstance(m, Detect):
+            neck_channels = tuple(int(branch[0].conv.in_channels) for branch in m.cv2)
+            lat_mod = next((mod for mod in self.model if isinstance(mod, LateralP2N3IGSCGA)), None)
+            phys_ch = int(lat_mod.phys_out_ch) if lat_mod is not None else int(neck_channels[0])
+            self.boundary_adapter: Optional[MultiScaleAxialBoundaryBoxAdapter] = (
+                MultiScaleAxialBoundaryBoxAdapter(
+                    neck_channels=neck_channels,
+                    phys_ch=phys_ch,
+                    alpha_init=float(p2n3_alpha_init),
+                )
+            )
+        else:
+            self.boundary_adapter = None
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
         # Build strides
-        m = self.model[-1]
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
@@ -921,8 +953,8 @@ class DetectionModel(BaseModel):
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
-        for mod in self.model.modules():
-            if isinstance(mod, LateralP2N3IGSCGA):
+        for mod in self.modules():
+            if isinstance(mod, (LateralP2N3IGSCGA, MultiScaleAxialBoundaryBoxAdapter)):
                 mod.reset_physics_priors()
 
     @property
@@ -1230,6 +1262,7 @@ class YOLOv11(nn.Module):
         isp_max_ccm_delta: float = 0.15,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
+        use_p2n3_boundary: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1251,6 +1284,7 @@ class YOLOv11(nn.Module):
             "isp_max_ccm_delta": float(isp_max_ccm_delta),
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
+            "use_p2n3_boundary": bool(use_p2n3_boundary),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
 
@@ -1288,6 +1322,15 @@ class YOLOv11(nn.Module):
             end2end=end2end,
             ch=self.neck.out_channels,
         )
+        self.boundary_adapter: Optional[MultiScaleAxialBoundaryBoxAdapter] = (
+            MultiScaleAxialBoundaryBoxAdapter(
+                neck_channels=self.neck.out_channels,
+                phys_ch=self.neck.attn_p3.phys_out_ch,
+                alpha_init=float(p2n3_alpha_init),
+            )
+            if use_p2n3_boundary
+            else None
+        )
 
         # Build strides & initialize head biases
         s = 256
@@ -1303,7 +1346,7 @@ class YOLOv11(nn.Module):
         self.head.bias_init()
         initialize_weights(self)
         for mod in self.modules():
-            if isinstance(mod, LateralP2N3IGSCGA):
+            if isinstance(mod, (LateralP2N3IGSCGA, MultiScaleAxialBoundaryBoxAdapter)):
                 mod.reset_physics_priors()
 
     @property
@@ -1323,6 +1366,7 @@ class YOLOv11(nn.Module):
         isp_img = x
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
         neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
+        self.neck.attn_p3.pop_phys_feat()
         return (p3, p4, p5), neck_feats
 
     def forward(self, x: torch.Tensor):
@@ -1332,7 +1376,13 @@ class YOLOv11(nn.Module):
         isp_img = x
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
         neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
-        return self.head(neck_feats)
+        phys_p3 = self.neck.attn_p3.pop_phys_feat()
+        box_feats = (
+            self.boundary_adapter(neck_feats, phys_p3 if phys_p3 is not None else neck_feats[0])
+            if self.boundary_adapter is not None
+            else None
+        )
+        return self.head(neck_feats, box_feats=box_feats)
 
     def fuse(self):
         for m in self.modules():

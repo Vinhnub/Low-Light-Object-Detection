@@ -1301,6 +1301,10 @@ class LateralP2N3IGSCGA(nn.Module):
         self.use_edge = bool(use_edge)
         self.prior_alpha_init = float(prior_alpha_init)
         self.in_channels = int(in_channels)
+        self.phys_out_ch = (32 if self.use_illum else 0) + (32 if self.use_edge else 0)
+        if self.phys_out_ch == 0:
+            self.phys_out_ch = int(c_n3)
+        self._last_phys_feat: Optional[torch.Tensor] = None
 
         extra_cue_ch = (3 if self.use_illum else 0) + (3 if self.use_edge else 0)
         self.p2_down = nn.Sequential(
@@ -1512,6 +1516,12 @@ class LateralP2N3IGSCGA(nn.Module):
         extra_cues = torch.cat(extra_cue_parts, dim=1) if extra_cue_parts else None
         return f_illum, f_edge, extra_cues
 
+    def pop_phys_feat(self) -> Optional[torch.Tensor]:
+        """Return and clear the latest 80x80 physics feature map for downstream Box Boundary injection."""
+        feat = self._last_phys_feat
+        self._last_phys_feat = None
+        return feat
+
     def forward(
         self,
         x: Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor, ...]],
@@ -1544,6 +1554,7 @@ class LateralP2N3IGSCGA(nn.Module):
             )
 
         extra_cues: Optional[torch.Tensor] = None
+        phys_parts: List[torch.Tensor] = []
         if self.use_illum or self.use_edge:
             f_illum, f_edge, extra_cues = self._compute_physics_priors(
                 raw_img=raw_img,
@@ -1552,14 +1563,147 @@ class LateralP2N3IGSCGA(nn.Module):
                 feat_dtype=p2_proj.dtype,
             )
             if f_illum is not None and self.illum_scale is not None and self.illum_shift is not None:
+                phys_parts.append(f_illum)
                 a_s = self.alpha_illum_s.to(dtype=p2_proj.dtype)
                 a_b = self.alpha_illum_b.to(dtype=p2_proj.dtype)
                 p2_proj = p2_proj * (1.0 + a_s * torch.tanh(self.illum_scale(f_illum))) + a_b * self.illum_shift(f_illum)
             if f_edge is not None and self.edge_proj is not None:
+                phys_parts.append(f_edge)
                 a_e = self.alpha_edge.to(dtype=p2_proj.dtype)
                 p2_proj = p2_proj + a_e * self.edge_proj(f_edge)
 
+        self._last_phys_feat = torch.cat(phys_parts, dim=1) if phys_parts else p2_proj
         return self.igscga(n3, p2_proj, extra_cues=extra_cues)
+
+
+class AxialBoundaryBoxInjector(nn.Module):
+    """
+    Decoupled Horizontal (1x7) & Vertical (7x1) Strip-Conv Boundary Injector for `Detect.cv2`.
+    Sharpens bounding-box edge localization (left/right/top/bottom) without perturbing
+    classification features (`Detect.cv3`). Uses replicate padding + GroupNorm (BN-free).
+    """
+
+    def __init__(
+        self,
+        neck_ch: int,
+        phys_ch: int,
+        bnd_dim: int = 32,
+        strip_kernel: int = 7,
+        alpha_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.alpha_init = float(alpha_init)
+        pad = strip_kernel // 2
+        self.proj_n = nn.Conv2d(neck_ch, bnd_dim, kernel_size=1, bias=False)
+        self.proj_p = nn.Conv2d(phys_ch, bnd_dim, kernel_size=1, bias=False)
+        self.dw_horiz = nn.Conv2d(
+            bnd_dim,
+            bnd_dim,
+            kernel_size=(1, strip_kernel),
+            padding=(0, pad),
+            padding_mode="replicate",
+            groups=bnd_dim,
+            bias=False,
+        )
+        self.dw_vert = nn.Conv2d(
+            bnd_dim,
+            bnd_dim,
+            kernel_size=(strip_kernel, 1),
+            padding=(pad, 0),
+            padding_mode="replicate",
+            groups=bnd_dim,
+            bias=False,
+        )
+        self.mix = nn.Sequential(
+            nn.Conv2d(bnd_dim, bnd_dim, kernel_size=1, bias=False),
+            nn.GroupNorm(8 if bnd_dim % 8 == 0 else 4, bnd_dim),
+            nn.SiLU(inplace=True),
+        )
+        self.proj_out = nn.Conv2d(bnd_dim, neck_ch, kernel_size=1, bias=True)
+        self.alpha = nn.Parameter(torch.tensor(self.alpha_init))
+        self.reset_physics_priors()
+
+    def reset_physics_priors(self) -> None:
+        nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
+        if self.proj_out.bias is not None:
+            nn.init.zeros_(self.proj_out.bias)
+        self.alpha.data.fill_(self.alpha_init)
+
+    def forward(self, neck_feat: torch.Tensor, phys_feat: torch.Tensor) -> torch.Tensor:
+        if phys_feat.shape[-2:] != neck_feat.shape[-2:]:
+            phys_feat = F.interpolate(
+                phys_feat, size=neck_feat.shape[-2:], mode="bilinear", align_corners=False
+            )
+        h = F.silu(
+            self.proj_n(neck_feat) + self.proj_p(phys_feat.to(dtype=neck_feat.dtype)),
+            inplace=True,
+        )
+        h_axial = self.mix(self.dw_horiz(h) + self.dw_vert(h))
+        return neck_feat + self.alpha.to(dtype=neck_feat.dtype) * self.proj_out(h_axial)
+
+
+class MultiScaleAxialBoundaryBoxAdapter(nn.Module):
+    """
+    Stage 3: Multi-Scale Physics-Guided Axial Boundary Adapter for `Detect.cv2`.
+    Reuses the 80x80 Retinex Illumination + Haar Edge features computed in `LateralP2N3IGSCGA`,
+    downsamples them cleanly via BN-free DWConv (80->40->20), and feeds decoupled Axial Boundary
+    features exclusively to `Detect.cv2` (Box Head) while leaving `Detect.cv3` (Class Head) clean.
+    """
+
+    def __init__(
+        self,
+        neck_channels: Tuple[int, int, int] = (128, 256, 512),
+        phys_ch: int = 64,
+        bnd_dim: int = 32,
+        strip_kernel: int = 7,
+        alpha_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.neck_channels = tuple(int(c) for c in neck_channels)
+        self.phys_ch = int(phys_ch)
+        gn = 8 if self.phys_ch % 8 == 0 else (4 if self.phys_ch % 4 == 0 else 1)
+
+        def _make_down(ch: int) -> nn.Sequential:
+            return nn.Sequential(
+                nn.Conv2d(
+                    ch, ch, kernel_size=3, stride=2, padding=1,
+                    padding_mode="replicate", groups=ch, bias=False,
+                ),
+                nn.Conv2d(ch, ch, kernel_size=1, bias=False),
+                nn.GroupNorm(gn, ch),
+                nn.SiLU(inplace=True),
+            )
+
+        self.down_p4 = _make_down(self.phys_ch)
+        self.down_p5 = _make_down(self.phys_ch)
+        self.injectors = nn.ModuleList(
+            AxialBoundaryBoxInjector(
+                neck_ch=n_ch,
+                phys_ch=self.phys_ch,
+                bnd_dim=bnd_dim,
+                strip_kernel=strip_kernel,
+                alpha_init=alpha_init,
+            )
+            for n_ch in self.neck_channels
+        )
+
+    def reset_physics_priors(self) -> None:
+        for inj in self.injectors:
+            inj.reset_physics_priors()
+
+    def forward(
+        self, neck_feats: List[torch.Tensor], phys_p3: Optional[torch.Tensor]
+    ) -> Optional[List[torch.Tensor]]:
+        if phys_p3 is None or len(neck_feats) != len(self.injectors):
+            return None
+        p3 = phys_p3
+        p4 = self.down_p4(p3)
+        p5 = self.down_p5(p4)
+        return [
+            inj(nf, pf) for nf, pf, inj in zip(neck_feats, (p3, p4, p5), self.injectors)
+        ]
 
 
 class AdaptiveISPInputAdapter(nn.Module):
