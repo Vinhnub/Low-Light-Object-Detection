@@ -729,6 +729,7 @@ class BaseModel(nn.Module):
         adapter = getattr(self, "physics_adapter", None)
         tap_p3, tap_p4, tap_p5 = getattr(self, "_prior_backbone_taps", (4, 6, 10))
         tap_p2 = getattr(self, "_prior_p2_tap", 2)
+        tap_pre_p5 = getattr(self, "_prior_pre_p5_tap", 8)
         tap_n3 = getattr(self, "_prior_n3_tap", 16)
         side_pyramid: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         s2_feat: Optional[torch.Tensor] = None
@@ -757,8 +758,8 @@ class BaseModel(nn.Module):
             else:
                 x = m(x)
 
-            # Interleaved In-Backbone Cascade Adaptation (P2 -> P3 -> P4 -> P5):
-            # Recalibrates each stage BEFORE the next frozen COCO stage runs!
+            # Interleaved In-Backbone Cascade Adaptation (L2 P2 -> L4 P3 -> L6 P4 -> L8 pre-SPPF -> L10 P5):
+            # Recalibrates each frozen COCO block IN-PLACE before the next frozen stage executes!
             if adapter is not None and side_pyramid is not None:
                 if m.i == tap_p2 and s2_feat is not None:
                     x = adapter.inject_p2_backbone(x, s2_feat, side_pyramid[2])
@@ -771,6 +772,8 @@ class BaseModel(nn.Module):
                     x, side_cleans[1] = adapter.inject_backbone_stage(
                         1, x, side_pyramid[1], side_pyramid[2]
                     )
+                elif m.i == tap_pre_p5:
+                    x = adapter.inject_pre_p5_backbone(x, side_pyramid[2])
                 elif m.i == tap_p5 and side_cleans is not None:
                     x, side_cleans[2] = adapter.inject_backbone_stage(
                         2, x, side_pyramid[2], side_pyramid[2]
@@ -912,6 +915,7 @@ class DetectionModel(BaseModel):
         self.physics_adapter: Optional[ParallelPhysicsPriorAdapter] = None
         self._prior_backbone_taps = (4, 6, 10)
         self._prior_p2_tap = 2
+        self._prior_pre_p5_tap = 8
         self._prior_n3_tap = 16
         variant = str(self.yaml.get("scale", "s")).lower()
         resolved_prior = _resolve_prior_cfg(prior_cfg, variant=variant)
@@ -1183,7 +1187,10 @@ class YOLOv11Backbone(nn.Module):
             p2 = stage_adapter.inject_p2_backbone(p2, s2_feat, s5)
             p3, s3_c = stage_adapter.inject_backbone_stage(0, self.stage2(p2), s3, s5)
             p4, s4_c = stage_adapter.inject_backbone_stage(1, self.stage3(p3), s4, s5)
-            p5, s5_c = stage_adapter.inject_backbone_stage(2, self.stage4(p4), s5, s5)
+            h_l8 = self.stage4[1](self.stage4[0](p4))
+            h_l8 = stage_adapter.inject_pre_p5_backbone(h_l8, s5)
+            h_p5 = self.stage4[3](self.stage4[2](h_l8))
+            p5, s5_c = stage_adapter.inject_backbone_stage(2, h_p5, s5, s5)
             return p2, p3, p4, p5, [s3_c, s4_c, s5_c]
         p3 = self.stage2(p2)  # P3/8
         p4 = self.stage3(p3)  # P4/16
