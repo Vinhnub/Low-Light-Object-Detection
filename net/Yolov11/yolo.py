@@ -728,10 +728,14 @@ class BaseModel(nn.Module):
         x_in = x
         adapter = getattr(self, "physics_adapter", None)
         tap_p3, tap_p4, tap_p5 = getattr(self, "_prior_backbone_taps", (4, 6, 10))
+        tap_p2 = getattr(self, "_prior_p2_tap", 2)
+        tap_n3 = getattr(self, "_prior_n3_tap", 16)
         side_pyramid: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        s2_feat: Optional[torch.Tensor] = None
+        p2_feat: Optional[torch.Tensor] = None
         side_cleans: Optional[List[torch.Tensor]] = None
         if adapter is not None:
-            x, side_pyramid = adapter.enhance_and_extract(x_in)
+            x, side_pyramid, s2_feat = adapter.enhance_and_extract(x_in, return_s2=True)
 
         y = []
         for m in self.model:
@@ -748,6 +752,9 @@ class BaseModel(nn.Module):
                 x = m(x)
             y.append(x if m.i in self.save else None)
 
+            if adapter is not None and m.i == tap_p2:
+                p2_feat = x
+
             if adapter is not None and m.i == tap_p5:
                 (p3_inj, p4_inj, p5_inj), side_cleans = adapter.inject_backbone(
                     x_in, y[tap_p3], y[tap_p4], x, side_pyramid=side_pyramid
@@ -757,6 +764,16 @@ class BaseModel(nn.Module):
                 x = p5_inj
                 if m.i in self.save:
                     y[tap_p5] = p5_inj
+
+            if (
+                adapter is not None
+                and m.i == tap_n3
+                and p2_feat is not None
+                and s2_feat is not None
+            ):
+                x = adapter.inject_p2_to_n3(x, p2_feat, s2_feat)
+                if m.i in self.save:
+                    y[tap_n3] = x
         return x
 
     def fuse(self):
@@ -806,11 +823,20 @@ def _resolve_prior_cfg(
         "use_edge": True,
         "use_bg_gate": True,
         "use_boundary": True,
+        "use_p2_lateral": True,
         "side_base": default_side_base,
         "alpha_init": 0.01,
     }
     if prior_cfg:
-        for k in ("use_physics_prior", "use_input_enhance", "use_illum", "use_edge", "use_bg_gate", "use_boundary"):
+        for k in (
+            "use_physics_prior",
+            "use_input_enhance",
+            "use_illum",
+            "use_edge",
+            "use_bg_gate",
+            "use_boundary",
+            "use_p2_lateral",
+        ):
             if k in prior_cfg and prior_cfg[k] is not None:
                 cfg[k] = bool(prior_cfg[k])
         if prior_cfg.get("side_base") is not None:
@@ -880,6 +906,8 @@ class DetectionModel(BaseModel):
         self.inplace = self.yaml.get("inplace", True)
         self.physics_adapter: Optional[ParallelPhysicsPriorAdapter] = None
         self._prior_backbone_taps = (4, 6, 10)
+        self._prior_p2_tap = 2
+        self._prior_n3_tap = 16
         variant = str(self.yaml.get("scale", "s")).lower()
         resolved_prior = _resolve_prior_cfg(prior_cfg, variant=variant)
         self.prior_cfg: Dict[str, Any] = resolved_prior
@@ -892,6 +920,7 @@ class DetectionModel(BaseModel):
 
             def _probe(x_in: torch.Tensor):
                 y_tmp = []
+                p2_probe = None
                 x_cur = x_in
                 for layer in self.model:
                     if layer.f != -1:
@@ -901,16 +930,18 @@ class DetectionModel(BaseModel):
                             else [x_cur if j == -1 else y_tmp[j] for j in layer.f]
                         )
                     x_cur = layer(x_cur)
+                    if layer.i == self._prior_p2_tap:
+                        p2_probe = x_cur
                     y_tmp.append(x_cur if layer.i in self.save else None)
                 out = x_cur[1] if isinstance(x_cur, tuple) else x_cur
                 if "one2many" in out:
                     out = out["one2many"]
-                return y_tmp, out["feats"]
+                return y_tmp, out["feats"], p2_probe
 
             self.model.eval()
             m.training = True
             with torch.no_grad():
-                y_probe, neck_feats = _probe(torch.zeros(1, ch, s, s))
+                y_probe, neck_feats, p2_probe = _probe(torch.zeros(1, ch, s, s))
             m.stride = torch.tensor([s / x.shape[-2] for x in neck_feats])
             self.stride = m.stride
             self.model.train()
@@ -924,6 +955,7 @@ class DetectionModel(BaseModel):
             ):
                 backbone_ch = tuple(int(y_probe[idx].shape[1]) for idx in self._prior_backbone_taps)
                 neck_ch = tuple(int(f.shape[1]) for f in neck_feats)
+                p2_ch = int(p2_probe.shape[1]) if p2_probe is not None else None
                 self.physics_adapter = ParallelPhysicsPriorAdapter(
                     backbone_channels=backbone_ch,
                     neck_channels=neck_ch,
@@ -934,6 +966,8 @@ class DetectionModel(BaseModel):
                     use_edge=resolved_prior["use_edge"],
                     use_bg_gate=resolved_prior["use_bg_gate"],
                     use_boundary=resolved_prior["use_boundary"],
+                    use_p2_lateral=resolved_prior["use_p2_lateral"],
+                    p2_channels=p2_ch,
                     alpha_init=resolved_prior["alpha_init"],
                 )
         else:
@@ -1097,6 +1131,7 @@ class YOLOv11Backbone(nn.Module):
         c = lambda x: make_divisible(min(x, max_channels) * width_multiple, 8)
         d = lambda n: max(round(n * depth_multiple), 1)
 
+        self.p2_channels = c(256)
         self.out_channels = (c(512), c(512), c(1024))
 
         # Layer 0: P1/2
@@ -1129,13 +1164,15 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self, x: torch.Tensor, return_p2: bool = False
+    ):
         x = self.stem(x)      # P1/2
-        x = self.stage1(x)    # P2/4
-        p3 = self.stage2(x)   # P3/8
+        p2 = self.stage1(x)   # P2/4
+        p3 = self.stage2(p2)  # P3/8
         p4 = self.stage3(p3)  # P4/16
         p5 = self.stage4(p4)  # P5/32
+        if return_p2:
+            return p2, p3, p4, p5
         return p3, p4, p5
 
 
@@ -1179,13 +1216,17 @@ class YOLOv11Neck(nn.Module):
         self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 22 (N5/32)
 
     def forward(
-        self, features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        self,
+        features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        n3_post_fn=None,
     ) -> List[torch.Tensor]:
         p3, p4, p5 = features
 
         # Top-down FPN
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        if n3_post_fn is not None:
+            n3 = n3_post_fn(n3)
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
@@ -1258,6 +1299,8 @@ class YOLOv11(nn.Module):
                 use_edge=resolved_prior["use_edge"],
                 use_bg_gate=resolved_prior["use_bg_gate"],
                 use_boundary=resolved_prior["use_boundary"],
+                use_p2_lateral=resolved_prior["use_p2_lateral"],
+                p2_channels=self.backbone.p2_channels,
                 alpha_init=resolved_prior["alpha_init"],
             )
             if resolved_prior["use_physics_prior"]
@@ -1297,12 +1340,15 @@ class YOLOv11(nn.Module):
 
     def forward(self, x: torch.Tensor):
         if self.physics_adapter is not None:
-            x_enh, side_pyramid = self.physics_adapter.enhance_and_extract(x)
-            p3, p4, p5 = self.backbone(x_enh)
+            x_enh, side_pyramid, s2_feat = self.physics_adapter.enhance_and_extract(x, return_s2=True)
+            p2, p3, p4, p5 = self.backbone(x_enh, return_p2=True)
             (p3, p4, p5), side_cleans = self.physics_adapter.inject_backbone(
                 x, p3, p4, p5, side_pyramid=side_pyramid
             )
-            neck_feats = self.neck((p3, p4, p5))
+            neck_feats = self.neck(
+                (p3, p4, p5),
+                n3_post_fn=lambda n3: self.physics_adapter.inject_p2_to_n3(n3, p2, s2_feat),
+            )
             box_feats = self.physics_adapter.inject_box_boundary(neck_feats, side_cleans)
             return self.head(neck_feats, box_feats=box_feats)
         p3, p4, p5 = self.backbone(x)

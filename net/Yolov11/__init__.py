@@ -42,6 +42,7 @@ from .common import (
     LightConv,
     PSA,
     PSABlock,
+    P2ToN3LateralInjector,
     ParallelPhysicsPriorAdapter,
     PreBackboneLowLightFrontend,
     Proto,
@@ -155,6 +156,7 @@ __all__ = [
     "ZeroControlInjector",
     "SemanticBGSuppressionGate",
     "AxialBoundaryBoxInjector",
+    "P2ToN3LateralInjector",
     "PreBackboneLowLightFrontend",
     "ParallelPhysicsPriorAdapter",
     # Heads & Models

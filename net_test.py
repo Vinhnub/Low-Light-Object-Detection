@@ -120,6 +120,7 @@ if __name__ == "__main__":
     parser.add_argument("--use_edge", type=_str2bool, default=True)
     parser.add_argument("--use_bg_gate", type=_str2bool, default=True)
     parser.add_argument("--use_boundary", type=_str2bool, default=True)
+    parser.add_argument("--use_p2_lateral", type=_str2bool, default=True)
     parser.add_argument("--side_base", type=int, default=None)
     parser.add_argument("--prior_alpha_init", type=float, default=0.01)
     parser.add_argument("--pretrained", type=str, default="none")
@@ -132,6 +133,7 @@ if __name__ == "__main__":
         "use_edge": bool(args.use_edge),
         "use_bg_gate": bool(args.use_bg_gate),
         "use_boundary": bool(args.use_boundary),
+        "use_p2_lateral": bool(args.use_p2_lateral),
         "side_base": args.side_base,
         "alpha_init": float(args.prior_alpha_init),
     }

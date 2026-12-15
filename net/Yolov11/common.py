@@ -1007,9 +1007,10 @@ class HaarNoiseGatedEdge(nn.Module):
 
 class SemanticBGSuppressionGate(nn.Module):
     """
-    Module 3 — Semantic Soft-Residual Foreground Gate + ZeroConv Backbone->Neck Injection.
-    Uses global semantic context (P5) to reweight side features `S_clean = S * (0.5 + 0.5 * M_fg)`
-    so background noise is suppressed while dim foreground recall is preserved.
+    Module 3 — Semantic Soft-Residual Foreground Gate + Affine Scale-Shift Recalibration.
+    Uses global semantic context (P5) to reweight side features `S_clean = S * (0.5 + 0.5 * M_fg)`,
+    then applies bounded affine modulation `P_out = P_i * (1 + alpha_s * tanh(gamma)) + alpha_b * beta`
+    to both suppress noisy frozen-COCO background channels and inject dark-domain foreground cues.
     """
 
     def __init__(
@@ -1029,13 +1030,17 @@ class SemanticBGSuppressionGate(nn.Module):
             _DWConvGN(gate_dim, gate_dim, k=3, s=1),
             nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
         )
+        self.proj_scale = nn.Conv2d(side_ch, backbone_ch, kernel_size=1, bias=True)
         self.proj_out = nn.Conv2d(side_ch, backbone_ch, kernel_size=1, bias=True)
+        self.alpha_scale = nn.Parameter(torch.tensor(self.alpha_init))
         self.alpha = nn.Parameter(torch.tensor(self.alpha_init))
 
     def reset_zero_convs(self) -> None:
-        nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
-        if self.proj_out.bias is not None:
-            nn.init.zeros_(self.proj_out.bias)
+        for head in (self.proj_scale, self.proj_out):
+            nn.init.kaiming_normal_(head.weight, mode="fan_out", nonlinearity="linear")
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
+        self.alpha_scale.data.fill_(self.alpha_init)
         self.alpha.data.fill_(self.alpha_init)
 
     def forward(
@@ -1049,7 +1054,82 @@ class SemanticBGSuppressionGate(nn.Module):
         side_t = side_feat.to(dtype=backbone_feat.dtype)
         fg_mask = torch.sigmoid(self.gate(self.proj_b(backbone_feat) + self.proj_s(side_t) + self.proj_sem(sem_feat)))
         side_clean = side_t * (0.5 + 0.5 * fg_mask)
-        return backbone_feat + self.alpha.to(dtype=backbone_feat.dtype) * self.proj_out(side_clean), side_clean
+        scale_mod = 1.0 + self.alpha_scale.to(dtype=backbone_feat.dtype) * torch.tanh(self.proj_scale(side_clean))
+        shift_mod = self.alpha.to(dtype=backbone_feat.dtype) * self.proj_out(side_clean)
+        return backbone_feat * scale_mod + shift_mod, side_clean
+
+
+class P2ToN3LateralInjector(nn.Module):
+    """
+    High-Resolution P2 (160x160) + Physics s2 (160x160) -> Neck N3 (80x80) Lateral Injector.
+    Uses lossless Space-to-Depth (PixelUnshuffle x2) to preserve tiny/dim object boundaries
+    (Bottle, Cup, Boat, Chair) and gates them with N3 semantic context to reject shallow P2
+    background noise before residual injection into N3 (propagating into N4/N5 via PAN).
+    """
+
+    def __init__(
+        self,
+        p2_ch: int,
+        s2_ch: int,
+        n3_ch: int,
+        mid_ch: int = 64,
+        gate_dim: int = 32,
+        alpha_init: float = 0.01,
+    ):
+        super().__init__()
+        self.alpha_init = float(alpha_init)
+        self.p2_proj = nn.Sequential(
+            nn.Conv2d(p2_ch, mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(_gn_groups(mid_ch), mid_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.s2_proj = nn.Sequential(
+            nn.Conv2d(s2_ch, mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(_gn_groups(mid_ch), mid_ch),
+            nn.SiLU(inplace=True),
+        )
+        # PixelUnshuffle(2) maps (mid_ch, 2H, 2W) -> (4 * mid_ch, H, W) losslessly
+        self.s2d_reduce = nn.Sequential(
+            nn.Conv2d(mid_ch * 4, n3_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(_gn_groups(n3_ch), n3_ch),
+            nn.SiLU(inplace=True),
+        )
+        # N3-guided spatial semantic gate rejecting raw P2 background clutter
+        self.proj_n3 = nn.Conv2d(n3_ch, gate_dim, kernel_size=1, bias=False)
+        self.proj_p2d = nn.Conv2d(n3_ch, gate_dim, kernel_size=1, bias=False)
+        self.gate = nn.Sequential(
+            _DWConvGN(gate_dim, gate_dim, k=3, s=1),
+            nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
+        )
+        self.proj_out = nn.Conv2d(n3_ch, n3_ch, kernel_size=1, bias=True)
+        self.alpha = nn.Parameter(torch.tensor(self.alpha_init))
+
+    def reset_zero_convs(self) -> None:
+        nn.init.kaiming_normal_(self.proj_out.weight, mode="fan_out", nonlinearity="linear")
+        if self.proj_out.bias is not None:
+            nn.init.zeros_(self.proj_out.bias)
+        self.alpha.data.fill_(self.alpha_init)
+
+    def forward(
+        self, n3_feat: torch.Tensor, p2_feat: torch.Tensor, s2_feat: torch.Tensor
+    ) -> torch.Tensor:
+        hw_n3 = n3_feat.shape[-2:]
+        hw_p2 = (hw_n3[0] * 2, hw_n3[1] * 2)
+        p2_t = p2_feat.to(dtype=n3_feat.dtype)
+        s2_t = s2_feat.to(dtype=n3_feat.dtype)
+        if p2_t.shape[-2:] != hw_p2:
+            p2_t = F.interpolate(p2_t, size=hw_p2, mode="bilinear", align_corners=False)
+        if s2_t.shape[-2:] != hw_p2:
+            s2_t = F.interpolate(s2_t, size=hw_p2, mode="bilinear", align_corners=False)
+
+        fused_p2 = self.p2_proj(p2_t) + self.s2_proj(s2_t)
+        p2_down = self.s2d_reduce(F.pixel_unshuffle(fused_p2, downscale_factor=2))
+        if p2_down.shape[-2:] != hw_n3:
+            p2_down = F.interpolate(p2_down, size=hw_n3, mode="bilinear", align_corners=False)
+
+        fg_gate = torch.sigmoid(self.gate(self.proj_n3(n3_feat) + self.proj_p2d(p2_down)))
+        p2_clean = p2_down * fg_gate
+        return n3_feat + self.alpha.to(dtype=n3_feat.dtype) * self.proj_out(p2_clean)
 
 
 class ZeroControlInjector(nn.Module):
@@ -1254,6 +1334,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         use_edge: bool = True,
         use_bg_gate: bool = True,
         use_boundary: bool = True,
+        use_p2_lateral: bool = True,
+        p2_channels: Optional[int] = None,
         alpha_init: float = 0.01,
     ):
         super().__init__()
@@ -1266,6 +1348,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         self.use_edge = bool(use_edge)
         self.use_bg_gate = bool(use_bg_gate)
         self.use_boundary = bool(use_boundary)
+        self.use_p2_lateral = bool(use_p2_lateral) and (p2_channels is not None)
+        self.p2_channels = int(p2_channels) if p2_channels is not None else None
         self.alpha_init = float(alpha_init)
 
         s2 = max(16, (side_base // 8) * 8)
@@ -1328,6 +1412,18 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         else:
             self.boundary_injectors = None
 
+        if self.use_p2_lateral and self.p2_channels is not None:
+            self.p2_lateral: Optional[P2ToN3LateralInjector] = P2ToN3LateralInjector(
+                p2_ch=self.p2_channels,
+                s2_ch=s2,
+                n3_ch=self.neck_channels[0],
+                mid_ch=max(32, min(64, s2)),
+                gate_dim=32,
+                alpha_init=self.alpha_init,
+            )
+        else:
+            self.p2_lateral = None
+
     def get_config(self) -> Dict[str, Any]:
         return {
             "use_physics_prior": True,
@@ -1336,6 +1432,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
             "use_edge": self.use_edge,
             "use_bg_gate": self.use_bg_gate,
             "use_boundary": self.use_boundary,
+            "use_p2_lateral": self.use_p2_lateral,
             "side_base": self.side_base,
             "alpha_init": self.alpha_init,
         }
@@ -1348,6 +1445,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         if self.boundary_injectors is not None:
             for binj in self.boundary_injectors:
                 binj.reset_zero_convs()
+        if self.p2_lateral is not None:
+            self.p2_lateral.reset_zero_convs()
 
     def _extract_s2(self, x_in: torch.Tensor) -> torch.Tensor:
         if self.illum_prior is not None:
@@ -1378,19 +1477,29 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         return self._apply_input_curve(x_in, s2)
 
     def enhance_and_extract(
-        self, x_in: torch.Tensor
-    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        self, x_in: torch.Tensor, return_s2: bool = False
+    ):
         """
         Single-pass M1+M2 extraction before Backbone:
-          1. Applies Zero-Init 3-step local tone-curve enhancement to `x_in` for Backbone input.
+          1. Applies Pre-Backbone Low-Light Frontend to `x_in` for Backbone input.
           2. Builds the `(s3, s4, s5)` side-pyramid reused at P3/P4/P5 (zero duplicate M1/M2 work).
+          3. Optionally returns `s2` (160x160) for P2->N3 high-resolution lateral fusion.
         """
         s2 = self._extract_s2(x_in)
         x_enh = self._apply_input_curve(x_in, s2)
         s3 = self.side_p3(s2)
         s4 = self.side_p4(s3)
         s5 = self.side_p5(s4)
+        if return_s2:
+            return x_enh, (s3, s4, s5), s2
         return x_enh, (s3, s4, s5)
+
+    def inject_p2_to_n3(
+        self, n3_feat: torch.Tensor, p2_feat: torch.Tensor, s2_feat: torch.Tensor
+    ) -> torch.Tensor:
+        if self.p2_lateral is None:
+            return n3_feat
+        return self.p2_lateral(n3_feat, p2_feat, s2_feat)
 
     def _extract_side_pyramid(self, x_in: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         s2 = self._extract_s2(x_in)
