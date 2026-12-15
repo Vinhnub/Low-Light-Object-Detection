@@ -1,0 +1,637 @@
+{
+  "operating_conf": 0.25,
+  "threshold_sweep": [
+    {
+      "conf_thres": 0.05,
+      "tp": 6039,
+      "fp": 9071,
+      "fn": 1078,
+      "precision": 0.3997,
+      "recall": 0.8485,
+      "f1": 0.5434
+    },
+    {
+      "conf_thres": 0.1,
+      "tp": 5780,
+      "fp": 5476,
+      "fn": 1337,
+      "precision": 0.5135,
+      "recall": 0.8121,
+      "f1": 0.6292
+    },
+    {
+      "conf_thres": 0.15,
+      "tp": 5604,
+      "fp": 3950,
+      "fn": 1513,
+      "precision": 0.5866,
+      "recall": 0.7874,
+      "f1": 0.6723
+    },
+    {
+      "conf_thres": 0.2,
+      "tp": 5431,
+      "fp": 2996,
+      "fn": 1686,
+      "precision": 0.6445,
+      "recall": 0.7631,
+      "f1": 0.6988
+    },
+    {
+      "conf_thres": 0.25,
+      "tp": 5278,
+      "fp": 2370,
+      "fn": 1839,
+      "precision": 0.6901,
+      "recall": 0.7416,
+      "f1": 0.7149
+    },
+    {
+      "conf_thres": 0.3,
+      "tp": 5116,
+      "fp": 1929,
+      "fn": 2001,
+      "precision": 0.7262,
+      "recall": 0.7188,
+      "f1": 0.7225
+    },
+    {
+      "conf_thres": 0.4,
+      "tp": 4839,
+      "fp": 1314,
+      "fn": 2278,
+      "precision": 0.7864,
+      "recall": 0.6799,
+      "f1": 0.7293
+    },
+    {
+      "conf_thres": 0.5,
+      "tp": 4538,
+      "fp": 900,
+      "fn": 2579,
+      "precision": 0.8345,
+      "recall": 0.6376,
+      "f1": 0.7229
+    },
+    {
+      "conf_thres": 0.6,
+      "tp": 4165,
+      "fp": 604,
+      "fn": 2952,
+      "precision": 0.8733,
+      "recall": 0.5852,
+      "f1": 0.7008
+    },
+    {
+      "conf_thres": 0.7,
+      "tp": 3632,
+      "fp": 360,
+      "fn": 3485,
+      "precision": 0.9098,
+      "recall": 0.5103,
+      "f1": 0.6539
+    }
+  ],
+  "fp_breakdown": {
+    "TP": 5278,
+    "Bkg": 949,
+    "Loc": 708,
+    "Dup": 129,
+    "Both": 265,
+    "Cls": 319
+  },
+  "fp_mean_conf": {
+    "TP": 0.7325,
+    "Bkg": 0.4556,
+    "Loc": 0.4714,
+    "Dup": 0.4176,
+    "Both": 0.4842,
+    "Cls": 0.5567
+  },
+  "fp_by_brightness": {
+    "extreme_dark": {
+      "Bkg": 396,
+      "Loc": 280,
+      "Dup": 53,
+      "Cls": 165,
+      "Both": 130
+    },
+    "very_dark": {
+      "Bkg": 357,
+      "Loc": 287,
+      "Both": 93,
+      "Cls": 98,
+      "Dup": 52
+    },
+    "low_light": {
+      "Bkg": 196,
+      "Dup": 24,
+      "Both": 42,
+      "Cls": 56,
+      "Loc": 141
+    }
+  },
+  "fp_by_class": {
+    "Bicycle": {
+      "Loc": 27,
+      "Dup": 10,
+      "Both": 5,
+      "Bkg": 18,
+      "Cls": 13
+    },
+    "Boat": {
+      "Bkg": 103,
+      "Loc": 98,
+      "Cls": 5,
+      "Dup": 15,
+      "Both": 2
+    },
+    "Bottle": {
+      "Bkg": 54,
+      "Both": 9,
+      "Loc": 42,
+      "Dup": 10,
+      "Cls": 5
+    },
+    "Bus": {
+      "Bkg": 12,
+      "Both": 4,
+      "Cls": 9,
+      "Loc": 8,
+      "Dup": 1
+    },
+    "Car": {
+      "Bkg": 96,
+      "Loc": 54,
+      "Both": 25,
+      "Cls": 10,
+      "Dup": 12
+    },
+    "Cat": {
+      "Bkg": 24,
+      "Cls": 135,
+      "Both": 8,
+      "Dup": 13,
+      "Loc": 45
+    },
+    "Chair": {
+      "Loc": 75,
+      "Bkg": 117,
+      "Both": 58,
+      "Cls": 14,
+      "Dup": 18
+    },
+    "Cup": {
+      "Bkg": 90,
+      "Cls": 8,
+      "Loc": 19,
+      "Both": 12,
+      "Dup": 3
+    },
+    "Dog": {
+      "Bkg": 19,
+      "Both": 5,
+      "Cls": 35,
+      "Loc": 16,
+      "Dup": 4
+    },
+    "Motorbike": {
+      "Cls": 44,
+      "Loc": 25,
+      "Dup": 5,
+      "Both": 12,
+      "Bkg": 10
+    },
+    "People": {
+      "Bkg": 298,
+      "Loc": 237,
+      "Both": 60,
+      "Dup": 32,
+      "Cls": 26
+    },
+    "Table": {
+      "Bkg": 108,
+      "Cls": 15,
+      "Both": 65,
+      "Loc": 62,
+      "Dup": 6
+    }
+  },
+  "fn_total": 1839,
+  "fn_by_subtype": {
+    "mislocalized": 484,
+    "completely_invisible": 705,
+    "low_conf_recovered": 438,
+    "misclassified": 212
+  },
+  "fn_by_brightness": {
+    "low_light": 345,
+    "very_dark": 748,
+    "extreme_dark": 746
+  },
+  "fn_by_scale": {
+    "large_ge96": 948,
+    "small_lt32": 162,
+    "medium_32_96": 729
+  },
+  "fn_by_class": {
+    "Car": 225,
+    "Bicycle": 93,
+    "People": 475,
+    "Chair": 197,
+    "Motorbike": 86,
+    "Bus": 24,
+    "Boat": 115,
+    "Cat": 115,
+    "Dog": 155,
+    "Bottle": 140,
+    "Cup": 100,
+    "Table": 114
+  },
+  "fn_by_roi_luminance": {
+    "roi_lt_0.08": {
+      "gt_total": 2412,
+      "fn": 651,
+      "miss_rate": 0.2699
+    },
+    "roi_0.08_0.15": {
+      "gt_total": 2356,
+      "fn": 557,
+      "miss_rate": 0.2364
+    },
+    "roi_0.15_0.25": {
+      "gt_total": 1514,
+      "fn": 393,
+      "miss_rate": 0.2596
+    },
+    "roi_ge_0.25": {
+      "gt_total": 835,
+      "fn": 238,
+      "miss_rate": 0.285
+    }
+  },
+  "confusion_labels": [
+    "Bicycle",
+    "Boat",
+    "Bottle",
+    "Bus",
+    "Car",
+    "Cat",
+    "Chair",
+    "Cup",
+    "Dog",
+    "Motorbike",
+    "People",
+    "Table",
+    "Background"
+  ],
+  "confusion_matrix": [
+    [
+      325,
+      0,
+      3,
+      1,
+      4,
+      0,
+      0,
+      0,
+      1,
+      33,
+      8,
+      0,
+      93
+    ],
+    [
+      0,
+      400,
+      0,
+      0,
+      2,
+      0,
+      0,
+      0,
+      0,
+      0,
+      4,
+      0,
+      115
+    ],
+    [
+      0,
+      0,
+      293,
+      0,
+      0,
+      0,
+      3,
+      15,
+      0,
+      0,
+      6,
+      8,
+      140
+    ],
+    [
+      0,
+      0,
+      0,
+      140,
+      10,
+      1,
+      0,
+      0,
+      0,
+      0,
+      5,
+      0,
+      24
+    ],
+    [
+      0,
+      6,
+      0,
+      10,
+      694,
+      0,
+      1,
+      0,
+      0,
+      10,
+      11,
+      0,
+      225
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      2,
+      310,
+      2,
+      1,
+      30,
+      0,
+      4,
+      0,
+      115
+    ],
+    [
+      1,
+      1,
+      1,
+      0,
+      0,
+      0,
+      412,
+      2,
+      0,
+      0,
+      9,
+      40,
+      197
+    ],
+    [
+      1,
+      0,
+      5,
+      0,
+      0,
+      0,
+      1,
+      256,
+      0,
+      0,
+      1,
+      13,
+      100
+    ],
+    [
+      1,
+      0,
+      1,
+      0,
+      3,
+      140,
+      4,
+      0,
+      335,
+      2,
+      27,
+      0,
+      155
+    ],
+    [
+      11,
+      0,
+      0,
+      1,
+      3,
+      0,
+      1,
+      0,
+      0,
+      156,
+      8,
+      0,
+      86
+    ],
+    [
+      4,
+      0,
+      4,
+      1,
+      11,
+      2,
+      26,
+      2,
+      9,
+      10,
+      1760,
+      19,
+      475
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      34,
+      0,
+      0,
+      1,
+      3,
+      197,
+      114
+    ],
+    [
+      55,
+      216,
+      106,
+      21,
+      162,
+      82,
+      210,
+      112,
+      39,
+      40,
+      567,
+      176,
+      0
+    ]
+  ],
+  "top_class_confusions": [
+    {
+      "gt": "Dog",
+      "pred": "Cat",
+      "count": 140
+    },
+    {
+      "gt": "Chair",
+      "pred": "Table",
+      "count": 40
+    },
+    {
+      "gt": "Table",
+      "pred": "Chair",
+      "count": 34
+    },
+    {
+      "gt": "Bicycle",
+      "pred": "Motorbike",
+      "count": 33
+    },
+    {
+      "gt": "Cat",
+      "pred": "Dog",
+      "count": 30
+    },
+    {
+      "gt": "Dog",
+      "pred": "People",
+      "count": 27
+    },
+    {
+      "gt": "People",
+      "pred": "Chair",
+      "count": 26
+    },
+    {
+      "gt": "People",
+      "pred": "Table",
+      "count": 19
+    },
+    {
+      "gt": "Bottle",
+      "pred": "Cup",
+      "count": 15
+    },
+    {
+      "gt": "Cup",
+      "pred": "Table",
+      "count": 13
+    },
+    {
+      "gt": "Car",
+      "pred": "People",
+      "count": 11
+    },
+    {
+      "gt": "Motorbike",
+      "pred": "Bicycle",
+      "count": 11
+    },
+    {
+      "gt": "People",
+      "pred": "Car",
+      "count": 11
+    },
+    {
+      "gt": "Bus",
+      "pred": "Car",
+      "count": 10
+    },
+    {
+      "gt": "Car",
+      "pred": "Bus",
+      "count": 10
+    }
+  ],
+  "calibration": {
+    "ece_conf_ge_0.05": 0.0322,
+    "bins": [
+      {
+        "bin": "0.0-0.1",
+        "count": 3854,
+        "tp": 259,
+        "accuracy": 0.0672,
+        "mean_conf": 0.0703
+      },
+      {
+        "bin": "0.1-0.2",
+        "count": 2829,
+        "tp": 349,
+        "accuracy": 0.1234,
+        "mean_conf": 0.143
+      },
+      {
+        "bin": "0.2-0.3",
+        "count": 1382,
+        "tp": 315,
+        "accuracy": 0.2279,
+        "mean_conf": 0.2454
+      },
+      {
+        "bin": "0.3-0.4",
+        "count": 892,
+        "tp": 277,
+        "accuracy": 0.3105,
+        "mean_conf": 0.3479
+      },
+      {
+        "bin": "0.4-0.5",
+        "count": 715,
+        "tp": 301,
+        "accuracy": 0.421,
+        "mean_conf": 0.4479
+      },
+      {
+        "bin": "0.5-0.6",
+        "count": 669,
+        "tp": 373,
+        "accuracy": 0.5575,
+        "mean_conf": 0.5499
+      },
+      {
+        "bin": "0.6-0.7",
+        "count": 777,
+        "tp": 533,
+        "accuracy": 0.686,
+        "mean_conf": 0.6501
+      },
+      {
+        "bin": "0.7-0.8",
+        "count": 1258,
+        "tp": 1050,
+        "accuracy": 0.8347,
+        "mean_conf": 0.7549
+      },
+      {
+        "bin": "0.8-0.9",
+        "count": 2074,
+        "tp": 1946,
+        "accuracy": 0.9383,
+        "mean_conf": 0.8509
+      },
+      {
+        "bin": "0.9-1.0",
+        "count": 660,
+        "tp": 636,
+        "accuracy": 0.9636,
+        "mean_conf": 0.9217
+      }
+    ]
+  }
+}

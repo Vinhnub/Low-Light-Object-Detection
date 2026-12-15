@@ -1,0 +1,190 @@
+[
+  {
+    "file": "00_train_config_improved_v2.json",
+    "size_kb": 3.17
+  },
+  {
+    "file": "01_train_metrics_table.md",
+    "size_kb": 2.5
+  },
+  {
+    "file": "01_train_stdout.log",
+    "size_kb": 1269.86
+  },
+  {
+    "file": "02_epoch_losses_all80.csv",
+    "size_kb": 3.86
+  },
+  {
+    "file": "02_epoch_losses_all80.json",
+    "size_kb": 14.41
+  },
+  {
+    "file": "03_snapshot_trajectory_test.csv",
+    "size_kb": 0.94
+  },
+  {
+    "file": "03_snapshot_trajectory_test.json",
+    "size_kb": 69.77
+  },
+  {
+    "file": "04_best_checkpoint_full_diagnostics.json",
+    "size_kb": 10.31
+  },
+  {
+    "file": "05_error_taxonomy_and_confusion.json",
+    "size_kb": 9.0
+  },
+  {
+    "file": "06_weight_bn_activation_health.json",
+    "size_kb": 9.07
+  },
+  {
+    "file": "07_worst_failure_cases.json",
+    "size_kb": 135.79
+  },
+  {
+    "file": "backbone_features/2015_01796/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 2397.54
+  },
+  {
+    "file": "backbone_features/2015_01796/02_stage4_20x20_refinement.png",
+    "size_kb": 1182.19
+  },
+  {
+    "file": "backbone_features/2015_01796/03_backbone_activation_stats.png",
+    "size_kb": 153.54
+  },
+  {
+    "file": "backbone_features/2015_01796/04_backbone_comparison_160_to_20.png",
+    "size_kb": 2218.0
+  },
+  {
+    "file": "backbone_features/2015_02399/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1450.94
+  },
+  {
+    "file": "backbone_features/2015_02399/02_stage4_20x20_refinement.png",
+    "size_kb": 740.59
+  },
+  {
+    "file": "backbone_features/2015_02399/03_backbone_activation_stats.png",
+    "size_kb": 153.89
+  },
+  {
+    "file": "backbone_features/2015_02399/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1350.08
+  },
+  {
+    "file": "backbone_features/2015_06199/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1758.12
+  },
+  {
+    "file": "backbone_features/2015_06199/02_stage4_20x20_refinement.png",
+    "size_kb": 876.53
+  },
+  {
+    "file": "backbone_features/2015_06199/03_backbone_activation_stats.png",
+    "size_kb": 153.23
+  },
+  {
+    "file": "backbone_features/2015_06199/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1641.49
+  },
+  {
+    "file": "backbone_features/2017_07361/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 4763.93
+  },
+  {
+    "file": "backbone_features/2017_07361/02_stage4_20x20_refinement.png",
+    "size_kb": 2531.47
+  },
+  {
+    "file": "backbone_features/2017_07361/03_backbone_activation_stats.png",
+    "size_kb": 153.76
+  },
+  {
+    "file": "backbone_features/2017_07361/04_backbone_comparison_160_to_20.png",
+    "size_kb": 4610.5
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_01796.png",
+    "size_kb": 1430.94
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_01855.png",
+    "size_kb": 979.96
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_02359.png",
+    "size_kb": 1516.0
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_02399.png",
+    "size_kb": 853.93
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_03493.png",
+    "size_kb": 609.28
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_03529.png",
+    "size_kb": 551.72
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_03539.png",
+    "size_kb": 260.6
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_03731.png",
+    "size_kb": 218.85
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2015_06195.png",
+    "size_kb": 1374.18
+  },
+  {
+    "file": "visual_failures/base_matched/v2_on_2017_07361.png",
+    "size_kb": 1013.54
+  },
+  {
+    "file": "visual_failures/darkest_2015_03493.png",
+    "size_kb": 609.28
+  },
+  {
+    "file": "visual_failures/darkest_2015_03529.png",
+    "size_kb": 551.72
+  },
+  {
+    "file": "visual_failures/darkest_2015_03539.png",
+    "size_kb": 260.6
+  },
+  {
+    "file": "visual_failures/darkest_2015_03731.png",
+    "size_kb": 218.85
+  },
+  {
+    "file": "visual_failures/worst_2015_01796.png",
+    "size_kb": 1430.94
+  },
+  {
+    "file": "visual_failures/worst_2015_01855.png",
+    "size_kb": 979.96
+  },
+  {
+    "file": "visual_failures/worst_2015_02327.png",
+    "size_kb": 1444.15
+  },
+  {
+    "file": "visual_failures/worst_2015_02399.png",
+    "size_kb": 853.93
+  },
+  {
+    "file": "visual_failures/worst_2015_06195.png",
+    "size_kb": 1374.18
+  },
+  {
+    "file": "visual_failures/worst_2017_07361.png",
+    "size_kb": 1013.54
+  }
+]
