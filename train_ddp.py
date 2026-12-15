@@ -32,7 +32,7 @@ from data.data import *
 from data.options import option
 from data.scheduler import *
 from data.util import DARKFACE_CLASSES, EXDARK_CLASSES, xywhn2xyxy
-from eval import eval
+from eval import eval, package_best_artifacts
 from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
@@ -407,7 +407,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
 
 
 def checkpoint(epoch: int, lr=None, tag=None):
-    filename = f"epoch_{epoch}.pth" if tag is None else f"{tag}.pth"
+    filename = "last.pth" if tag is None else f"{tag}.pth"
     model_out_path = os.path.join(opt.save_folder, filename)
     if not is_master():
         return model_out_path
@@ -418,16 +418,28 @@ def checkpoint(epoch: int, lr=None, tag=None):
     current_lr = lr if lr is not None else optimizer.param_groups[0]["lr"]
     raw_m = get_model_module(model)
     eval_m = ema.ema if (ema is not None) else raw_m
-    checkpoint_dict = {
-        "epoch": epoch,
-        "model_name": opt.model,
-        "num_classes": len(class_names),
-        "state_dict": eval_m.state_dict(),
-        "model_state_dict": raw_m.state_dict(),
-        "ema_updates": ema.updates if (ema is not None) else 0,
-        "lr": current_lr,
-        "optimizer": optimizer.state_dict(),
-    }
+    p2n3_cfg = getattr(raw_m, "p2n3_cfg", None)
+    if tag is not None:
+        checkpoint_dict = {
+            "epoch": epoch,
+            "model_name": opt.model,
+            "num_classes": len(class_names),
+            "p2n3_cfg": p2n3_cfg,
+            "state_dict": eval_m.state_dict(),
+            "lr": current_lr,
+        }
+    else:
+        checkpoint_dict = {
+            "epoch": epoch,
+            "model_name": opt.model,
+            "num_classes": len(class_names),
+            "p2n3_cfg": p2n3_cfg,
+            "state_dict": eval_m.state_dict(),
+            "model_state_dict": raw_m.state_dict(),
+            "ema_updates": ema.updates if (ema is not None) else 0,
+            "lr": current_lr,
+            "optimizer": optimizer.state_dict(),
+        }
     torch.save(checkpoint_dict, model_out_path)
     print(
         "Checkpoint saved to {} (epoch: {}, lr: {:.8f})".format(
@@ -568,7 +580,8 @@ def load_datasets():
 def build_model(local_rank: int, num_classes: int):
     if is_master():
         print(
-            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})"
+            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
+            f"p2n3_illum={opt.use_p2n3_illum}, p2n3_edge={opt.use_p2n3_edge}, p2n3_alpha={opt.p2n3_alpha_init})"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -581,6 +594,9 @@ def build_model(local_rank: int, num_classes: int):
         use_input_isp=opt.use_input_isp,
         isp_num_curves=opt.isp_num_curves,
         isp_max_ccm_delta=opt.isp_max_ccm_delta,
+        use_p2n3_illum=opt.use_p2n3_illum,
+        use_p2n3_edge=opt.use_p2n3_edge,
+        p2n3_alpha_init=opt.p2n3_alpha_init,
     )
 
     if opt.gpu_mode:
@@ -957,6 +973,10 @@ if __name__ == "__main__":
                 f"ccm_delta={opt.isp_max_ccm_delta}, bn_align_w={opt.bn_align_weight}, "
                 f"layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight}, edge_w={opt.isp_edge_weight})\n"
             )
+            f.write(
+                f"p2n3_physics: illum={opt.use_p2n3_illum} | edge={opt.use_p2n3_edge} | "
+                f"alpha_init={opt.p2n3_alpha_init}\n"
+            )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
                 f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
@@ -1098,11 +1118,9 @@ if __name__ == "__main__":
                 note_list = []
                 if cur_p > best_precision:
                     best_precision = cur_p
-                    checkpoint(epoch, lr=current_lr, tag="best_Precision")
                     note_list.append("Best Precision")
                 if cur_r > best_recall:
                     best_recall = cur_r
-                    checkpoint(epoch, lr=current_lr, tag="best_Recall")
                     note_list.append("Best Recall")
                 if cur_map50 > best_map50:
                     best_map50 = cur_map50
@@ -1186,6 +1204,7 @@ if __name__ == "__main__":
                     f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                     f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
                 )
+        package_best_artifacts(opt.save_folder, [metrics_md_path])
 
     if dist.is_initialized():
         dist.barrier()

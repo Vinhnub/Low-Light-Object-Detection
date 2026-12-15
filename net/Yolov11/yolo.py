@@ -540,7 +540,9 @@ class Classify(nn.Module):
 # ==================================================================================================
 
 def parse_model(
-    d: Dict[str, Any], ch: int = 3
+    d: Dict[str, Any],
+    ch: int = 3,
+    p2n3_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[nn.Sequential, List[int]]:
     """
     Parse an Ultralytics YOLOv11 model.yaml dictionary into a PyTorch nn.Sequential module
@@ -706,10 +708,11 @@ def parse_model(
         else:
             c2 = ch_list[f]
 
+        extra_kw = dict(p2n3_kwargs) if (m is LateralP2N3IGSCGA and p2n3_kwargs) else {}
         m_ = (
-            nn.Sequential(*(m(*args) for _ in range(n)))
+            nn.Sequential(*(m(*args, **extra_kw) for _ in range(n)))
             if n > 1
-            else m(*args)
+            else m(*args, **extra_kw)
         )
         if m is SPPF and len(args) <= 3:
             for block in m_ if n > 1 else [m_]:
@@ -738,8 +741,10 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        raw_img = x
         if hasattr(self, "input_adapter") and self.input_adapter is not None:
             x = self.input_adapter(x)
+        isp_img = x
         edge_map = (
             self.edge_extractor(x)
             if hasattr(self, "edge_extractor") and self.edge_extractor is not None
@@ -755,6 +760,8 @@ class BaseModel(nn.Module):
                 )
             if isinstance(m, EdgeSAB):
                 x = m(x, edge_map=edge_map)
+            elif isinstance(m, LateralP2N3IGSCGA):
+                x = m(x, raw_img=raw_img, isp_img=isp_img)
             else:
                 x = m(x)
             y.append(x if m.i in self.save else None)
@@ -812,6 +819,9 @@ class DetectionModel(BaseModel):
         use_input_isp: bool = True,
         isp_num_curves: int = 3,
         isp_max_ccm_delta: float = 0.15,
+        use_p2n3_illum: bool = False,
+        use_p2n3_edge: bool = False,
+        p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -852,7 +862,21 @@ class DetectionModel(BaseModel):
         if nc and nc != self.yaml["nc"]:
             self.yaml["nc"] = nc
 
-        self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.p2n3_cfg: Dict[str, Any] = {
+            "use_input_isp": bool(use_input_isp),
+            "isp_num_curves": int(isp_num_curves),
+            "isp_max_ccm_delta": float(isp_max_ccm_delta),
+            "use_p2n3_illum": bool(use_p2n3_illum),
+            "use_p2n3_edge": bool(use_p2n3_edge),
+            "p2n3_alpha_init": float(p2n3_alpha_init),
+        }
+        p2n3_kwargs = {
+            "use_illum": bool(use_p2n3_illum),
+            "use_edge": bool(use_p2n3_edge),
+            "prior_alpha_init": float(p2n3_alpha_init),
+            "in_channels": ch,
+        }
+        self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch, p2n3_kwargs=p2n3_kwargs)
         self.input_adapter = (
             AdaptiveISPInputAdapter(
                 in_channels=ch,
@@ -897,6 +921,9 @@ class DetectionModel(BaseModel):
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        for mod in self.model.modules():
+            if isinstance(mod, LateralP2N3IGSCGA):
+                mod.reset_physics_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1117,6 +1144,9 @@ class YOLOv11Neck(nn.Module):
         c3k_override: bool = False,
         num_heads: int = 4,
         p2_channels: Optional[int] = None,
+        use_p2n3_illum: bool = False,
+        use_p2n3_edge: bool = False,
+        p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
         c3, c4, c5 = in_channels
@@ -1137,7 +1167,15 @@ class YOLOv11Neck(nn.Module):
         self.upsample2 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 14
         self.c3k2_p3 = C3k2(c4_fpn + c3, c3_out, n=d(2), c3k=c3k_override)  # Layer 16 (N3/8)
         self.attn_p3 = LateralP2N3IGSCGA(
-            c3_out, p2_ch, num_heads=num_heads, bias=False, reduction=2, gamma_init=0.1
+            c3_out,
+            p2_ch,
+            num_heads=num_heads,
+            bias=False,
+            reduction=2,
+            gamma_init=0.1,
+            use_illum=use_p2n3_illum,
+            use_edge=use_p2n3_edge,
+            prior_alpha_init=p2n3_alpha_init,
         )  # Layer 17 (Lateral P2->N3 IG-SCGA Adapter)
 
         # Bottom-up PAN pathway
@@ -1151,6 +1189,8 @@ class YOLOv11Neck(nn.Module):
         self,
         features: Tuple[torch.Tensor, ...],
         p2: Optional[torch.Tensor] = None,
+        raw_img: Optional[torch.Tensor] = None,
+        isp_img: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         if len(features) == 4:
             p2, p3, p4, p5 = features
@@ -1161,7 +1201,7 @@ class YOLOv11Neck(nn.Module):
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
         if p2 is not None:
-            n3 = self.attn_p3([n3, p2])
+            n3 = self.attn_p3([n3, p2], raw_img=raw_img, isp_img=isp_img)
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
@@ -1188,6 +1228,9 @@ class YOLOv11(nn.Module):
         use_input_isp: bool = True,
         isp_num_curves: int = 3,
         isp_max_ccm_delta: float = 0.15,
+        use_p2n3_illum: bool = False,
+        use_p2n3_edge: bool = False,
+        p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1202,6 +1245,14 @@ class YOLOv11(nn.Module):
         self.variant = variant
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
+        self.p2n3_cfg: Dict[str, Any] = {
+            "use_input_isp": bool(use_input_isp),
+            "isp_num_curves": int(isp_num_curves),
+            "isp_max_ccm_delta": float(isp_max_ccm_delta),
+            "use_p2n3_illum": bool(use_p2n3_illum),
+            "use_p2n3_edge": bool(use_p2n3_edge),
+            "p2n3_alpha_init": float(p2n3_alpha_init),
+        }
 
         self.input_adapter = (
             AdaptiveISPInputAdapter(
@@ -1227,6 +1278,9 @@ class YOLOv11(nn.Module):
             max_channels=max_channels,
             c3k_override=c3k_override,
             p2_channels=self.backbone.p2_channels,
+            use_p2n3_illum=use_p2n3_illum,
+            use_p2n3_edge=use_p2n3_edge,
+            p2n3_alpha_init=p2n3_alpha_init,
         )
         self.head = Detect(
             nc=num_classes,
@@ -1248,6 +1302,9 @@ class YOLOv11(nn.Module):
         self.train()
         self.head.bias_init()
         initialize_weights(self)
+        for mod in self.modules():
+            if isinstance(mod, LateralP2N3IGSCGA):
+                mod.reset_physics_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1260,17 +1317,21 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
+        raw_img = x
         if self.input_adapter is not None:
             x = self.input_adapter(x)
+        isp_img = x
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
-        neck_feats = self.neck((p3, p4, p5), p2=p2)
+        neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
         return (p3, p4, p5), neck_feats
 
     def forward(self, x: torch.Tensor):
+        raw_img = x
         if self.input_adapter is not None:
             x = self.input_adapter(x)
+        isp_img = x
         p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
-        neck_feats = self.neck((p3, p4, p5), p2=p2)
+        neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
         return self.head(neck_feats)
 
     def fuse(self):

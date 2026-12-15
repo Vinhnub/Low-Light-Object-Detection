@@ -233,6 +233,24 @@ def option():
         default=0.15,
         help="Maximum bounded delta on AdaptiveISPInputAdapter 3x3 CCM off-identity entries (default: 0.15)",
     )
+    parser.add_argument(
+        "--use_p2n3_illum",
+        type=_str2bool,
+        default=False,
+        help="Stage 1: Enable Retinex Illumination Prior (L_raw, D_raw, L_isp, R_isp) inside LateralP2N3IGSCGA (default: False)",
+    )
+    parser.add_argument(
+        "--use_p2n3_edge",
+        type=_str2bool,
+        default=False,
+        help="Stage 2: Enable Darkness-Adaptive 2D Haar Edge Prior inside LateralP2N3IGSCGA (default: False)",
+    )
+    parser.add_argument(
+        "--p2n3_alpha_init",
+        type=float,
+        default=0.1,
+        help="Initial learnable residual scale alpha for P2->N3 Illumination/Edge prior injectors (default: 0.1)",
+    )
 
     # 3. Dataset paths & Selection
     parser.add_argument(

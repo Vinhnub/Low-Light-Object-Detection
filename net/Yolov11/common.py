@@ -1112,6 +1112,7 @@ class IGSCGA(nn.Module):
         reduction: int = 2,
         kv_dim: Optional[int] = None,
         gamma_init: float = 0.1,
+        extra_cue_ch: int = 0,
     ):
         super().__init__()
         self.is_new_module = True
@@ -1126,11 +1127,12 @@ class IGSCGA(nn.Module):
         self.inner_dim = inner_dim
         self.num_heads = num_heads
         self.head_dim = inner_dim // num_heads
+        self.extra_cue_ch = int(extra_cue_ch)
 
         self.norm = LayerNorm2d(dim)
         self.kv_norm = LayerNorm2d(kv_in) if kv_dim is not None else None
 
-        gate_in_ch = 6 if kv_dim is not None else 4
+        gate_in_ch = (6 if kv_dim is not None else 4) + self.extra_cue_ch
         self.spatial_gate = nn.Sequential(
             nn.Conv2d(gate_in_ch, 16, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
             nn.GroupNorm(4, 16),
@@ -1187,6 +1189,7 @@ class IGSCGA(nn.Module):
         self,
         x: Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor, ...]],
         y: Optional[torch.Tensor] = None,
+        extra_cues: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if isinstance(x, (list, tuple)):
             if y is None and len(x) >= 2:
@@ -1218,6 +1221,14 @@ class IGSCGA(nn.Module):
             e_y = torch.sqrt((yf ** 2).mean(dim=1, keepdim=True) + 1e-6)
             c_y = torch.abs(e_y - F.avg_pool2d(F.pad(e_y, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1))
             cue_list.extend([e_y, c_y])
+        if self.extra_cue_ch > 0:
+            if extra_cues is not None:
+                ec = extra_cues.float()
+                if ec.shape[-2:] != (h, w):
+                    ec = F.interpolate(ec, size=(h, w), mode="bilinear", align_corners=False)
+                cue_list.append(ec)
+            else:
+                cue_list.append(torch.zeros((b, self.extra_cue_ch, h, w), device=x.device, dtype=torch.float32))
 
         raw_cues = torch.cat(cue_list, dim=1)
         c_mean = raw_cues.mean(dim=(2, 3), keepdim=True)
@@ -1260,10 +1271,15 @@ class IGSCGA(nn.Module):
 
 class LateralP2N3IGSCGA(nn.Module):
     """
-    Neck-side Lateral P2 -> N3 Residual IG-SCGA Cross-Attention Adapter.
-    Losslessly downsamples high-res P2 (160x160) via Space-to-Depth (PixelUnshuffle)
-    into N3 resolution (80x80) and refines N3 via semantic+high-res spatial-channel
-    gated Pearson cross-attention (`gamma_init=0.1`) without touching COCO backbone BN.
+    Neck-side Lateral P2 -> N3 Residual IG-SCGA Cross-Attention Adapter with optional
+    Physics-Guided Illumination (`use_illum`) and Darkness-Adaptive 2D Haar Edge (`use_edge`) Priors.
+    - When `use_illum=False, use_edge=False`: 100% identical to base LateralP2N3IGSCGA.
+    - Stage 1 (`use_illum=True`): Extracts Retinex Illumination/Reflectance/Darkness [L_raw, D_raw,
+      L_isp, R_isp] from input images to guide BOTH IGSCGA's spatial noise gate AND illumination-
+      adaptive affine Scale+Shift modulation on P2 features at N3 (80x80).
+    - Stage 2 (`use_edge=True`): Extracts Darkness-Adaptive 2D Haar Wavelet noise-gated edges
+      (soft-thresholded by tau(D_raw) at 160x160) to inject sharp directional edge cues into
+      IGSCGA's spatial gate AND high-frequency edge detail into P2 features at N3 (80x80).
     """
 
     def __init__(
@@ -1274,14 +1290,110 @@ class LateralP2N3IGSCGA(nn.Module):
         bias: bool = False,
         reduction: int = 2,
         gamma_init: float = 0.1,
+        use_illum: bool = False,
+        use_edge: bool = False,
+        prior_alpha_init: float = 0.1,
+        in_channels: int = 3,
     ):
         super().__init__()
         self.is_new_module = True
+        self.use_illum = bool(use_illum)
+        self.use_edge = bool(use_edge)
+        self.prior_alpha_init = float(prior_alpha_init)
+        self.in_channels = int(in_channels)
+
+        extra_cue_ch = (3 if self.use_illum else 0) + (3 if self.use_edge else 0)
         self.p2_down = nn.Sequential(
             nn.Conv2d(c_p2 * 4, c_n3, kernel_size=1, bias=False),
             LayerNorm2d(c_n3),
             nn.SiLU(inplace=True),
         )
+
+        # Stage 1: Retinex Illumination Prior (H/2 -> H/4 -> H/8=80x80)
+        if self.use_illum:
+            illum_ch = 32
+            self.illum_encoder = nn.Sequential(
+                nn.Conv2d(
+                    self.in_channels + 2,
+                    illum_ch,
+                    kernel_size=3,
+                    stride=2,
+                    padding=1,
+                    padding_mode="replicate",
+                    bias=False,
+                ),
+                nn.GroupNorm(8, illum_ch),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(
+                    illum_ch,
+                    illum_ch,
+                    kernel_size=3,
+                    stride=2,
+                    padding=1,
+                    groups=illum_ch,
+                    padding_mode="replicate",
+                    bias=False,
+                ),
+                nn.Conv2d(illum_ch, illum_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(8, illum_ch),
+                nn.SiLU(inplace=True),
+            )
+            self.illum_scale = nn.Conv2d(illum_ch, c_n3, kernel_size=1, bias=True)
+            self.illum_shift = nn.Conv2d(illum_ch, c_n3, kernel_size=1, bias=True)
+            self.alpha_illum_s = nn.Parameter(torch.tensor(self.prior_alpha_init))
+            self.alpha_illum_b = nn.Parameter(torch.tensor(self.prior_alpha_init))
+        else:
+            self.illum_encoder = None
+            self.illum_scale = None
+            self.illum_shift = None
+            self.alpha_illum_s = None
+            self.alpha_illum_b = None
+
+        # Stage 2: Darkness-Adaptive 2D Haar Wavelet Edge Prior (H/2 -> 160x160 -> 80x80)
+        if self.use_edge:
+            edge_ch = 32
+            base_kernels = torch.tensor(
+                [
+                    [[0.5, 0.5], [0.5, 0.5]],
+                    [[0.5, -0.5], [0.5, -0.5]],
+                    [[0.5, 0.5], [-0.5, -0.5]],
+                    [[0.5, -0.5], [-0.5, 0.5]],
+                ],
+                dtype=torch.float32,
+            )
+            haar_bank = (
+                base_kernels.unsqueeze(0)
+                .repeat(self.in_channels, 1, 1, 1)
+                .reshape(4 * self.in_channels, 1, 2, 2)
+            )
+            self.register_buffer("haar_weight", haar_bank)
+            self.haar_thresh_conv = nn.Conv2d(1, 3 * self.in_channels, kernel_size=1, bias=True)
+            self.edge_encoder = nn.Sequential(
+                nn.Conv2d(4 * self.in_channels, edge_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(8, edge_ch),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(
+                    edge_ch,
+                    edge_ch,
+                    kernel_size=3,
+                    stride=2,
+                    padding=1,
+                    groups=edge_ch,
+                    padding_mode="replicate",
+                    bias=False,
+                ),
+                nn.Conv2d(edge_ch, edge_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(8, edge_ch),
+                nn.SiLU(inplace=True),
+            )
+            self.edge_proj = nn.Conv2d(edge_ch, c_n3, kernel_size=1, bias=True)
+            self.alpha_edge = nn.Parameter(torch.tensor(self.prior_alpha_init))
+        else:
+            self.haar_thresh_conv = None
+            self.edge_encoder = None
+            self.edge_proj = None
+            self.alpha_edge = None
+
         self.igscga = IGSCGA(
             dim=c_n3,
             num_heads=num_heads,
@@ -1289,12 +1401,123 @@ class LateralP2N3IGSCGA(nn.Module):
             reduction=reduction,
             kv_dim=c_n3,
             gamma_init=gamma_init,
+            extra_cue_ch=extra_cue_ch,
         )
+        self.reset_physics_priors()
+
+    def reset_physics_priors(self) -> None:
+        """Restore clean Kaiming/alpha init for physics priors after global `initialize_weights`."""
+        if self.use_illum:
+            for head in (self.illum_scale, self.illum_shift):
+                if head is not None:
+                    nn.init.kaiming_normal_(head.weight, mode="fan_out", nonlinearity="linear")
+                    if head.bias is not None:
+                        nn.init.zeros_(head.bias)
+            if self.alpha_illum_s is not None:
+                self.alpha_illum_s.data.fill_(self.prior_alpha_init)
+            if self.alpha_illum_b is not None:
+                self.alpha_illum_b.data.fill_(self.prior_alpha_init)
+        if self.use_edge:
+            if self.haar_thresh_conv is not None:
+                nn.init.constant_(self.haar_thresh_conv.weight, 0.15)
+                nn.init.constant_(self.haar_thresh_conv.bias, -2.5)
+            if self.edge_proj is not None:
+                nn.init.kaiming_normal_(self.edge_proj.weight, mode="fan_out", nonlinearity="linear")
+                if self.edge_proj.bias is not None:
+                    nn.init.zeros_(self.edge_proj.bias)
+            if self.alpha_edge is not None:
+                self.alpha_edge.data.fill_(self.prior_alpha_init)
+
+    def _compute_physics_priors(
+        self,
+        raw_img: Optional[torch.Tensor],
+        isp_img: Optional[torch.Tensor],
+        target_hw: Tuple[int, int],
+        feat_dtype: torch.dtype,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Compute illumination features, edge features, and spatial gate extra cues at `target_hw`."""
+        if not (self.use_illum or self.use_edge):
+            return None, None, None
+        img_isp = isp_img if isp_img is not None else raw_img
+        img_raw = raw_img if raw_img is not None else img_isp
+        if img_isp is None or img_raw is None:
+            return None, None, None
+
+        # Compute physical Retinex illumination & darkness in FP32 for AMP stability
+        with torch.amp.autocast(device_type=img_isp.device.type, enabled=False):
+            raw_half = F.avg_pool2d(img_raw.float().clamp(0.0, 1.0), kernel_size=2, stride=2)
+            isp_half = F.avg_pool2d(img_isp.float().clamp(0.0, 1.0), kernel_size=2, stride=2)
+            v_raw = raw_half.amax(dim=1, keepdim=True)
+            l_raw = F.avg_pool2d(F.pad(v_raw, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
+            d_raw = (1.0 - l_raw).clamp(0.0, 1.0)
+
+            v_isp = isp_half.amax(dim=1, keepdim=True)
+            l_isp = F.avg_pool2d(F.pad(v_isp, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
+            r_isp = torch.tanh(0.5 * (torch.log(isp_half + 1e-2) - torch.log(l_isp + 1e-2)))
+
+        extra_cue_parts: List[torch.Tensor] = []
+        f_illum: Optional[torch.Tensor] = None
+        f_edge: Optional[torch.Tensor] = None
+
+        if self.use_illum and self.illum_encoder is not None:
+            illum_in = torch.cat((r_isp, l_isp, d_raw), dim=1).to(dtype=feat_dtype)
+            f_illum = self.illum_encoder(illum_in)
+            if f_illum.shape[-2:] != target_hw:
+                f_illum = F.interpolate(f_illum, size=target_hw, mode="bilinear", align_corners=False)
+            illum_cues = F.interpolate(
+                torch.cat((l_raw, d_raw, l_isp), dim=1),
+                size=target_hw,
+                mode="bilinear",
+                align_corners=False,
+            )
+            extra_cue_parts.append(illum_cues)
+
+        if self.use_edge and self.edge_encoder is not None and self.haar_thresh_conv is not None:
+            sig = (r_isp if self.use_illum else isp_half).to(dtype=feat_dtype)
+            h, w = sig.shape[-2], sig.shape[-1]
+            h2, w2 = (h // 2) * 2, (w // 2) * 2
+            d_half = d_raw
+            if h2 != h or w2 != w:
+                sig = sig[..., :h2, :w2]
+                d_half = d_half[..., :h2, :w2]
+            subbands = F.conv2d(
+                sig,
+                self.haar_weight.to(dtype=feat_dtype),
+                stride=2,
+                groups=self.in_channels,
+            ).view(sig.shape[0], self.in_channels, 4, h2 // 2, w2 // 2)
+            ll = subbands[:, :, 0]
+            high = subbands[:, :, 1:].reshape(sig.shape[0], 3 * self.in_channels, h2 // 2, w2 // 2)
+
+            d_p2 = F.avg_pool2d(d_half.to(dtype=feat_dtype), kernel_size=2, stride=2)
+            tau = 0.25 * F.softplus(self.haar_thresh_conv(d_p2))
+            high_clean = torch.sign(high) * F.relu(high.abs() - tau)
+            f_edge = self.edge_encoder(torch.cat((ll, high_clean), dim=1))
+            if f_edge.shape[-2:] != target_hw:
+                f_edge = F.interpolate(f_edge, size=target_hw, mode="bilinear", align_corners=False)
+
+            # Explicit directional physical edge cues (H, V, Mag) at target_hw for IGSCGA spatial_gate
+            hc_fp32 = high_clean.float().view(sig.shape[0], self.in_channels, 3, h2 // 2, w2 // 2)
+            e_h = hc_fp32[:, :, 0].abs().mean(dim=1, keepdim=True)
+            e_v = hc_fp32[:, :, 1].abs().mean(dim=1, keepdim=True)
+            e_mag = hc_fp32.abs().mean(dim=(1, 2), keepdim=False).unsqueeze(1)
+            edge_cues = F.interpolate(
+                torch.cat((e_h, e_v, e_mag), dim=1),
+                size=target_hw,
+                mode="bilinear",
+                align_corners=False,
+            )
+            extra_cue_parts.append(edge_cues)
+
+        extra_cues = torch.cat(extra_cue_parts, dim=1) if extra_cue_parts else None
+        return f_illum, f_edge, extra_cues
 
     def forward(
         self,
         x: Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor, ...]],
         p2: Optional[torch.Tensor] = None,
+        raw_img: Optional[torch.Tensor] = None,
+        isp_img: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if isinstance(x, (list, tuple)):
             n3, p2_feat = x[0], x[1]
@@ -1319,7 +1542,24 @@ class LateralP2N3IGSCGA(nn.Module):
             p2_proj = F.interpolate(
                 p2_proj, size=n3.shape[-2:], mode="bilinear", align_corners=False
             )
-        return self.igscga(n3, p2_proj)
+
+        extra_cues: Optional[torch.Tensor] = None
+        if self.use_illum or self.use_edge:
+            f_illum, f_edge, extra_cues = self._compute_physics_priors(
+                raw_img=raw_img,
+                isp_img=isp_img,
+                target_hw=n3.shape[-2:],
+                feat_dtype=p2_proj.dtype,
+            )
+            if f_illum is not None and self.illum_scale is not None and self.illum_shift is not None:
+                a_s = self.alpha_illum_s.to(dtype=p2_proj.dtype)
+                a_b = self.alpha_illum_b.to(dtype=p2_proj.dtype)
+                p2_proj = p2_proj * (1.0 + a_s * torch.tanh(self.illum_scale(f_illum))) + a_b * self.illum_shift(f_illum)
+            if f_edge is not None and self.edge_proj is not None:
+                a_e = self.alpha_edge.to(dtype=p2_proj.dtype)
+                p2_proj = p2_proj + a_e * self.edge_proj(f_edge)
+
+        return self.igscga(n3, p2_proj, extra_cues=extra_cues)
 
 
 class AdaptiveISPInputAdapter(nn.Module):

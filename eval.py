@@ -14,7 +14,9 @@ side-by-side Ground Truth vs Output comparison images.
 import argparse
 import json
 import os
+import shutil
 import time
+import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -107,12 +109,16 @@ def build_eval_model(
     num_classes = num_classes or 12
 
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
+    extra_kwargs = {}
+    if isinstance(ckpt_meta, dict) and isinstance(ckpt_meta.get("p2n3_cfg"), dict):
+        extra_kwargs.update(ckpt_meta["p2n3_cfg"])
     model = build_yolo_model(
         model_name=model_name,
         num_classes=num_classes,
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        **extra_kwargs,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)
@@ -129,6 +135,49 @@ def _ensure_parent_dir(file_path: str) -> None:
     parent = os.path.dirname(file_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
+
+
+def package_best_artifacts(
+    save_folder: str,
+    metrics_paths: Optional[List[str]] = None,
+    keep_tags: Tuple[str, ...] = ("best_mAP50.pth", "best_mAP75.pth", "best_mAP50_95.pth"),
+) -> Optional[str]:
+    """
+    Bundle best mAP checkpoints + metrics.md into `<save_folder>/<folder>_best.zip`
+    and remove rolling `last.pth` to keep Kaggle storage compact.
+    """
+    if not save_folder or not os.path.isdir(save_folder):
+        return None
+    folder_name = os.path.basename(os.path.normpath(save_folder)) or "weights"
+    zip_path = os.path.join(save_folder, f"{folder_name}_best.zip")
+    files_to_zip: List[Tuple[str, str]] = []
+    for fname in keep_tags:
+        fpath = os.path.join(save_folder, fname)
+        if os.path.exists(fpath):
+            files_to_zip.append((fpath, fname))
+    if metrics_paths:
+        for mp in metrics_paths:
+            if mp and os.path.exists(mp):
+                dst_m = os.path.join(save_folder, "metrics.md")
+                if os.path.abspath(mp) != os.path.abspath(dst_m):
+                    shutil.copy2(mp, dst_m)
+                files_to_zip.append((dst_m, "metrics.md"))
+                break
+    if not files_to_zip:
+        return None
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src, arc in files_to_zip:
+            zf.write(src, arcname=arc)
+    for junk in ("last.pth", "best_fitness.pth"):
+        jpath = os.path.join(save_folder, junk)
+        if os.path.exists(jpath):
+            try:
+                os.remove(jpath)
+            except OSError:
+                pass
+    size_mb = os.path.getsize(zip_path) / (1024.0 * 1024.0)
+    print(f"===> Packaged best artifacts ({len(files_to_zip)} files, {size_mb:.1f} MB) -> {zip_path}")
+    return zip_path
 
 
 def _draw_boxes(

@@ -118,6 +118,9 @@ def build_yolo_model(
     use_input_isp: Optional[bool] = None,
     isp_num_curves: Optional[int] = None,
     isp_max_ccm_delta: Optional[float] = None,
+    use_p2n3_illum: Optional[bool] = None,
+    use_p2n3_edge: Optional[bool] = None,
+    p2n3_alpha_init: Optional[float] = None,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
@@ -139,6 +142,12 @@ def build_yolo_model(
                 kwargs["isp_num_curves"] = isp_num_curves
             if isp_max_ccm_delta is not None:
                 kwargs["isp_max_ccm_delta"] = isp_max_ccm_delta
+            if use_p2n3_illum is not None:
+                kwargs["use_p2n3_illum"] = use_p2n3_illum
+            if use_p2n3_edge is not None:
+                kwargs["use_p2n3_edge"] = use_p2n3_edge
+            if p2n3_alpha_init is not None:
+                kwargs["p2n3_alpha_init"] = p2n3_alpha_init
             return Yolov11.DetectionModel(**kwargs)
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
@@ -158,6 +167,12 @@ def build_yolo_model(
             kwargs["isp_num_curves"] = isp_num_curves
         if isp_max_ccm_delta is not None:
             kwargs["isp_max_ccm_delta"] = isp_max_ccm_delta
+        if use_p2n3_illum is not None:
+            kwargs["use_p2n3_illum"] = use_p2n3_illum
+        if use_p2n3_edge is not None:
+            kwargs["use_p2n3_edge"] = use_p2n3_edge
+        if p2n3_alpha_init is not None:
+            kwargs["p2n3_alpha_init"] = p2n3_alpha_init
     return builder(**kwargs)
 
 
