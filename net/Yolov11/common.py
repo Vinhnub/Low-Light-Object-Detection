@@ -836,45 +836,45 @@ class C3TR(C3):
 
 class AdaptiveDualRangeYCbCrStem(nn.Module):
     """
-    Zero-initialized FP32 Dual-Range YCbCr Illumination & Chroma Stem Adapter.
-    Simultaneously boosts deep shadows (log compression weighted by (1 - L_loc)^2)
-    and suppresses HDR glare/neon highlights (Reinhard tone compression weighted by L_loc^2)
-    while preserving BT.601 chroma cues for low-light semantic disambiguation.
+    Zero-initialized FP32 Dual-Range YCbCr Illumination & Chroma Stem Adapter (Fast V2).
+    Computes BT.601 Y/Cb/Cr and dual-range (deep shadow log boost + Reinhard glare suppression)
+    cues at 1/4 spatial resolution for high throughput (>=55 FPS), predicting per-channel affine
+    gain + bias at exact zero-init residual identity.
     """
 
-    def __init__(self, hidden_ch: int = 16):
+    def __init__(self, hidden_ch: int = 12):
         super().__init__()
         self.is_new_module = True
-        # Learnable tone-curve slope parameters (softplus -> strictly positive)
-        # softplus(8.0) ≈ 8.0, softplus(0.2) ≈ 0.80 -> initialized cleanly
         self.raw_k_dark = nn.Parameter(torch.tensor(8.0))
         self.raw_k_glare = nn.Parameter(torch.tensor(-0.18))
-        ng = math.gcd(hidden_ch, 4) or 1
 
         self.body = nn.Sequential(
-            nn.Conv2d(5, 5, kernel_size=3, stride=1, padding=1, groups=5, bias=False),
-            nn.Conv2d(5, hidden_ch, kernel_size=1, bias=False),
-            nn.GroupNorm(ng, hidden_ch),
+            nn.Conv2d(5, hidden_ch, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(hidden_ch),
             nn.SiLU(inplace=True),
             nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, stride=1, padding=1, groups=hidden_ch, bias=False),
-            nn.GroupNorm(ng, hidden_ch),
+            nn.BatchNorm2d(hidden_ch),
             nn.SiLU(inplace=True),
         )
-        self.proj = nn.Conv2d(hidden_ch, 3, kernel_size=1, bias=True)
+        self.proj = nn.Conv2d(hidden_ch, 6, kernel_size=1, bias=True)
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         with torch.amp.autocast("cuda", enabled=False):
             xf = x.float()
+            h_in, w_in = xf.shape[-2:]
             r, g, b = xf[:, 0:1], xf[:, 1:2], xf[:, 2:3]
-            # BT.601 luminance & centered chrominance
             y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0)
             cb = -0.168736 * r - 0.331264 * g + 0.5 * b
             cr = 0.5 * r - 0.418688 * g - 0.081312 * b
 
-            l_loc = 0.5 * F.avg_pool2d(y, kernel_size=15, stride=1, padding=7) + 0.5 * F.avg_pool2d(
-                y, kernel_size=31, stride=1, padding=15
+            ycc = torch.cat([y, cb, cr], dim=1)
+            ycc4 = F.avg_pool2d(ycc, kernel_size=4, stride=4, ceil_mode=True)
+            y4, cb4, cr4 = ycc4[:, 0:1], ycc4[:, 1:2], ycc4[:, 2:3]
+
+            l_loc = 0.5 * F.avg_pool2d(y4, kernel_size=5, stride=1, padding=2) + 0.5 * F.avg_pool2d(
+                y4, kernel_size=9, stride=1, padding=4
             )
             k_dark = F.softplus(self.raw_k_dark) + 1.0
             k_glare = F.softplus(self.raw_k_glare) + 0.05
@@ -882,39 +882,45 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
             w_dark = (1.0 - l_loc).clamp(0.0, 1.0).pow(2)
             w_glare = l_loc.clamp(0.0, 1.0).pow(2)
 
-            y_dark = (torch.log1p(k_dark * y) / torch.log1p(k_dark)) * w_dark
-            y_glare = (y / (y + k_glare + 1e-4) * (1.0 + k_glare)) * w_glare
-            y_struct = torch.tanh((y - l_loc) / (l_loc + 0.08))
+            y_dark = (torch.log1p(k_dark * y4) / torch.log1p(k_dark)) * w_dark
+            y_glare = (y4 / (y4 + k_glare + 1e-4) * (1.0 + k_glare)) * w_glare
+            y_struct = torch.tanh((y4 - l_loc) / (l_loc + 0.08))
 
-            feat_in = torch.cat([y_dark, y_glare, y_struct, cb, cr], dim=1)
+            feat_in = torch.cat([y_dark, y_glare, y_struct, cb4, cr4], dim=1)
             delta = self.proj(self.body(feat_in))
-            out = (xf + 0.5 * torch.tanh(delta)).clamp(0.0, 1.0)
+            if delta.shape[-2:] != (h_in, w_in):
+                delta = F.interpolate(delta, size=(h_in, w_in), mode="bilinear", align_corners=False)
+
+            gain = 1.0 + 0.6 * torch.tanh(delta[:, :3])
+            bias = 0.25 * torch.tanh(delta[:, 3:6])
+            out = (xf * gain + bias).clamp(0.0, 1.0)
         return out.to(x.dtype)
 
 
 class LosslessP2ToP3EdgeBridge(nn.Module):
     """
-    Zero-initialized Lossless Space-to-Depth (SPD) + High-Pass Edge bridge from Backbone P2 (160x160)
-    to Neck N3 (80x80), recovering small-object (<32px) and medium-object structural detail.
+    Zero-initialized Fast Lossless Space-to-Depth (SPD) + High-Pass Edge bridge from Backbone P2 (160x160)
+    to Neck N3 (80x80), using pre-reduction (`c_p2 -> c_p2 // 4`) + BatchNorm for low latency.
     """
 
     def __init__(self, c_p2: int, c_n3: int):
         super().__init__()
         self.is_new_module = True
-        in_ch = c_p2 * 5
-        ng = math.gcd(c_n3, 8) or 1
+        mid_p2 = max(16, c_p2 // 4)
+        in_ch = mid_p2 * 5
 
-        self.fuse = nn.Sequential(
-            nn.Conv2d(in_ch, c_n3, kernel_size=1, bias=False),
-            nn.GroupNorm(ng, c_n3),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(c_n3, c_n3, kernel_size=3, stride=1, padding=1, groups=c_n3, bias=False),
-            nn.GroupNorm(ng, c_n3),
+        self.pre_reduce = nn.Sequential(
+            nn.Conv2d(c_p2, mid_p2, kernel_size=1, bias=False),
+            nn.BatchNorm2d(mid_p2),
             nn.SiLU(inplace=True),
         )
-        self.spatial_gate = nn.Sequential(
-            nn.Conv2d(2, 1, kernel_size=3, stride=1, padding=1, bias=True),
-            nn.Sigmoid(),
+        self.fuse = nn.Sequential(
+            nn.Conv2d(in_ch, c_n3, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c_n3),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(c_n3, c_n3, kernel_size=3, stride=1, padding=1, groups=c_n3, bias=False),
+            nn.BatchNorm2d(c_n3),
+            nn.SiLU(inplace=True),
         )
         self.proj = nn.Conv2d(c_n3, c_n3, kernel_size=1, bias=True)
         nn.init.zeros_(self.proj.weight)
@@ -922,7 +928,7 @@ class LosslessP2ToP3EdgeBridge(nn.Module):
 
     def forward(self, feat_n3: torch.Tensor, feat_p2: torch.Tensor) -> torch.Tensor:
         th, tw = feat_n3.shape[-2:]
-        p2 = feat_p2
+        p2 = self.pre_reduce(feat_p2)
         h2, w2 = p2.shape[-2:]
         if h2 % 2 != 0 or w2 % 2 != 0:
             p2 = F.pad(p2, (0, w2 % 2, 0, h2 % 2), mode="replicate")
@@ -942,15 +948,13 @@ class LosslessP2ToP3EdgeBridge(nn.Module):
             edge_hp = F.interpolate(edge_hp, size=(th, tw), mode="bilinear", align_corners=False)
 
         x = self.fuse(torch.cat([spd, edge_hp], dim=1))
-        sp_stats = torch.cat([x.mean(dim=1, keepdim=True), x.amax(dim=1, keepdim=True)], dim=1)
-        x = x * self.spatial_gate(sp_stats)
         return feat_n3 + self.proj(x)
 
 
 class DarkContrastGate(nn.Module):
     """
-    Zero-initialized Dual Channel (Mean+Std) & Local-Contrast Spatial Gate for Neck P3/P4/P5,
-    boosting foreground-vs-background feature separation in dark & glare-cluttered scenes.
+    Zero-initialized Lightweight SE + Local-Contrast Spatial Gate for Neck P3/P4/P5,
+    boosting foreground-vs-background feature separation with minimal latency overhead.
     """
 
     def __init__(self, channels: int):
@@ -958,25 +962,19 @@ class DarkContrastGate(nn.Module):
         self.is_new_module = True
         mid = max(16, channels // 8)
         self.ch_mlp = nn.Sequential(
-            nn.Conv2d(channels * 2, mid, kernel_size=1, bias=True),
+            nn.Conv2d(channels, mid, kernel_size=1, bias=True),
             nn.SiLU(inplace=True),
             nn.Conv2d(mid, channels, kernel_size=1, bias=True),
             nn.Sigmoid(),
         )
         self.sp_conv = nn.Sequential(
-            nn.Conv2d(3, 1, kernel_size=3, stride=1, padding=1, bias=True),
+            nn.Conv2d(1, 1, kernel_size=3, stride=1, padding=1, bias=True),
             nn.Sigmoid(),
         )
         self.res_gamma = nn.Parameter(torch.zeros(1, channels, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mu = x.mean(dim=(2, 3), keepdim=True)
-        sd = x.var(dim=(2, 3), unbiased=False, keepdim=True).add(1e-5).sqrt()
-        ca = self.ch_mlp(torch.cat([mu, sd], dim=1))
-
+        ca = self.ch_mlp(x.mean(dim=(2, 3), keepdim=True))
         dev = (x - F.avg_pool2d(x, kernel_size=3, stride=1, padding=1)).abs().mean(dim=1, keepdim=True)
-        sp_in = torch.cat([dev, x.mean(dim=1, keepdim=True), x.amax(dim=1, keepdim=True)], dim=1)
-        sa = self.sp_conv(sp_in)
-
-        enhanced = x * ca * sa
-        return x + self.res_gamma * (enhanced - x)
+        sa = self.sp_conv(dev)
+        return x + self.res_gamma * (x * ca * sa - x)

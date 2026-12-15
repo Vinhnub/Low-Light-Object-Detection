@@ -859,7 +859,7 @@ class DetectionModel(BaseModel):
             c_n3 = int(m.cv2[0][0].conv.in_channels)
             c_n4 = int(m.cv2[1][0].conv.in_channels)
             c_n5 = int(m.cv2[2][0].conv.in_channels)
-            self.llod_stem_adapter = AdaptiveDualRangeYCbCrStem(hidden_ch=16)
+            self.llod_stem_adapter = AdaptiveDualRangeYCbCrStem(hidden_ch=12)
             self.llod_p2_bridge = LosslessP2ToP3EdgeBridge(c_p2=c_p2, c_n3=c_n3)
             self.llod_contrast_gates = nn.ModuleDict(
                 {
