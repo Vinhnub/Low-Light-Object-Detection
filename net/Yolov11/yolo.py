@@ -733,9 +733,10 @@ class BaseModel(nn.Module):
         side_pyramid: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         s2_feat: Optional[torch.Tensor] = None
         p2_feat: Optional[torch.Tensor] = None
-        side_cleans: Optional[List[torch.Tensor]] = None
+        side_cleans: Optional[List[Optional[torch.Tensor]]] = None
         if adapter is not None:
             x, side_pyramid, s2_feat = adapter.enhance_and_extract(x_in, return_s2=True)
+            side_cleans = [None, None, None]
 
         y = []
         for m in self.model:
@@ -745,35 +746,39 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
-            if adapter is not None and isinstance(m, Detect) and side_cleans is not None:
-                box_feats = adapter.inject_box_boundary(x, side_cleans)
+            if (
+                adapter is not None
+                and isinstance(m, Detect)
+                and side_cleans is not None
+                and all(s is not None for s in side_cleans)
+            ):
+                box_feats = adapter.inject_box_boundary(x, side_cleans)  # type: ignore[arg-type]
                 x = m(x, box_feats=box_feats)
             else:
                 x = m(x)
+
+            # Interleaved In-Backbone Cascade Adaptation (P2 -> P3 -> P4 -> P5):
+            # Recalibrates each stage BEFORE the next frozen COCO stage runs!
+            if adapter is not None and side_pyramid is not None:
+                if m.i == tap_p2 and s2_feat is not None:
+                    x = adapter.inject_p2_backbone(x, s2_feat, side_pyramid[2])
+                    p2_feat = x
+                elif m.i == tap_p3 and side_cleans is not None:
+                    x, side_cleans[0] = adapter.inject_backbone_stage(
+                        0, x, side_pyramid[0], side_pyramid[2]
+                    )
+                elif m.i == tap_p4 and side_cleans is not None:
+                    x, side_cleans[1] = adapter.inject_backbone_stage(
+                        1, x, side_pyramid[1], side_pyramid[2]
+                    )
+                elif m.i == tap_p5 and side_cleans is not None:
+                    x, side_cleans[2] = adapter.inject_backbone_stage(
+                        2, x, side_pyramid[2], side_pyramid[2]
+                    )
+                elif m.i == tap_n3 and p2_feat is not None and s2_feat is not None:
+                    x = adapter.inject_p2_to_n3(x, p2_feat, s2_feat)
+
             y.append(x if m.i in self.save else None)
-
-            if adapter is not None and m.i == tap_p2:
-                p2_feat = x
-
-            if adapter is not None and m.i == tap_p5:
-                (p3_inj, p4_inj, p5_inj), side_cleans = adapter.inject_backbone(
-                    x_in, y[tap_p3], y[tap_p4], x, side_pyramid=side_pyramid
-                )
-                y[tap_p3] = p3_inj
-                y[tap_p4] = p4_inj
-                x = p5_inj
-                if m.i in self.save:
-                    y[tap_p5] = p5_inj
-
-            if (
-                adapter is not None
-                and m.i == tap_n3
-                and p2_feat is not None
-                and s2_feat is not None
-            ):
-                x = adapter.inject_p2_to_n3(x, p2_feat, s2_feat)
-                if m.i in self.save:
-                    y[tap_n3] = x
         return x
 
     def fuse(self):
@@ -1164,10 +1169,22 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, return_p2: bool = False
+        self,
+        x: torch.Tensor,
+        return_p2: bool = False,
+        stage_adapter: Optional[ParallelPhysicsPriorAdapter] = None,
+        s2_feat: Optional[torch.Tensor] = None,
+        side_pyramid: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ):
         x = self.stem(x)      # P1/2
         p2 = self.stage1(x)   # P2/4
+        if stage_adapter is not None and s2_feat is not None and side_pyramid is not None:
+            s3, s4, s5 = side_pyramid
+            p2 = stage_adapter.inject_p2_backbone(p2, s2_feat, s5)
+            p3, s3_c = stage_adapter.inject_backbone_stage(0, self.stage2(p2), s3, s5)
+            p4, s4_c = stage_adapter.inject_backbone_stage(1, self.stage3(p3), s4, s5)
+            p5, s5_c = stage_adapter.inject_backbone_stage(2, self.stage4(p4), s5, s5)
+            return p2, p3, p4, p5, [s3_c, s4_c, s5_c]
         p3 = self.stage2(p2)  # P3/8
         p4 = self.stage3(p3)  # P4/16
         p5 = self.stage4(p4)  # P5/32
@@ -1341,9 +1358,11 @@ class YOLOv11(nn.Module):
     def forward(self, x: torch.Tensor):
         if self.physics_adapter is not None:
             x_enh, side_pyramid, s2_feat = self.physics_adapter.enhance_and_extract(x, return_s2=True)
-            p2, p3, p4, p5 = self.backbone(x_enh, return_p2=True)
-            (p3, p4, p5), side_cleans = self.physics_adapter.inject_backbone(
-                x, p3, p4, p5, side_pyramid=side_pyramid
+            p2, p3, p4, p5, side_cleans = self.backbone(
+                x_enh,
+                stage_adapter=self.physics_adapter,
+                s2_feat=s2_feat,
+                side_pyramid=side_pyramid,
             )
             neck_feats = self.neck(
                 (p3, p4, p5),

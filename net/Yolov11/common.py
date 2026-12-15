@@ -1239,19 +1239,22 @@ class PreBackboneLowLightFrontend(nn.Module):
         )
 
         # Prediction heads (Kaiming-initialized + learnable alpha_init residual scales)
+        self.gamma_head = nn.Conv2d(feat_ch, in_channels, kernel_size=1, bias=True)
         self.curve_head = nn.Conv2d(feat_ch, 4 * in_channels, kernel_size=1, bias=True)
         self.denoise_head = nn.Conv2d(feat_ch, 2 * in_channels, kernel_size=1, bias=True)
         self.ccm_head = nn.Linear(feat_ch, in_channels * in_channels + in_channels, bias=True)
 
+        self.gamma_alpha = nn.Parameter(torch.tensor(self.alpha_init))
         self.curve_alpha = nn.Parameter(torch.tensor(self.alpha_init))
         self.denoise_alpha = nn.Parameter(torch.tensor(self.alpha_init))
         self.ccm_alpha = nn.Parameter(torch.tensor(self.alpha_init))
 
     def reset_zero_convs(self) -> None:
-        for head in (self.curve_head, self.denoise_head, self.ccm_head):
+        for head in (self.gamma_head, self.curve_head, self.denoise_head, self.ccm_head):
             nn.init.kaiming_normal_(head.weight, mode="fan_out", nonlinearity="linear")
             if head.bias is not None:
                 nn.init.zeros_(head.bias)
+        self.gamma_alpha.data.fill_(self.alpha_init)
         self.curve_alpha.data.fill_(self.alpha_init)
         self.denoise_alpha.data.fill_(self.alpha_init)
         self.ccm_alpha.data.fill_(self.alpha_init)
@@ -1266,14 +1269,16 @@ class PreBackboneLowLightFrontend(nn.Module):
         feat = self.fuse(torch.cat((f_local, f_ctx), dim=1)) + g_vec.unsqueeze(-1).unsqueeze(-1)
         g_fused = feat.mean(dim=(-2, -1))
 
-        # Run pixel-space denoising, 4-step tone curve, and CCM in FP32 for AMP stability
+        # Run pixel-space denoising, adaptive gamma lift, 4-step tone curve, and CCM in FP32
         with torch.amp.autocast(device_type=x_in.device.type, enabled=False):
             feat_w = feat.to(dtype=w_dtype)
             g_fused_w = g_fused.to(dtype=w_dtype)
+            raw_gamma = self.gamma_head(feat_w).float()
             raw_curve = self.curve_head(feat_w).float()
             raw_dn = self.denoise_head(feat_w).float()
             raw_ccm_all = self.ccm_head(g_fused_w).float()
 
+            g_alpha = self.gamma_alpha.float()
             c_alpha = self.curve_alpha.float()
             d_alpha = self.denoise_alpha.float()
             m_alpha = self.ccm_alpha.float()
@@ -1282,15 +1287,20 @@ class PreBackboneLowLightFrontend(nn.Module):
             hw = x_f.shape[-2:]
             bs, ch = x_f.shape[0], self.in_channels
 
-            # Step 1: Darkness- & Edge-Aware High-Frequency Denoise / Sharpen (pre-curve)
+            # Step 1: Darkness- & Edge-Aware High-Frequency Denoise / Sharpen (pre-brightening)
             hf_logit, res_rgb_low = raw_dn.chunk(2, dim=1)
-            hf_gain_low = 1.0 + 0.5 * torch.tanh(0.5 * d_alpha * hf_logit)
+            hf_gain_low = 1.0 + 0.5 * torch.tanh(d_alpha * hf_logit)
             hf_gain = F.interpolate(hf_gain_low, size=hw, mode="bilinear", align_corners=False)
             x_base = F.avg_pool2d(x_f, kernel_size=3, stride=1, padding=1, count_include_pad=False)
             x_f = (x_base + hf_gain * (x_f - x_base)).clamp(0.0, 1.0)
 
+            # Step 1.5: Adaptive Local Retinex Exposure Gamma Lift (shadow lifting without highlight clipping)
+            gamma_exp_low = 1.0 - 0.55 * torch.tanh(g_alpha * raw_gamma)
+            gamma_exp = F.interpolate(gamma_exp_low, size=hw, mode="bilinear", align_corners=False)
+            x_f = x_f.clamp(1e-4, 1.0).pow(gamma_exp)
+
             # Step 2: Scene-Aware 4-Step Retinex / Zero-DCE Local Tone Curve
-            alphas_low = 0.85 * torch.tanh(0.5 * c_alpha * raw_curve)
+            alphas_low = 0.85 * torch.tanh(c_alpha * raw_curve)
             alphas = F.interpolate(alphas_low, size=hw, mode="bilinear", align_corners=False)
             a1, a2, a3, a4 = alphas.chunk(4, dim=1)
             x_f = x_f + a1 * x_f * (1.0 - x_f)
@@ -1299,10 +1309,10 @@ class PreBackboneLowLightFrontend(nn.Module):
             x_f = x_f + a4 * x_f * (1.0 - x_f)
 
             # Step 3: Global Residual 3x3 Color Alignment (CCM) + Local Detail Refinement
-            ccm_mat = 0.20 * torch.tanh(0.5 * m_alpha * raw_ccm_all[:, : ch * ch]).view(bs, ch, ch)
-            ccm_bias = 0.10 * torch.tanh(0.5 * m_alpha * raw_ccm_all[:, ch * ch :]).view(bs, ch, 1, 1)
+            ccm_mat = 0.20 * torch.tanh(m_alpha * raw_ccm_all[:, : ch * ch]).view(bs, ch, ch)
+            ccm_bias = 0.10 * torch.tanh(m_alpha * raw_ccm_all[:, ch * ch :]).view(bs, ch, 1, 1)
             res_rgb = F.interpolate(
-                0.15 * torch.tanh(0.5 * d_alpha * res_rgb_low),
+                0.15 * torch.tanh(d_alpha * res_rgb_low),
                 size=hw,
                 mode="bilinear",
                 align_corners=False,
@@ -1392,7 +1402,21 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         self.side_p4 = _SideEncoderStage(s3, s4, num_blocks=2)
         self.side_p5 = _SideEncoderStage(s4, s5, num_blocks=2)
 
-        sem_ch = self.backbone_channels[2]
+        # Use Side-Encoder global s5 context so every frozen backbone stage (P2 -> P3 -> P4 -> P5)
+        # can be recalibrated IN-PLACE (interleaved) BEFORE the next frozen stage executes!
+        sem_ch = self.side_channels[2]
+        if self.p2_channels is not None:
+            if self.use_bg_gate:
+                self.p2_backbone_injector: Optional[nn.Module] = SemanticBGSuppressionGate(
+                    self.p2_channels, s2, sem_ch, gate_dim=32, alpha_init=self.alpha_init
+                )
+            else:
+                self.p2_backbone_injector = ZeroControlInjector(
+                    s2, self.p2_channels, alpha_init=self.alpha_init
+                )
+        else:
+            self.p2_backbone_injector = None
+
         if self.use_bg_gate:
             self.injectors = nn.ModuleList(
                 SemanticBGSuppressionGate(b_ch, s_ch, sem_ch, gate_dim=32, alpha_init=self.alpha_init)
@@ -1440,6 +1464,8 @@ class ParallelPhysicsPriorAdapter(nn.Module):
     def reset_zero_convs(self) -> None:
         if self.input_frontend is not None:
             self.input_frontend.reset_zero_convs()
+        if self.p2_backbone_injector is not None:
+            self.p2_backbone_injector.reset_zero_convs()
         for inj in self.injectors:
             inj.reset_zero_convs()
         if self.boundary_injectors is not None:
@@ -1508,6 +1534,25 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         s5 = self.side_p5(s4)
         return s3, s4, s5
 
+    def inject_p2_backbone(
+        self, p2_feat: torch.Tensor, s2_feat: torch.Tensor, s5_feat: torch.Tensor
+    ) -> torch.Tensor:
+        """Interleaved in-backbone P2 adaptation before frozen Stage-2 (P3) executes."""
+        if self.p2_backbone_injector is None:
+            return p2_feat
+        p2_out, _ = self.p2_backbone_injector(p2_feat, s2_feat, s5_feat)
+        return p2_out
+
+    def inject_backbone_stage(
+        self,
+        stage_idx: int,
+        backbone_feat: torch.Tensor,
+        side_feat: torch.Tensor,
+        s5_feat: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Interleaved in-backbone adaptation at P3 (idx=0), P4 (idx=1), or P5 (idx=2)."""
+        return self.injectors[stage_idx](backbone_feat, side_feat, s5_feat)
+
     def inject_backbone(
         self,
         x_in: torch.Tensor,
@@ -1520,7 +1565,7 @@ class ParallelPhysicsPriorAdapter(nn.Module):
         p_outs: List[torch.Tensor] = []
         side_cleans: List[torch.Tensor] = []
         for b_feat, s_feat, inj in zip((p3, p4, p5), (s3, s4, s5), self.injectors):
-            p_out, s_clean = inj(b_feat, s_feat, p5)
+            p_out, s_clean = inj(b_feat, s_feat, s5)
             p_outs.append(p_out)
             side_cleans.append(s_clean)
         return (p_outs[0], p_outs[1], p_outs[2]), side_cleans
