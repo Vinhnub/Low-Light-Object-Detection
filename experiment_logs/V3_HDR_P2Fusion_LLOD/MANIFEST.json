@@ -1,0 +1,406 @@
+[
+  {
+    "file": "00_train_config_v3.json",
+    "size_kb": 3.53
+  },
+  {
+    "file": "01_train_metrics_table.md",
+    "size_kb": 2.51
+  },
+  {
+    "file": "01_train_stdout.log",
+    "size_kb": 1267.04
+  },
+  {
+    "file": "02_epoch_losses_all80.csv",
+    "size_kb": 3.85
+  },
+  {
+    "file": "02_epoch_losses_all80.json",
+    "size_kb": 14.41
+  },
+  {
+    "file": "03_snapshot_trajectory_test.csv",
+    "size_kb": 0.94
+  },
+  {
+    "file": "03_snapshot_trajectory_test.json",
+    "size_kb": 69.78
+  },
+  {
+    "file": "04_best_checkpoint_full_diagnostics.json",
+    "size_kb": 10.38
+  },
+  {
+    "file": "05_error_taxonomy_and_confusion.json",
+    "size_kb": 9.0
+  },
+  {
+    "file": "06_weight_bn_activation_health.json",
+    "size_kb": 9.78
+  },
+  {
+    "file": "07_worst_failure_cases.json",
+    "size_kb": 138.98
+  },
+  {
+    "file": "ablation_A1_hdr_stem.json",
+    "size_kb": 8.72
+  },
+  {
+    "file": "ablation_A1_stdout.log",
+    "size_kb": 770.1
+  },
+  {
+    "file": "ablation_A2_hdr_p2bridge.json",
+    "size_kb": 8.79
+  },
+  {
+    "file": "ablation_A2_stdout.log",
+    "size_kb": 617.76
+  },
+  {
+    "file": "ablation_A3_full_v3.json",
+    "size_kb": 8.77
+  },
+  {
+    "file": "ablation_A4_v31_best95.json",
+    "size_kb": 8.74
+  },
+  {
+    "file": "ablation_A4_v31_champion.json",
+    "size_kb": 8.73
+  },
+  {
+    "file": "ablation_A4_v31_stdout.log",
+    "size_kb": 797.22
+  },
+  {
+    "file": "backbone_features/2015_01796/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 2394.66
+  },
+  {
+    "file": "backbone_features/2015_01796/02_stage4_20x20_refinement.png",
+    "size_kb": 1181.62
+  },
+  {
+    "file": "backbone_features/2015_01796/03_backbone_activation_stats.png",
+    "size_kb": 157.33
+  },
+  {
+    "file": "backbone_features/2015_01796/04_backbone_comparison_160_to_20.png",
+    "size_kb": 2223.57
+  },
+  {
+    "file": "backbone_features/2015_02399/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1454.1
+  },
+  {
+    "file": "backbone_features/2015_02399/02_stage4_20x20_refinement.png",
+    "size_kb": 738.19
+  },
+  {
+    "file": "backbone_features/2015_02399/03_backbone_activation_stats.png",
+    "size_kb": 157.24
+  },
+  {
+    "file": "backbone_features/2015_02399/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1349.25
+  },
+  {
+    "file": "backbone_features/2015_03731/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1883.95
+  },
+  {
+    "file": "backbone_features/2015_03731/02_stage4_20x20_refinement.png",
+    "size_kb": 1288.99
+  },
+  {
+    "file": "backbone_features/2015_03731/03_backbone_activation_stats.png",
+    "size_kb": 156.3
+  },
+  {
+    "file": "backbone_features/2015_03731/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1916.83
+  },
+  {
+    "file": "backbone_features/2015_06199/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1764.43
+  },
+  {
+    "file": "backbone_features/2015_06199/02_stage4_20x20_refinement.png",
+    "size_kb": 880.5
+  },
+  {
+    "file": "backbone_features/2015_06199/03_backbone_activation_stats.png",
+    "size_kb": 156.5
+  },
+  {
+    "file": "backbone_features/2015_06199/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1643.04
+  },
+  {
+    "file": "backbone_features/2017_07361/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 4763.34
+  },
+  {
+    "file": "backbone_features/2017_07361/02_stage4_20x20_refinement.png",
+    "size_kb": 2529.78
+  },
+  {
+    "file": "backbone_features/2017_07361/03_backbone_activation_stats.png",
+    "size_kb": 156.89
+  },
+  {
+    "file": "backbone_features/2017_07361/04_backbone_comparison_160_to_20.png",
+    "size_kb": 4612.8
+  },
+  {
+    "file": "backbone_features_A1/2015_02399/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1452.04
+  },
+  {
+    "file": "backbone_features_A1/2015_02399/02_stage4_20x20_refinement.png",
+    "size_kb": 736.8
+  },
+  {
+    "file": "backbone_features_A1/2015_02399/03_backbone_activation_stats.png",
+    "size_kb": 154.04
+  },
+  {
+    "file": "backbone_features_A1/2015_02399/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1348.42
+  },
+  {
+    "file": "backbone_features_A4/2015_01796/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 2396.26
+  },
+  {
+    "file": "backbone_features_A4/2015_01796/02_stage4_20x20_refinement.png",
+    "size_kb": 1184.64
+  },
+  {
+    "file": "backbone_features_A4/2015_01796/03_backbone_activation_stats.png",
+    "size_kb": 153.96
+  },
+  {
+    "file": "backbone_features_A4/2015_01796/04_backbone_comparison_160_to_20.png",
+    "size_kb": 2220.3
+  },
+  {
+    "file": "backbone_features_A4/2015_02399/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1455.82
+  },
+  {
+    "file": "backbone_features_A4/2015_02399/02_stage4_20x20_refinement.png",
+    "size_kb": 738.86
+  },
+  {
+    "file": "backbone_features_A4/2015_02399/03_backbone_activation_stats.png",
+    "size_kb": 153.43
+  },
+  {
+    "file": "backbone_features_A4/2015_02399/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1348.92
+  },
+  {
+    "file": "backbone_features_A4/2015_03731/00_backbone_pyramid_160_to_20.png",
+    "size_kb": 1882.47
+  },
+  {
+    "file": "backbone_features_A4/2015_03731/02_stage4_20x20_refinement.png",
+    "size_kb": 1292.81
+  },
+  {
+    "file": "backbone_features_A4/2015_03731/03_backbone_activation_stats.png",
+    "size_kb": 153.1
+  },
+  {
+    "file": "backbone_features_A4/2015_03731/04_backbone_comparison_160_to_20.png",
+    "size_kb": 1903.84
+  },
+  {
+    "file": "miss_diagnosis_A1/miss_breakdown_report.md",
+    "size_kb": 7.45
+  },
+  {
+    "file": "miss_diagnosis_A1/miss_breakdown_summary.json",
+    "size_kb": 32.05
+  },
+  {
+    "file": "miss_diagnosis_A2/miss_breakdown_report.md",
+    "size_kb": 7.78
+  },
+  {
+    "file": "miss_diagnosis_A2/miss_breakdown_summary.json",
+    "size_kb": 36.26
+  },
+  {
+    "file": "miss_diagnosis_A3_test/miss_breakdown_report.md",
+    "size_kb": 7.46
+  },
+  {
+    "file": "miss_diagnosis_A3_test/miss_breakdown_summary.json",
+    "size_kb": 32.91
+  },
+  {
+    "file": "miss_diagnosis_A3_val/miss_breakdown_report.md",
+    "size_kb": 1.7
+  },
+  {
+    "file": "miss_diagnosis_A3_val/miss_breakdown_summary.json",
+    "size_kb": 3.41
+  },
+  {
+    "file": "miss_diagnosis_A4_best95_test/miss_breakdown_report.md",
+    "size_kb": 7.71
+  },
+  {
+    "file": "miss_diagnosis_A4_best95_test/miss_breakdown_summary.json",
+    "size_kb": 34.55
+  },
+  {
+    "file": "miss_diagnosis_A4_test/miss_breakdown_report.md",
+    "size_kb": 7.35
+  },
+  {
+    "file": "miss_diagnosis_A4_test/miss_breakdown_summary.json",
+    "size_kb": 30.51
+  },
+  {
+    "file": "miss_diagnosis_A4_val/miss_breakdown_report.md",
+    "size_kb": 1.7
+  },
+  {
+    "file": "miss_diagnosis_A4_val/miss_breakdown_summary.json",
+    "size_kb": 3.4
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_01796.png",
+    "size_kb": 1452.0
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_01855.png",
+    "size_kb": 987.04
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_02359.png",
+    "size_kb": 1519.43
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_02399.png",
+    "size_kb": 859.47
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_03493.png",
+    "size_kb": 609.83
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_03529.png",
+    "size_kb": 543.79
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_03539.png",
+    "size_kb": 255.5
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_03731.png",
+    "size_kb": 219.3
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2015_06195.png",
+    "size_kb": 1386.54
+  },
+  {
+    "file": "visual_failures/base_matched/v3_on_2017_07361.png",
+    "size_kb": 1007.22
+  },
+  {
+    "file": "visual_failures/darkest_2015_03493.png",
+    "size_kb": 609.83
+  },
+  {
+    "file": "visual_failures/darkest_2015_03529.png",
+    "size_kb": 543.79
+  },
+  {
+    "file": "visual_failures/darkest_2015_03539.png",
+    "size_kb": 255.5
+  },
+  {
+    "file": "visual_failures/darkest_2015_03731.png",
+    "size_kb": 219.3
+  },
+  {
+    "file": "visual_failures/v31_a4_matched/v31_a4_on_2015_01796.png",
+    "size_kb": 1430.02
+  },
+  {
+    "file": "visual_failures/v31_a4_matched/v31_a4_on_2015_01855.png",
+    "size_kb": 982.37
+  },
+  {
+    "file": "visual_failures/v31_a4_matched/v31_a4_on_2015_02399.png",
+    "size_kb": 865.11
+  },
+  {
+    "file": "visual_failures/v31_a4_matched/v31_a4_on_2015_03731.png",
+    "size_kb": 221.37
+  },
+  {
+    "file": "visual_failures/v31_a4_matched/v31_a4_on_2015_06195.png",
+    "size_kb": 1378.28
+  },
+  {
+    "file": "visual_failures/v31_a4_matched/v31_a4_on_2017_07361.png",
+    "size_kb": 1015.89
+  },
+  {
+    "file": "visual_failures/v3_a1_matched/v3_a1_on_2015_01796.png",
+    "size_kb": 1424.67
+  },
+  {
+    "file": "visual_failures/v3_a1_matched/v3_a1_on_2015_01855.png",
+    "size_kb": 987.56
+  },
+  {
+    "file": "visual_failures/v3_a1_matched/v3_a1_on_2015_02399.png",
+    "size_kb": 859.96
+  },
+  {
+    "file": "visual_failures/v3_a1_matched/v3_a1_on_2015_03731.png",
+    "size_kb": 221.81
+  },
+  {
+    "file": "visual_failures/v3_a1_matched/v3_a1_on_2015_06195.png",
+    "size_kb": 1372.74
+  },
+  {
+    "file": "visual_failures/v3_a1_matched/v3_a1_on_2017_07361.png",
+    "size_kb": 1018.05
+  },
+  {
+    "file": "visual_failures/worst_2015_01796.png",
+    "size_kb": 1452.0
+  },
+  {
+    "file": "visual_failures/worst_2015_01855.png",
+    "size_kb": 987.04
+  },
+  {
+    "file": "visual_failures/worst_2015_02327.png",
+    "size_kb": 1455.75
+  },
+  {
+    "file": "visual_failures/worst_2015_02399.png",
+    "size_kb": 859.47
+  },
+  {
+    "file": "visual_failures/worst_2015_06195.png",
+    "size_kb": 1386.54
+  },
+  {
+    "file": "visual_failures/worst_2017_07361.png",
+    "size_kb": 1007.22
+  }
+]
