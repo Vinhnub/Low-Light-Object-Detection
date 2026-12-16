@@ -909,6 +909,7 @@ class DetectionModel(BaseModel):
         use_p2n3_bi_physics: bool = False,
         use_p2n3_scene_se: bool = False,
         use_p2n3_ms_wavelet: bool = False,
+        use_p2n3_p3n4_igscga: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -961,6 +962,7 @@ class DetectionModel(BaseModel):
             "use_p2n3_bi_physics": bool(use_p2n3_bi_physics),
             "use_p2n3_scene_se": bool(use_p2n3_scene_se),
             "use_p2n3_ms_wavelet": bool(use_p2n3_ms_wavelet),
+            "use_p2n3_p3n4_igscga": bool(use_p2n3_p3n4_igscga),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
         p2n3_kwargs = {
@@ -1012,11 +1014,13 @@ class DetectionModel(BaseModel):
             bool(use_p2n3_illum) or bool(use_p2n3_edge)
         )
         ms_wavelet_active = bool(use_p2n3_ms_wavelet)
+        p3n4_igscga_active = bool(use_p2n3_p3n4_igscga)
         pan_active = (
             bool(use_p2n3_pan_fusion)
             or bool(use_p2n3_bi_physics)
             or bool(use_p2n3_scene_se)
             or ms_wavelet_active
+            or p3n4_igscga_active
         )
         if (
             pan_active
@@ -1042,7 +1046,7 @@ class DetectionModel(BaseModel):
                 self._fpn_p4_idx = fpn_p4_ref
 
             p3_ch, p4_ch = int(neck_channels[1]), int(neck_channels[1])
-            if ms_wavelet_active:
+            if ms_wavelet_active or p3n4_igscga_active:
                 if self._lat_p2n3_idx >= 2:
                     concat_p3 = self.model[self._lat_p2n3_idx - 2]
                     if (
@@ -1054,17 +1058,17 @@ class DetectionModel(BaseModel):
                         p3_mod = self.model[self._p3_idx]
                         if hasattr(p3_mod, "cv2") and hasattr(p3_mod.cv2, "conv"):
                             p3_ch = int(p3_mod.cv2.conv.out_channels)
-                if fpn_p4_ref >= 1:
-                    concat_p4 = self.model[fpn_p4_ref - 1]
-                    if (
-                        isinstance(concat_p4, Concat)
-                        and isinstance(concat_p4.f, (list, tuple))
-                        and len(concat_p4.f) >= 2
-                    ):
-                        self._p4_idx = int(concat_p4.f[1])
-                        p4_mod = self.model[self._p4_idx]
-                        if hasattr(p4_mod, "cv2") and hasattr(p4_mod.cv2, "conv"):
-                            p4_ch = int(p4_mod.cv2.conv.out_channels)
+            if ms_wavelet_active and fpn_p4_ref >= 1:
+                concat_p4 = self.model[fpn_p4_ref - 1]
+                if (
+                    isinstance(concat_p4, Concat)
+                    and isinstance(concat_p4.f, (list, tuple))
+                    and len(concat_p4.f) >= 2
+                ):
+                    self._p4_idx = int(concat_p4.f[1])
+                    p4_mod = self.model[self._p4_idx]
+                    if hasattr(p4_mod, "cv2") and hasattr(p4_mod.cv2, "conv"):
+                        p4_ch = int(p4_mod.cv2.conv.out_channels)
 
             self.pan_physics_fusion: Optional[PANPhysicsGuidedFusion] = PANPhysicsGuidedFusion(
                 n3_ch=neck_channels[0],
@@ -1076,6 +1080,7 @@ class DetectionModel(BaseModel):
                 use_bi_fpn=(bi_fpn_active and self._fpn_p4_idx >= 0),
                 use_scene_se=scene_se_active,
                 use_ms_wavelet=(ms_wavelet_active and self._p3_idx >= 0 and self._p4_idx >= 0),
+                use_p3n4_igscga=(p3n4_igscga_active and self._p3_idx >= 0),
                 has_ms_edge=bool(use_p2n3_edge),
                 p3_ch=p3_ch,
                 p4_ch=p4_ch,
@@ -1347,6 +1352,7 @@ class YOLOv11Neck(nn.Module):
         use_p2n3_bi_physics: bool = False,
         use_p2n3_scene_se: bool = False,
         use_p2n3_ms_wavelet: bool = False,
+        use_p2n3_p3n4_igscga: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1393,11 +1399,13 @@ class YOLOv11Neck(nn.Module):
             bool(use_p2n3_illum) or bool(use_p2n3_edge)
         )
         ms_wavelet_active = bool(use_p2n3_ms_wavelet)
+        p3n4_igscga_active = bool(use_p2n3_p3n4_igscga)
         pan_active = (
             bool(use_p2n3_pan_fusion)
             or bool(use_p2n3_bi_physics)
             or bool(use_p2n3_scene_se)
             or ms_wavelet_active
+            or p3n4_igscga_active
         )
         self.pan_physics_fusion: Optional[PANPhysicsGuidedFusion] = (
             PANPhysicsGuidedFusion(
@@ -1410,6 +1418,7 @@ class YOLOv11Neck(nn.Module):
                 use_bi_fpn=bi_fpn_active,
                 use_scene_se=scene_se_active,
                 use_ms_wavelet=ms_wavelet_active,
+                use_p3n4_igscga=p3n4_igscga_active,
                 has_ms_edge=bool(use_p2n3_edge),
                 p3_ch=c3,
                 p4_ch=c4,
@@ -1526,6 +1535,7 @@ class YOLOv11(nn.Module):
         use_p2n3_bi_physics: bool = False,
         use_p2n3_scene_se: bool = False,
         use_p2n3_ms_wavelet: bool = False,
+        use_p2n3_p3n4_igscga: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1552,6 +1562,7 @@ class YOLOv11(nn.Module):
             "use_p2n3_bi_physics": bool(use_p2n3_bi_physics),
             "use_p2n3_scene_se": bool(use_p2n3_scene_se),
             "use_p2n3_ms_wavelet": bool(use_p2n3_ms_wavelet),
+            "use_p2n3_p3n4_igscga": bool(use_p2n3_p3n4_igscga),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
 
@@ -1585,6 +1596,7 @@ class YOLOv11(nn.Module):
             use_p2n3_bi_physics=use_p2n3_bi_physics,
             use_p2n3_scene_se=use_p2n3_scene_se,
             use_p2n3_ms_wavelet=use_p2n3_ms_wavelet,
+            use_p2n3_p3n4_igscga=use_p2n3_p3n4_igscga,
             p2n3_alpha_init=p2n3_alpha_init,
         )
         self.head = Detect(

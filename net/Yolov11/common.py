@@ -2136,6 +2136,101 @@ class SceneDarknessChannelModulator(nn.Module):
         return feat * (1.0 + a * torch.tanh(gain))
 
 
+class LateralP3N4IGSCGA(nn.Module):
+    """
+    Stage 6: Physics-Guided Cross-Scale Lateral P3 (80x80) -> N4 (40x40) IG-SCGA Adapter.
+    Directly targets medium/large low-light objects (Motorbike, Table, Cat, Chair) at N4 (40x40):
+      - Compresses high-res Backbone P3 (80x80) cleanly via lossless `pixel_unshuffle(2)` into
+        a compact 64ch spatial KV stream (BN-free LayerNorm2d + SiLU).
+      - Modulates P3 KV features with downsampled Retinex Illumination + 2D Haar Edge physics
+        priors via bounded affine Scale+Shift.
+      - Applies Centered Pearson Channel Cross-Attention + Spatial Physics Noise Gate (`IGSCGA`)
+        to refine unified `N4` features (feeding both `N5` and unified `Detect.cv2/cv3`).
+    """
+
+    def __init__(
+        self,
+        n4_ch: int = 256,
+        p3_ch: int = 256,
+        phys_mid_ch: int = 24,
+        kv_ch: int = 64,
+        cue_ch: int = 6,
+        num_heads: int = 4,
+        reduction: int = 4,
+        gamma_init: float = 0.1,
+        alpha_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.n4_ch = int(n4_ch)
+        self.p3_ch = int(p3_ch)
+        self.kv_ch = int(kv_ch)
+        self.alpha_init = float(alpha_init)
+        pre_ch = max(16, self.kv_ch // 2)
+
+        self.p3_pre = nn.Sequential(
+            nn.Conv2d(self.p3_ch, pre_ch, kernel_size=1, bias=False),
+            LayerNorm2d(pre_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.p3_post = nn.Sequential(
+            nn.Conv2d(pre_ch * 4, self.kv_ch, kernel_size=1, bias=False),
+            LayerNorm2d(self.kv_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.phys_scale = nn.Conv2d(int(phys_mid_ch), self.kv_ch, kernel_size=1, bias=True)
+        self.phys_shift = nn.Conv2d(int(phys_mid_ch), self.kv_ch, kernel_size=1, bias=True)
+        self.alpha_s = nn.Parameter(torch.tensor(self.alpha_init))
+        self.alpha_b = nn.Parameter(torch.tensor(self.alpha_init))
+
+        self.igscga = IGSCGA(
+            dim=self.n4_ch,
+            num_heads=num_heads,
+            bias=False,
+            reduction=reduction,
+            kv_dim=self.kv_ch,
+            gamma_init=gamma_init,
+            extra_cue_ch=int(cue_ch),
+        )
+        self.reset_physics_priors()
+
+    def reset_physics_priors(self) -> None:
+        for head in (self.phys_scale, self.phys_shift):
+            nn.init.kaiming_normal_(head.weight, mode="fan_out", nonlinearity="linear")
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
+        self.alpha_s.data.fill_(self.alpha_init)
+        self.alpha_b.data.fill_(self.alpha_init)
+
+    def forward(
+        self,
+        n4_feat: torch.Tensor,
+        p3_feat: torch.Tensor,
+        phys_n4: torch.Tensor,
+        cues: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        target_hw = n4_feat.shape[-2:]
+        p3_b = self.p3_pre(p3_feat.to(dtype=n4_feat.dtype))
+        if p3_b.shape[-2] % 2 != 0 or p3_b.shape[-1] % 2 != 0:
+            p3_b = F.interpolate(
+                p3_b, size=(target_hw[0] * 2, target_hw[1] * 2), mode="bilinear", align_corners=False
+            )
+        p3_kv = self.p3_post(F.pixel_unshuffle(p3_b, 2))
+        if p3_kv.shape[-2:] != target_hw:
+            p3_kv = F.interpolate(p3_kv, size=target_hw, mode="bilinear", align_corners=False)
+
+        pn = (
+            F.interpolate(phys_n4, size=target_hw, mode="bilinear", align_corners=False)
+            if phys_n4.shape[-2:] != target_hw
+            else phys_n4
+        ).to(dtype=n4_feat.dtype)
+        a_s = self.alpha_s.to(dtype=n4_feat.dtype)
+        a_b = self.alpha_b.to(dtype=n4_feat.dtype)
+        p3_kv = p3_kv * (1.0 + a_s * torch.tanh(self.phys_scale(pn))) + a_b * self.phys_shift(pn)
+
+        return self.igscga(n4_feat, p3_kv, extra_cues=cues)
+
+
 class PANPhysicsGuidedFusion(nn.Module):
     """
     Stage 3B / Stage 4: Lightweight BN-free Physics-Guided Fusion for FPN & PAN Neck.
@@ -2158,6 +2253,7 @@ class PANPhysicsGuidedFusion(nn.Module):
         use_bi_fpn: bool = False,
         use_scene_se: bool = False,
         use_ms_wavelet: bool = False,
+        use_p3n4_igscga: bool = False,
         has_ms_edge: bool = False,
         n3_ch: int = 128,
         p3_ch: int = 256,
@@ -2175,6 +2271,7 @@ class PANPhysicsGuidedFusion(nn.Module):
         self.use_bi_fpn = bool(use_bi_fpn)
         self.use_scene_se = bool(use_scene_se) or self.use_bi_fpn
         self.use_ms_wavelet = bool(use_ms_wavelet)
+        self.use_p3n4_igscga = bool(use_p3n4_igscga)
         self.has_ms_edge = bool(has_ms_edge) and self.use_ms_wavelet
         gn = 8 if self.phys_mid_ch % 8 == 0 else (4 if self.phys_mid_ch % 4 == 0 else 1)
 
@@ -2208,13 +2305,28 @@ class PANPhysicsGuidedFusion(nn.Module):
             nn.GroupNorm(gn, self.phys_mid_ch),
             nn.SiLU(inplace=True),
         )
-        self.fuse_n4 = ScalePhysicsFusion(
-            feat_ch=self.n4_ch,
-            phys_mid_ch=self.phys_mid_ch,
-            cue_ch=self.cue_ch,
-            strip_kernel=strip_kernel,
-            alpha_init=alpha_init,
-        )
+        if self.use_p3n4_igscga:
+            self.fuse_n4: Optional[ScalePhysicsFusion] = None
+            self.p3n4_igscga: Optional[LateralP3N4IGSCGA] = LateralP3N4IGSCGA(
+                n4_ch=self.n4_ch,
+                p3_ch=int(p3_ch),
+                phys_mid_ch=self.phys_mid_ch,
+                kv_ch=64,
+                cue_ch=self.cue_ch,
+                num_heads=4,
+                reduction=4,
+                gamma_init=0.1,
+                alpha_init=alpha_init,
+            )
+        else:
+            self.fuse_n4 = ScalePhysicsFusion(
+                feat_ch=self.n4_ch,
+                phys_mid_ch=self.phys_mid_ch,
+                cue_ch=self.cue_ch,
+                strip_kernel=strip_kernel,
+                alpha_init=alpha_init,
+            )
+            self.p3n4_igscga = None
         self.fuse_n5 = ScalePhysicsFusion(
             feat_ch=self.n5_ch,
             phys_mid_ch=self.phys_mid_ch,
@@ -2246,16 +2358,22 @@ class PANPhysicsGuidedFusion(nn.Module):
 
         # Stage 5: Lossless High-Res Lateral Skip (P3->N4, P4->N5) + Multi-Level Haar Wavelet fusion
         if self.use_ms_wavelet:
-            self.p3_lat_pre = nn.Sequential(
-                nn.Conv2d(int(p3_ch), self.phys_mid_ch, kernel_size=1, bias=False),
-                nn.GroupNorm(gn, self.phys_mid_ch),
-                nn.SiLU(inplace=True),
-            )
-            self.p3_lat_post = nn.Sequential(
-                nn.Conv2d(self.phys_mid_ch * 4, self.phys_mid_ch, kernel_size=1, bias=False),
-                nn.GroupNorm(gn, self.phys_mid_ch),
-                nn.SiLU(inplace=True),
-            )
+            if not self.use_p3n4_igscga:
+                self.p3_lat_pre = nn.Sequential(
+                    nn.Conv2d(int(p3_ch), self.phys_mid_ch, kernel_size=1, bias=False),
+                    nn.GroupNorm(gn, self.phys_mid_ch),
+                    nn.SiLU(inplace=True),
+                )
+                self.p3_lat_post = nn.Sequential(
+                    nn.Conv2d(self.phys_mid_ch * 4, self.phys_mid_ch, kernel_size=1, bias=False),
+                    nn.GroupNorm(gn, self.phys_mid_ch),
+                    nn.SiLU(inplace=True),
+                )
+                self.alpha_lat_n4 = nn.Parameter(torch.tensor(self.alpha_init))
+            else:
+                self.p3_lat_pre = None
+                self.p3_lat_post = None
+                self.alpha_lat_n4 = None
             self.p4_lat_pre = nn.Sequential(
                 nn.Conv2d(int(p4_ch), self.phys_mid_ch, kernel_size=1, bias=False),
                 nn.GroupNorm(gn, self.phys_mid_ch),
@@ -2266,7 +2384,6 @@ class PANPhysicsGuidedFusion(nn.Module):
                 nn.GroupNorm(gn, self.phys_mid_ch),
                 nn.SiLU(inplace=True),
             )
-            self.alpha_lat_n4 = nn.Parameter(torch.tensor(self.alpha_init))
             self.alpha_lat_n5 = nn.Parameter(torch.tensor(self.alpha_init))
             if self.has_ms_edge:
                 self.alpha_w2 = nn.Parameter(torch.tensor(self.alpha_init))
@@ -2285,7 +2402,10 @@ class PANPhysicsGuidedFusion(nn.Module):
             self.alpha_w3 = None
 
     def reset_physics_priors(self) -> None:
-        self.fuse_n4.reset_physics_priors()
+        if self.fuse_n4 is not None:
+            self.fuse_n4.reset_physics_priors()
+        if self.p3n4_igscga is not None:
+            self.p3n4_igscga.reset_physics_priors()
         self.fuse_n5.reset_physics_priors()
         if self.fuse_fp4 is not None:
             self.fuse_fp4.reset_physics_priors()
@@ -2405,7 +2525,13 @@ class PANPhysicsGuidedFusion(nn.Module):
             if self.use_ms_wavelet
             else cues_p3
         )
-        n4_out = self.fuse_n4(n4_feat, phys_n4_fused, cues_n4 if cues_n4 is not None else cues_p3)
+        cues_use = cues_n4 if cues_n4 is not None else cues_p3
+        if self.p3n4_igscga is not None and p3_feat is not None:
+            n4_out = self.p3n4_igscga(n4_feat, p3_feat, phys_n4_fused, cues=cues_use)
+        elif self.fuse_n4 is not None:
+            n4_out = self.fuse_n4(n4_feat, phys_n4_fused, cues_use)
+        else:
+            n4_out = n4_feat
         if self.scene_se is not None and z_scene is not None:
             n4_out = self.scene_se.modulate(n4_out, z_scene, scale_idx=1)
         return n4_out, phys_n4_fused

@@ -276,6 +276,12 @@ def option():
         help="Stage 5: Multi-Scale Retinex (3-scale + backlight contrast) + 3-Level Darkness-Adaptive Haar Wavelet Pyramid (L1->N3, L2->N4, L3->N5) + Lossless P3->N4 & P4->N5 Detail Fusion (default: False)",
     )
     parser.add_argument(
+        "--use_p2n3_p3n4_igscga",
+        type=_str2bool,
+        default=False,
+        help="Stage 6: Physics-Guided Cross-Scale Lateral P3->N4 IGSCGA Cross-Attention at N4 (40x40) + Stage 3B Physics Fusion at N5 (20x20) (default: False)",
+    )
+    parser.add_argument(
         "--p2n3_alpha_init",
         type=float,
         default=0.1,
