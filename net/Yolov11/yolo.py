@@ -879,12 +879,12 @@ class DetectionModel(BaseModel):
             )
             if self.v3_p2_backbone_bridge:
                 self.llod_p2_bb_bridge = BackboneP2ToP3EnergyBridge(
-                    c_p2=c_p2, c_p3=c_p3, mid_p2=48
+                    c_p2=c_p2, c_p3=c_p3, mid_p2=32
                 )
             self.llod_p2_bridge = LosslessP2ToP3EdgeBridge(
                 c_p2=c_p2,
                 c_n3=c_n3,
-                mid_ratio=0.375 if self.v3_p2_backbone_bridge else 0.25,
+                mid_ratio=0.25,
             )
             self.llod_contrast_gates = nn.ModuleDict(
                 {

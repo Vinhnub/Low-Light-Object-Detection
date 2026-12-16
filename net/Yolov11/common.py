@@ -928,10 +928,11 @@ class BackboneP2ToP3EnergyBridge(nn.Module):
     closely packed small objects (bottles, distant cars/people).
     """
 
-    def __init__(self, c_p2: int, c_p3: int, mid_p2: int = 48):
+    def __init__(self, c_p2: int, c_p3: int, mid_p2: int = 32, mid_p3: Optional[int] = None):
         super().__init__()
         self.is_new_module = True
         in_ch = mid_p2 * 5
+        bottleneck_ch = mid_p3 if mid_p3 is not None else max(64, c_p3 // 2)
 
         self.pre_reduce = nn.Sequential(
             nn.Conv2d(c_p2, mid_p2, kernel_size=1, bias=False),
@@ -939,23 +940,32 @@ class BackboneP2ToP3EnergyBridge(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.align = nn.Sequential(
-            nn.Conv2d(in_ch, c_p3, kernel_size=1, bias=False),
-            nn.BatchNorm2d(c_p3),
+            nn.Conv2d(in_ch, bottleneck_ch, kernel_size=1, bias=False),
+            nn.BatchNorm2d(bottleneck_ch),
             nn.SiLU(inplace=True),
         )
         # Dual-dilation depthwise split: d=1 sharp local edges, d=2 dense neighbor separation
-        half = c_p3 // 2
+        half = bottleneck_ch // 2
         self.dw_d1 = nn.Sequential(
             nn.Conv2d(half, half, kernel_size=3, stride=1, padding=1, dilation=1, groups=half, bias=False),
             nn.BatchNorm2d(half),
             nn.SiLU(inplace=True),
         )
         self.dw_d2 = nn.Sequential(
-            nn.Conv2d(c_p3 - half, c_p3 - half, kernel_size=3, stride=1, padding=2, dilation=2, groups=c_p3 - half, bias=False),
-            nn.BatchNorm2d(c_p3 - half),
+            nn.Conv2d(
+                bottleneck_ch - half,
+                bottleneck_ch - half,
+                kernel_size=3,
+                stride=1,
+                padding=2,
+                dilation=2,
+                groups=bottleneck_ch - half,
+                bias=False,
+            ),
+            nn.BatchNorm2d(bottleneck_ch - half),
             nn.SiLU(inplace=True),
         )
-        self.proj = nn.Conv2d(c_p3, c_p3, kernel_size=1, bias=True)
+        self.proj = nn.Conv2d(bottleneck_ch, c_p3, kernel_size=1, bias=True)
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
         self.energy_scale = nn.Parameter(torch.zeros(1, c_p3, 1, 1))
