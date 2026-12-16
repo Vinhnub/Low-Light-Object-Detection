@@ -766,10 +766,14 @@ class BaseModel(nn.Module):
         phys_p3 = None
         cues_p3 = None
         phys_n4 = None
+        z_scene = None
         boundary_adapter = getattr(self, "boundary_adapter", None)
         pan_fusion = getattr(self, "pan_physics_fusion", None)
+        fpn_p4_idx = getattr(self, "_fpn_p4_idx", -1)
         pan_n4_idx = getattr(self, "_pan_n4_idx", -1)
         pan_n5_idx = getattr(self, "_pan_n5_idx", -1)
+        lat_idx = getattr(self, "_lat_p2n3_idx", -1)
+        lat_mod = self.model[lat_idx] if (0 <= lat_idx < len(self.model)) else None
         for m in self.model:
             if m.f != -1:
                 x = (
@@ -782,17 +786,37 @@ class BaseModel(nn.Module):
             elif isinstance(m, LateralP2N3IGSCGA):
                 x = m(x, raw_img=raw_img, isp_img=isp_img)
                 phys_p3, cues_p3 = m.pop_phys_outputs()
+                if pan_fusion is not None and pan_fusion.use_bi_fpn:
+                    if z_scene is None:
+                        z_scene = pan_fusion.encode_scene(cues_p3, x.dtype)
+                    x = pan_fusion.modulate_n3(x, z_scene)
             elif isinstance(m, Detect) and boundary_adapter is not None:
                 box_feats = boundary_adapter(x, phys_p3 if phys_p3 is not None else x[0])
                 x = m(x, box_feats=box_feats)
             else:
                 x = m(x)
 
-            if pan_fusion is not None and phys_p3 is not None:
-                if m.i == pan_n4_idx:
-                    x, phys_n4 = pan_fusion.forward_n4(x, phys_p3, cues_p3)
+            if pan_fusion is not None:
+                if (
+                    m.i == fpn_p4_idx
+                    and pan_fusion.use_bi_fpn
+                    and lat_mod is not None
+                    and (lat_mod.use_illum or lat_mod.use_edge)
+                ):
+                    phys_p3, cues_p3 = lat_mod.precompute_physics(
+                        raw_img=raw_img,
+                        isp_img=isp_img,
+                        target_hw=(x.shape[-2] * 2, x.shape[-1] * 2),
+                        feat_dtype=x.dtype,
+                    )
+                    if phys_p3 is not None:
+                        x, phys_n4, z_scene = pan_fusion.forward_fp4(x, phys_p3, cues_p3)
+                elif m.i == pan_n4_idx and phys_p3 is not None:
+                    x, phys_n4 = pan_fusion.forward_n4(
+                        x, phys_p3, cues_p3, phys_n4=phys_n4, z_scene=z_scene
+                    )
                 elif m.i == pan_n5_idx and phys_n4 is not None:
-                    x = pan_fusion.forward_n5(x, phys_n4, cues_p3)
+                    x = pan_fusion.forward_n5(x, phys_n4, cues_p3, z_scene=z_scene)
 
             y.append(x if m.i in self.save else None)
         return x
@@ -853,6 +877,7 @@ class DetectionModel(BaseModel):
         use_p2n3_edge: bool = False,
         use_p2n3_boundary: bool = False,
         use_p2n3_pan_fusion: bool = False,
+        use_p2n3_bi_physics: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -902,11 +927,13 @@ class DetectionModel(BaseModel):
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_boundary": bool(use_p2n3_boundary),
             "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
+            "use_p2n3_bi_physics": bool(use_p2n3_bi_physics),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
         p2n3_kwargs = {
             "use_illum": bool(use_p2n3_illum),
             "use_edge": bool(use_p2n3_edge),
+            "use_axial_edge": bool(use_p2n3_bi_physics),
             "prior_alpha_init": float(p2n3_alpha_init),
             "in_channels": ch,
         }
@@ -940,10 +967,14 @@ class DetectionModel(BaseModel):
         else:
             self.boundary_adapter = None
 
+        self._fpn_p4_idx: int = -1
         self._pan_n4_idx: int = -1
         self._pan_n5_idx: int = -1
+        self._lat_p2n3_idx: int = int(lat_mod.i) if lat_mod is not None else -1
+        bi_fpn_active = bool(use_p2n3_bi_physics) and (bool(use_p2n3_illum) or bool(use_p2n3_edge))
+        pan_active = bool(use_p2n3_pan_fusion) or bool(use_p2n3_bi_physics)
         if (
-            use_p2n3_pan_fusion
+            pan_active
             and isinstance(m, Detect)
             and isinstance(m.f, (list, tuple))
             and len(m.f) >= 3
@@ -953,12 +984,22 @@ class DetectionModel(BaseModel):
             cue_ch = int(lat_mod.extra_cue_ch) if lat_mod is not None else 0
             self._pan_n4_idx = int(m.f[1])
             self._pan_n5_idx = int(m.f[2])
+            if bi_fpn_active and self._pan_n4_idx > 0:
+                concat_n4 = self.model[self._pan_n4_idx - 1]
+                if (
+                    isinstance(concat_n4, Concat)
+                    and isinstance(concat_n4.f, (list, tuple))
+                    and len(concat_n4.f) >= 2
+                ):
+                    self._fpn_p4_idx = int(concat_n4.f[1])
             self.pan_physics_fusion: Optional[PANPhysicsGuidedFusion] = PANPhysicsGuidedFusion(
+                n3_ch=neck_channels[0],
                 n4_ch=neck_channels[1],
                 n5_ch=neck_channels[2],
                 phys_ch=phys_ch,
                 cue_ch=cue_ch,
                 alpha_init=float(p2n3_alpha_init),
+                use_bi_fpn=(bi_fpn_active and self._fpn_p4_idx >= 0),
             )
         else:
             self.pan_physics_fusion = None
@@ -1224,6 +1265,7 @@ class YOLOv11Neck(nn.Module):
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
+        use_p2n3_bi_physics: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1254,6 +1296,7 @@ class YOLOv11Neck(nn.Module):
             gamma_init=0.1,
             use_illum=use_p2n3_illum,
             use_edge=use_p2n3_edge,
+            use_axial_edge=use_p2n3_bi_physics,
             prior_alpha_init=p2n3_alpha_init,
         )  # Layer 17 (Lateral P2->N3 IG-SCGA Adapter)
 
@@ -1263,15 +1306,19 @@ class YOLOv11Neck(nn.Module):
 
         self.down_p4 = Conv(c4_out, c4_out, k=3, s=2)  # Layer 21
         self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 23 (N5/32)
+        bi_fpn_active = bool(use_p2n3_bi_physics) and (bool(use_p2n3_illum) or bool(use_p2n3_edge))
+        pan_active = bool(use_p2n3_pan_fusion) or bool(use_p2n3_bi_physics)
         self.pan_physics_fusion: Optional[PANPhysicsGuidedFusion] = (
             PANPhysicsGuidedFusion(
+                n3_ch=c3_out,
                 n4_ch=c4_out,
                 n5_ch=c5_out,
                 phys_ch=self.attn_p3.phys_out_ch,
                 cue_ch=self.attn_p3.extra_cue_ch,
                 alpha_init=float(p2n3_alpha_init),
+                use_bi_fpn=bi_fpn_active,
             )
-            if use_p2n3_pan_fusion
+            if pan_active
             else None
         )
 
@@ -1294,21 +1341,42 @@ class YOLOv11Neck(nn.Module):
 
         # Top-down FPN
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
+        phys_p3, cues_p3, phys_n4, z_scene = None, None, None, None
+        if (
+            self.pan_physics_fusion is not None
+            and self.pan_physics_fusion.use_bi_fpn
+            and (self.attn_p3.use_illum or self.attn_p3.use_edge)
+        ):
+            phys_p3, cues_p3 = self.attn_p3.precompute_physics(
+                raw_img=raw_img,
+                isp_img=isp_img,
+                target_hw=(f_p4.shape[-2] * 2, f_p4.shape[-1] * 2),
+                feat_dtype=f_p4.dtype,
+            )
+            if phys_p3 is not None:
+                f_p4, phys_n4, z_scene = self.pan_physics_fusion.forward_fp4(
+                    f_p4, phys_p3, cues_p3
+                )
+
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
-        phys_p3, cues_p3 = None, None
         if p2 is not None:
             n3 = self.attn_p3([n3, p2], raw_img=raw_img, isp_img=isp_img)
             phys_p3, cues_p3 = self.attn_p3.pop_phys_outputs()
+            if self.pan_physics_fusion is not None and self.pan_physics_fusion.use_bi_fpn:
+                if z_scene is None:
+                    z_scene = self.pan_physics_fusion.encode_scene(cues_p3, n3.dtype)
+                n3 = self.pan_physics_fusion.modulate_n3(n3, z_scene)
         self._last_phys_p3 = phys_p3
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
-        phys_n4 = None
         if self.pan_physics_fusion is not None and phys_p3 is not None:
-            n4, phys_n4 = self.pan_physics_fusion.forward_n4(n4, phys_p3, cues_p3)
+            n4, phys_n4 = self.pan_physics_fusion.forward_n4(
+                n4, phys_p3, cues_p3, phys_n4=phys_n4, z_scene=z_scene
+            )
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
         if self.pan_physics_fusion is not None and phys_n4 is not None:
-            n5 = self.pan_physics_fusion.forward_n5(n5, phys_n4, cues_p3)
+            n5 = self.pan_physics_fusion.forward_n5(n5, phys_n4, cues_p3, z_scene=z_scene)
 
         return [n3, n4, n5]
 
@@ -1335,6 +1403,7 @@ class YOLOv11(nn.Module):
         use_p2n3_edge: bool = False,
         use_p2n3_boundary: bool = False,
         use_p2n3_pan_fusion: bool = False,
+        use_p2n3_bi_physics: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1358,6 +1427,7 @@ class YOLOv11(nn.Module):
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_boundary": bool(use_p2n3_boundary),
             "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
+            "use_p2n3_bi_physics": bool(use_p2n3_bi_physics),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
 
@@ -1388,6 +1458,7 @@ class YOLOv11(nn.Module):
             use_p2n3_illum=use_p2n3_illum,
             use_p2n3_edge=use_p2n3_edge,
             use_p2n3_pan_fusion=use_p2n3_pan_fusion,
+            use_p2n3_bi_physics=use_p2n3_bi_physics,
             p2n3_alpha_init=p2n3_alpha_init,
         )
         self.head = Detect(

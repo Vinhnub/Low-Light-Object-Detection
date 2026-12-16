@@ -258,6 +258,12 @@ def option():
         help="Stage 3B (Huong A): Enable lightweight BN-free Physics-Guided Fusion (Illum+Edge) on PAN Neck N4 (40x40) & N5 (20x20) (default: False)",
     )
     parser.add_argument(
+        "--use_p2n3_bi_physics",
+        type=_str2bool,
+        default=False,
+        help="Stage 4: Bi-Directional FPN(F_P4)+PAN(N4/N5) Physics Fusion + Axial Edge in L17 + Global Scene-Darkness Channel Modulation across N3/N4/N5 (default: False)",
+    )
+    parser.add_argument(
         "--p2n3_alpha_init",
         type=float,
         default=0.1,

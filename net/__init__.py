@@ -122,6 +122,7 @@ def build_yolo_model(
     use_p2n3_edge: Optional[bool] = None,
     use_p2n3_boundary: Optional[bool] = None,
     use_p2n3_pan_fusion: Optional[bool] = None,
+    use_p2n3_bi_physics: Optional[bool] = None,
     p2n3_alpha_init: Optional[float] = None,
 ) -> nn.Module:
     """
@@ -152,6 +153,8 @@ def build_yolo_model(
                 kwargs["use_p2n3_boundary"] = use_p2n3_boundary
             if use_p2n3_pan_fusion is not None:
                 kwargs["use_p2n3_pan_fusion"] = use_p2n3_pan_fusion
+            if use_p2n3_bi_physics is not None:
+                kwargs["use_p2n3_bi_physics"] = use_p2n3_bi_physics
             if p2n3_alpha_init is not None:
                 kwargs["p2n3_alpha_init"] = p2n3_alpha_init
             return Yolov11.DetectionModel(**kwargs)
@@ -181,6 +184,8 @@ def build_yolo_model(
             kwargs["use_p2n3_boundary"] = use_p2n3_boundary
         if use_p2n3_pan_fusion is not None:
             kwargs["use_p2n3_pan_fusion"] = use_p2n3_pan_fusion
+        if use_p2n3_bi_physics is not None:
+            kwargs["use_p2n3_bi_physics"] = use_p2n3_bi_physics
         if p2n3_alpha_init is not None:
             kwargs["p2n3_alpha_init"] = p2n3_alpha_init
     return builder(**kwargs)
