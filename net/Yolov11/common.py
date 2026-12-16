@@ -2023,6 +2023,7 @@ class PANPhysicsGuidedFusion(nn.Module):
         strip_kernel: int = 5,
         alpha_init: float = 0.1,
         use_bi_fpn: bool = False,
+        use_scene_se: bool = False,
         n3_ch: int = 128,
     ):
         super().__init__()
@@ -2034,6 +2035,7 @@ class PANPhysicsGuidedFusion(nn.Module):
         self.cue_ch = int(cue_ch)
         self.phys_mid_ch = int(phys_mid_ch)
         self.use_bi_fpn = bool(use_bi_fpn)
+        self.use_scene_se = bool(use_scene_se) or self.use_bi_fpn
         gn = 8 if self.phys_mid_ch % 8 == 0 else (4 if self.phys_mid_ch % 4 == 0 else 1)
 
         self.down_n4 = nn.Sequential(
@@ -2088,17 +2090,18 @@ class PANPhysicsGuidedFusion(nn.Module):
                 strip_kernel=strip_kernel,
                 alpha_init=alpha_init,
             )
+        else:
+            self.fuse_fp4 = None
+
+        if self.use_scene_se and self.cue_ch > 0:
             self.scene_se: Optional[SceneDarknessChannelModulator] = (
                 SceneDarknessChannelModulator(
                     scale_channels=(self.n3_ch, self.n4_ch, self.n5_ch),
                     cue_ch=self.cue_ch,
                     alpha_init=alpha_init,
                 )
-                if self.cue_ch > 0
-                else None
             )
         else:
-            self.fuse_fp4 = None
             self.scene_se = None
 
     def reset_physics_priors(self) -> None:
