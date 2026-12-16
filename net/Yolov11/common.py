@@ -1293,6 +1293,7 @@ class LateralP2N3IGSCGA(nn.Module):
         use_illum: bool = False,
         use_edge: bool = False,
         use_axial_edge: bool = False,
+        use_ms_wavelet: bool = False,
         prior_alpha_init: float = 0.1,
         in_channels: int = 3,
     ):
@@ -1301,6 +1302,7 @@ class LateralP2N3IGSCGA(nn.Module):
         self.use_illum = bool(use_illum)
         self.use_edge = bool(use_edge)
         self.use_axial_edge = bool(use_axial_edge) and self.use_edge
+        self.use_ms_wavelet = bool(use_ms_wavelet)
         self.prior_alpha_init = float(prior_alpha_init)
         self.in_channels = int(in_channels)
         self.phys_out_ch = (32 if self.use_illum else 0) + (32 if self.use_edge else 0)
@@ -1308,6 +1310,15 @@ class LateralP2N3IGSCGA(nn.Module):
             self.phys_out_ch = int(c_n3)
         self._last_phys_feat: Optional[torch.Tensor] = None
         self._last_extra_cues: Optional[torch.Tensor] = None
+        self._last_ms_outputs: Optional[
+            Tuple[
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+            ]
+        ] = None
         self._precomputed_priors: Optional[
             Tuple[
                 Optional[torch.Tensor],
@@ -1317,7 +1328,8 @@ class LateralP2N3IGSCGA(nn.Module):
             ]
         ] = None
 
-        extra_cue_ch = (3 if self.use_illum else 0) + (3 if self.use_edge else 0)
+        illum_cue_ch = (4 if self.use_ms_wavelet else 3) if self.use_illum else 0
+        extra_cue_ch = illum_cue_ch + (3 if self.use_edge else 0)
         self.extra_cue_ch = int(extra_cue_ch)
         self.p2_down = nn.Sequential(
             nn.Conv2d(c_p2 * 4, c_n3, kernel_size=1, bias=False),
@@ -1325,12 +1337,13 @@ class LateralP2N3IGSCGA(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        # Stage 1: Retinex Illumination Prior (H/2 -> H/4 -> H/8=80x80)
+        # Stage 1 / Stage 5: (Multi-Scale) Retinex Illumination Prior (H/2 -> H/4 -> H/8=80x80)
         if self.use_illum:
             illum_ch = 32
+            illum_in_ch = self.in_channels + (3 if self.use_ms_wavelet else 2)
             self.illum_encoder = nn.Sequential(
                 nn.Conv2d(
-                    self.in_channels + 2,
+                    illum_in_ch,
                     illum_ch,
                     kernel_size=3,
                     stride=2,
@@ -1434,6 +1447,39 @@ class LateralP2N3IGSCGA(nn.Module):
                 self.edge_dw_v = None
                 self.edge_ax_mix = None
                 self.alpha_edge_ax = None
+
+            if self.use_ms_wavelet:
+                ms_ch = 24
+                self.haar_thresh_l2 = nn.Conv2d(1, 3 * self.in_channels, kernel_size=1, bias=True)
+                self.haar_thresh_l3 = nn.Conv2d(1, 3 * self.in_channels, kernel_size=1, bias=True)
+
+                def _make_ms_edge_enc() -> nn.Sequential:
+                    return nn.Sequential(
+                        nn.Conv2d(4 * self.in_channels, ms_ch, kernel_size=1, bias=False),
+                        nn.GroupNorm(8, ms_ch),
+                        nn.SiLU(inplace=True),
+                        nn.Conv2d(
+                            ms_ch,
+                            ms_ch,
+                            kernel_size=3,
+                            stride=2,
+                            padding=1,
+                            groups=ms_ch,
+                            padding_mode="replicate",
+                            bias=False,
+                        ),
+                        nn.Conv2d(ms_ch, ms_ch, kernel_size=1, bias=False),
+                        nn.GroupNorm(8, ms_ch),
+                        nn.SiLU(inplace=True),
+                    )
+
+                self.edge_enc_l2 = _make_ms_edge_enc()
+                self.edge_enc_l3 = _make_ms_edge_enc()
+            else:
+                self.haar_thresh_l2 = None
+                self.haar_thresh_l3 = None
+                self.edge_enc_l2 = None
+                self.edge_enc_l3 = None
         else:
             self.haar_thresh_conv = None
             self.edge_encoder = None
@@ -1443,6 +1489,10 @@ class LateralP2N3IGSCGA(nn.Module):
             self.edge_dw_v = None
             self.edge_ax_mix = None
             self.alpha_edge_ax = None
+            self.haar_thresh_l2 = None
+            self.haar_thresh_l3 = None
+            self.edge_enc_l2 = None
+            self.edge_enc_l3 = None
 
         self.igscga = IGSCGA(
             dim=c_n3,
@@ -1468,9 +1518,10 @@ class LateralP2N3IGSCGA(nn.Module):
             if self.alpha_illum_b is not None:
                 self.alpha_illum_b.data.fill_(self.prior_alpha_init)
         if self.use_edge:
-            if self.haar_thresh_conv is not None:
-                nn.init.constant_(self.haar_thresh_conv.weight, 0.15)
-                nn.init.constant_(self.haar_thresh_conv.bias, -2.5)
+            for tc in (self.haar_thresh_conv, self.haar_thresh_l2, self.haar_thresh_l3):
+                if tc is not None:
+                    nn.init.constant_(tc.weight, 0.15)
+                    nn.init.constant_(tc.bias, -2.5)
             if self.edge_proj is not None:
                 nn.init.kaiming_normal_(self.edge_proj.weight, mode="fan_out", nonlinearity="linear")
                 if self.edge_proj.bias is not None:
@@ -1480,6 +1531,55 @@ class LateralP2N3IGSCGA(nn.Module):
             if self.alpha_edge_ax is not None:
                 self.alpha_edge_ax.data.fill_(self.prior_alpha_init)
 
+    def _haar_level(
+        self,
+        sig: torch.Tensor,
+        d_map: torch.Tensor,
+        thresh_conv: nn.Conv2d,
+        feat_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single 2x2 Haar Wavelet decomposition + Darkness-Adaptive soft-thresholding."""
+        h, w = sig.shape[-2], sig.shape[-1]
+        h2, w2 = max(2, (h // 2) * 2), max(2, (w // 2) * 2)
+        if h2 != h or w2 != w:
+            sig = F.interpolate(sig, size=(h2, w2), mode="bilinear", align_corners=False)
+        if d_map.shape[-2:] != (h2, w2):
+            d_map = F.interpolate(d_map, size=(h2, w2), mode="bilinear", align_corners=False)
+        subbands = F.conv2d(
+            sig,
+            self.haar_weight.to(dtype=feat_dtype),
+            stride=2,
+            groups=self.in_channels,
+        ).view(sig.shape[0], self.in_channels, 4, h2 // 2, w2 // 2)
+        ll = subbands[:, :, 0]
+        high = subbands[:, :, 1:].reshape(sig.shape[0], 3 * self.in_channels, h2 // 2, w2 // 2)
+
+        d_down = F.avg_pool2d(d_map.to(dtype=feat_dtype), kernel_size=2, stride=2)
+        tau = 0.25 * F.softplus(thresh_conv(d_down))
+        high_clean = torch.sign(high) * F.relu(high.abs() - tau)
+
+        hc_fp32 = high_clean.float().view(sig.shape[0], self.in_channels, 3, h2 // 2, w2 // 2)
+        e_h = hc_fp32[:, :, 0].abs().mean(dim=1, keepdim=True)
+        e_v = hc_fp32[:, :, 1].abs().mean(dim=1, keepdim=True)
+        e_mag = hc_fp32.abs().mean(dim=(1, 2), keepdim=False).unsqueeze(1)
+        edge_cues = torch.cat((e_h, e_v, e_mag), dim=1)
+        return ll, high_clean, edge_cues, d_down
+
+    @staticmethod
+    def _msr_illumination(v_map: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fast 3-scale Retinex illumination pyramid (local k=7, mid s2+k=11, macro s4+k=11) in FP32."""
+        hw = v_map.shape[-2:]
+        l_loc = F.avg_pool2d(F.pad(v_map, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
+        v_s2 = F.avg_pool2d(v_map, kernel_size=2, stride=2)
+        l_mid = F.avg_pool2d(F.pad(v_s2, (5, 5, 5, 5), mode="replicate"), kernel_size=11, stride=1)
+        l_mid = F.interpolate(l_mid, size=hw, mode="bilinear", align_corners=False)
+        v_s4 = F.avg_pool2d(v_s2, kernel_size=2, stride=2)
+        l_mac = F.avg_pool2d(F.pad(v_s4, (5, 5, 5, 5), mode="replicate"), kernel_size=11, stride=1)
+        l_mac = F.interpolate(l_mac, size=hw, mode="bilinear", align_corners=False)
+        l_msr = (l_loc + l_mid + l_mac) / 3.0
+        delta_l = torch.tanh(2.0 * (l_loc - l_mac))
+        return l_msr, delta_l, l_loc
+
     def _compute_physics_priors(
         self,
         raw_img: Optional[torch.Tensor],
@@ -1488,6 +1588,7 @@ class LateralP2N3IGSCGA(nn.Module):
         feat_dtype: torch.dtype,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Compute illumination features, edge features, and spatial gate extra cues at `target_hw`."""
+        self._last_ms_outputs = None
         if not (self.use_illum or self.use_edge):
             return None, None, None
         img_isp = isp_img if isp_img is not None else raw_img
@@ -1500,24 +1601,40 @@ class LateralP2N3IGSCGA(nn.Module):
             raw_half = F.avg_pool2d(img_raw.float().clamp(0.0, 1.0), kernel_size=2, stride=2)
             isp_half = F.avg_pool2d(img_isp.float().clamp(0.0, 1.0), kernel_size=2, stride=2)
             v_raw = raw_half.amax(dim=1, keepdim=True)
-            l_raw = F.avg_pool2d(F.pad(v_raw, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
-            d_raw = (1.0 - l_raw).clamp(0.0, 1.0)
-
             v_isp = isp_half.amax(dim=1, keepdim=True)
-            l_isp = F.avg_pool2d(F.pad(v_isp, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
-            r_isp = torch.tanh(0.5 * (torch.log(isp_half + 1e-2) - torch.log(l_isp + 1e-2)))
+            if self.use_ms_wavelet:
+                l_raw, delta_l, _ = self._msr_illumination(v_raw)
+                d_raw = (1.0 - l_raw).clamp(0.0, 1.0)
+                l_isp, _, _ = self._msr_illumination(v_isp)
+                r_isp = torch.tanh(0.5 * (torch.log(isp_half + 1e-2) - torch.log(l_isp + 1e-2)))
+            else:
+                l_raw = F.avg_pool2d(F.pad(v_raw, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
+                d_raw = (1.0 - l_raw).clamp(0.0, 1.0)
+                l_isp = F.avg_pool2d(F.pad(v_isp, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
+                r_isp = torch.tanh(0.5 * (torch.log(isp_half + 1e-2) - torch.log(l_isp + 1e-2)))
+                delta_l = None
 
         extra_cue_parts: List[torch.Tensor] = []
         f_illum: Optional[torch.Tensor] = None
         f_edge: Optional[torch.Tensor] = None
+        illum_cues_raw: Optional[torch.Tensor] = None
+        f_edge_l2: Optional[torch.Tensor] = None
+        edge_cues_l2: Optional[torch.Tensor] = None
+        f_edge_l3: Optional[torch.Tensor] = None
+        edge_cues_l3: Optional[torch.Tensor] = None
 
         if self.use_illum and self.illum_encoder is not None:
-            illum_in = torch.cat((r_isp, l_isp, d_raw), dim=1).to(dtype=feat_dtype)
+            if self.use_ms_wavelet and delta_l is not None:
+                illum_in = torch.cat((r_isp, l_isp, d_raw, delta_l), dim=1).to(dtype=feat_dtype)
+                illum_cues_raw = torch.cat((l_raw, d_raw, l_isp, delta_l), dim=1)
+            else:
+                illum_in = torch.cat((r_isp, l_isp, d_raw), dim=1).to(dtype=feat_dtype)
+                illum_cues_raw = torch.cat((l_raw, d_raw, l_isp), dim=1)
             f_illum = self.illum_encoder(illum_in)
             if f_illum.shape[-2:] != target_hw:
                 f_illum = F.interpolate(f_illum, size=target_hw, mode="bilinear", align_corners=False)
             illum_cues = F.interpolate(
-                torch.cat((l_raw, d_raw, l_isp), dim=1),
+                illum_cues_raw,
                 size=target_hw,
                 mode="bilinear",
                 align_corners=False,
@@ -1526,25 +1643,10 @@ class LateralP2N3IGSCGA(nn.Module):
 
         if self.use_edge and self.edge_encoder is not None and self.haar_thresh_conv is not None:
             sig = (r_isp if self.use_illum else isp_half).to(dtype=feat_dtype)
-            h, w = sig.shape[-2], sig.shape[-1]
-            h2, w2 = (h // 2) * 2, (w // 2) * 2
-            d_half = d_raw
-            if h2 != h or w2 != w:
-                sig = sig[..., :h2, :w2]
-                d_half = d_half[..., :h2, :w2]
-            subbands = F.conv2d(
-                sig,
-                self.haar_weight.to(dtype=feat_dtype),
-                stride=2,
-                groups=self.in_channels,
-            ).view(sig.shape[0], self.in_channels, 4, h2 // 2, w2 // 2)
-            ll = subbands[:, :, 0]
-            high = subbands[:, :, 1:].reshape(sig.shape[0], 3 * self.in_channels, h2 // 2, w2 // 2)
-
-            d_p2 = F.avg_pool2d(d_half.to(dtype=feat_dtype), kernel_size=2, stride=2)
-            tau = 0.25 * F.softplus(self.haar_thresh_conv(d_p2))
-            high_clean = torch.sign(high) * F.relu(high.abs() - tau)
-            f_edge = self.edge_encoder(torch.cat((ll, high_clean), dim=1))
+            ll1, high1_clean, edge_cues_1_raw, d_p2 = self._haar_level(
+                sig, d_raw, self.haar_thresh_conv, feat_dtype
+            )
+            f_edge = self.edge_encoder(torch.cat((ll1, high1_clean), dim=1))
             if f_edge.shape[-2:] != target_hw:
                 f_edge = F.interpolate(f_edge, size=target_hw, mode="bilinear", align_corners=False)
             if (
@@ -1558,21 +1660,52 @@ class LateralP2N3IGSCGA(nn.Module):
                     self.edge_dw_h(f_edge) + self.edge_dw_v(f_edge)
                 )
 
-            # Explicit directional physical edge cues (H, V, Mag) at target_hw for IGSCGA spatial_gate
-            hc_fp32 = high_clean.float().view(sig.shape[0], self.in_channels, 3, h2 // 2, w2 // 2)
-            e_h = hc_fp32[:, :, 0].abs().mean(dim=1, keepdim=True)
-            e_v = hc_fp32[:, :, 1].abs().mean(dim=1, keepdim=True)
-            e_mag = hc_fp32.abs().mean(dim=(1, 2), keepdim=False).unsqueeze(1)
             edge_cues = F.interpolate(
-                torch.cat((e_h, e_v, e_mag), dim=1),
+                edge_cues_1_raw,
                 size=target_hw,
                 mode="bilinear",
                 align_corners=False,
             )
             extra_cue_parts.append(edge_cues)
 
+            # Stage 5: True Level-2 (40x40 -> N4) & Level-3 (20x20 -> N5) Mallat Haar Pyramid
+            if (
+                self.use_ms_wavelet
+                and self.haar_thresh_l2 is not None
+                and self.haar_thresh_l3 is not None
+                and self.edge_enc_l2 is not None
+                and self.edge_enc_l3 is not None
+            ):
+                ll2, high2_clean, edge_cues_l2, d_p3 = self._haar_level(
+                    ll1, d_p2, self.haar_thresh_l2, feat_dtype
+                )
+                f_edge_l2 = self.edge_enc_l2(torch.cat((ll2, high2_clean), dim=1))
+                ll3, high3_clean, edge_cues_l3, _ = self._haar_level(
+                    ll2, d_p3, self.haar_thresh_l3, feat_dtype
+                )
+                f_edge_l3 = self.edge_enc_l3(torch.cat((ll3, high3_clean), dim=1))
+
+        if self.use_ms_wavelet:
+            self._last_ms_outputs = (f_edge_l2, edge_cues_l2, f_edge_l3, edge_cues_l3, illum_cues_raw)
+
         extra_cues = torch.cat(extra_cue_parts, dim=1) if extra_cue_parts else None
         return f_illum, f_edge, extra_cues
+
+    def pop_ms_outputs(
+        self,
+    ) -> Optional[
+        Tuple[
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+        ]
+    ]:
+        """Return and clear Stage 5 multi-scale Haar (L2/L3) & MSR illumination cue outputs."""
+        out = self._last_ms_outputs
+        self._last_ms_outputs = None
+        return out
 
     def precompute_physics(
         self,
@@ -2024,7 +2157,11 @@ class PANPhysicsGuidedFusion(nn.Module):
         alpha_init: float = 0.1,
         use_bi_fpn: bool = False,
         use_scene_se: bool = False,
+        use_ms_wavelet: bool = False,
+        has_ms_edge: bool = False,
         n3_ch: int = 128,
+        p3_ch: int = 256,
+        p4_ch: int = 256,
     ):
         super().__init__()
         self.is_new_module = True
@@ -2034,8 +2171,11 @@ class PANPhysicsGuidedFusion(nn.Module):
         self.phys_ch = int(phys_ch)
         self.cue_ch = int(cue_ch)
         self.phys_mid_ch = int(phys_mid_ch)
+        self.alpha_init = float(alpha_init)
         self.use_bi_fpn = bool(use_bi_fpn)
         self.use_scene_se = bool(use_scene_se) or self.use_bi_fpn
+        self.use_ms_wavelet = bool(use_ms_wavelet)
+        self.has_ms_edge = bool(has_ms_edge) and self.use_ms_wavelet
         gn = 8 if self.phys_mid_ch % 8 == 0 else (4 if self.phys_mid_ch % 4 == 0 else 1)
 
         self.down_n4 = nn.Sequential(
@@ -2104,6 +2244,46 @@ class PANPhysicsGuidedFusion(nn.Module):
         else:
             self.scene_se = None
 
+        # Stage 5: Lossless High-Res Lateral Skip (P3->N4, P4->N5) + Multi-Level Haar Wavelet fusion
+        if self.use_ms_wavelet:
+            self.p3_lat_pre = nn.Sequential(
+                nn.Conv2d(int(p3_ch), self.phys_mid_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(gn, self.phys_mid_ch),
+                nn.SiLU(inplace=True),
+            )
+            self.p3_lat_post = nn.Sequential(
+                nn.Conv2d(self.phys_mid_ch * 4, self.phys_mid_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(gn, self.phys_mid_ch),
+                nn.SiLU(inplace=True),
+            )
+            self.p4_lat_pre = nn.Sequential(
+                nn.Conv2d(int(p4_ch), self.phys_mid_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(gn, self.phys_mid_ch),
+                nn.SiLU(inplace=True),
+            )
+            self.p4_lat_post = nn.Sequential(
+                nn.Conv2d(self.phys_mid_ch * 4, self.phys_mid_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(gn, self.phys_mid_ch),
+                nn.SiLU(inplace=True),
+            )
+            self.alpha_lat_n4 = nn.Parameter(torch.tensor(self.alpha_init))
+            self.alpha_lat_n5 = nn.Parameter(torch.tensor(self.alpha_init))
+            if self.has_ms_edge:
+                self.alpha_w2 = nn.Parameter(torch.tensor(self.alpha_init))
+                self.alpha_w3 = nn.Parameter(torch.tensor(self.alpha_init))
+            else:
+                self.alpha_w2 = None
+                self.alpha_w3 = None
+        else:
+            self.p3_lat_pre = None
+            self.p3_lat_post = None
+            self.p4_lat_pre = None
+            self.p4_lat_post = None
+            self.alpha_lat_n4 = None
+            self.alpha_lat_n5 = None
+            self.alpha_w2 = None
+            self.alpha_w3 = None
+
     def reset_physics_priors(self) -> None:
         self.fuse_n4.reset_physics_priors()
         self.fuse_n5.reset_physics_priors()
@@ -2111,6 +2291,48 @@ class PANPhysicsGuidedFusion(nn.Module):
             self.fuse_fp4.reset_physics_priors()
         if self.scene_se is not None:
             self.scene_se.reset_physics_priors()
+        for param in (self.alpha_lat_n4, self.alpha_lat_n5, self.alpha_w2, self.alpha_w3):
+            if param is not None:
+                param.data.fill_(self.alpha_init)
+
+    @staticmethod
+    def _lossless_lateral(
+        high_feat: torch.Tensor,
+        pre: nn.Module,
+        post: nn.Module,
+        target_hw: Tuple[int, int],
+        feat_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        h_b = pre(high_feat.to(dtype=feat_dtype))
+        if h_b.shape[-2] % 2 != 0 or h_b.shape[-1] % 2 != 0:
+            h_b = F.interpolate(
+                h_b, size=(target_hw[0] * 2, target_hw[1] * 2), mode="bilinear", align_corners=False
+            )
+        h_u = post(F.pixel_unshuffle(h_b, 2))
+        if h_u.shape[-2:] != target_hw:
+            h_u = F.interpolate(h_u, size=target_hw, mode="bilinear", align_corners=False)
+        return h_u
+
+    @staticmethod
+    def _compose_scale_cues(
+        illum_cues: Optional[torch.Tensor],
+        edge_cues: Optional[torch.Tensor],
+        target_hw: Tuple[int, int],
+    ) -> Optional[torch.Tensor]:
+        parts: List[torch.Tensor] = []
+        if illum_cues is not None:
+            parts.append(
+                F.interpolate(illum_cues, size=target_hw, mode="bilinear", align_corners=False)
+                if illum_cues.shape[-2:] != target_hw
+                else illum_cues
+            )
+        if edge_cues is not None:
+            parts.append(
+                F.interpolate(edge_cues, size=target_hw, mode="bilinear", align_corners=False)
+                if edge_cues.shape[-2:] != target_hw
+                else edge_cues
+            )
+        return torch.cat(parts, dim=1) if parts else None
 
     def encode_scene(
         self, cues_p3: Optional[torch.Tensor], feat_dtype: torch.dtype
@@ -2148,13 +2370,45 @@ class PANPhysicsGuidedFusion(nn.Module):
         cues_p3: Optional[torch.Tensor] = None,
         phys_n4: Optional[torch.Tensor] = None,
         z_scene: Optional[torch.Tensor] = None,
+        p3_feat: Optional[torch.Tensor] = None,
+        edge_l2: Optional[torch.Tensor] = None,
+        edge_cues_l2: Optional[torch.Tensor] = None,
+        illum_cues: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        target_hw = n4_feat.shape[-2:]
         if phys_n4 is None:
             phys_n4 = self.down_n4(phys_p3.to(dtype=n4_feat.dtype))
-        n4_out = self.fuse_n4(n4_feat, phys_n4, cues_p3)
+        if phys_n4.shape[-2:] != target_hw:
+            phys_n4 = F.interpolate(phys_n4, size=target_hw, mode="bilinear", align_corners=False)
+
+        phys_n4_fused = phys_n4
+        if edge_l2 is not None and self.alpha_w2 is not None:
+            e2 = (
+                F.interpolate(edge_l2, size=target_hw, mode="bilinear", align_corners=False)
+                if edge_l2.shape[-2:] != target_hw
+                else edge_l2
+            )
+            phys_n4_fused = phys_n4_fused + self.alpha_w2.to(dtype=n4_feat.dtype) * e2.to(dtype=n4_feat.dtype)
+        if (
+            p3_feat is not None
+            and self.p3_lat_pre is not None
+            and self.p3_lat_post is not None
+            and self.alpha_lat_n4 is not None
+        ):
+            p3_lat = self._lossless_lateral(
+                p3_feat, self.p3_lat_pre, self.p3_lat_post, target_hw, n4_feat.dtype
+            )
+            phys_n4_fused = phys_n4_fused + self.alpha_lat_n4.to(dtype=n4_feat.dtype) * p3_lat
+
+        cues_n4 = (
+            self._compose_scale_cues(illum_cues, edge_cues_l2, target_hw)
+            if self.use_ms_wavelet
+            else cues_p3
+        )
+        n4_out = self.fuse_n4(n4_feat, phys_n4_fused, cues_n4 if cues_n4 is not None else cues_p3)
         if self.scene_se is not None and z_scene is not None:
             n4_out = self.scene_se.modulate(n4_out, z_scene, scale_idx=1)
-        return n4_out, phys_n4
+        return n4_out, phys_n4_fused
 
     def forward_n5(
         self,
@@ -2162,9 +2416,40 @@ class PANPhysicsGuidedFusion(nn.Module):
         phys_n4: torch.Tensor,
         cues_p3: Optional[torch.Tensor] = None,
         z_scene: Optional[torch.Tensor] = None,
+        p4_feat: Optional[torch.Tensor] = None,
+        edge_l3: Optional[torch.Tensor] = None,
+        edge_cues_l3: Optional[torch.Tensor] = None,
+        illum_cues: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        target_hw = n5_feat.shape[-2:]
         phys_n5 = self.down_n5(phys_n4.to(dtype=n5_feat.dtype))
-        n5_out = self.fuse_n5(n5_feat, phys_n5, cues_p3)
+        if phys_n5.shape[-2:] != target_hw:
+            phys_n5 = F.interpolate(phys_n5, size=target_hw, mode="bilinear", align_corners=False)
+
+        if edge_l3 is not None and self.alpha_w3 is not None:
+            e3 = (
+                F.interpolate(edge_l3, size=target_hw, mode="bilinear", align_corners=False)
+                if edge_l3.shape[-2:] != target_hw
+                else edge_l3
+            )
+            phys_n5 = phys_n5 + self.alpha_w3.to(dtype=n5_feat.dtype) * e3.to(dtype=n5_feat.dtype)
+        if (
+            p4_feat is not None
+            and self.p4_lat_pre is not None
+            and self.p4_lat_post is not None
+            and self.alpha_lat_n5 is not None
+        ):
+            p4_lat = self._lossless_lateral(
+                p4_feat, self.p4_lat_pre, self.p4_lat_post, target_hw, n5_feat.dtype
+            )
+            phys_n5 = phys_n5 + self.alpha_lat_n5.to(dtype=n5_feat.dtype) * p4_lat
+
+        cues_n5 = (
+            self._compose_scale_cues(illum_cues, edge_cues_l3, target_hw)
+            if self.use_ms_wavelet
+            else cues_p3
+        )
+        n5_out = self.fuse_n5(n5_feat, phys_n5, cues_n5 if cues_n5 is not None else cues_p3)
         if self.scene_se is not None and z_scene is not None:
             n5_out = self.scene_se.modulate(n5_out, z_scene, scale_idx=2)
         return n5_out
