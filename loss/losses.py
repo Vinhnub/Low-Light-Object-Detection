@@ -729,10 +729,28 @@ class YOLOv11DetectionLoss(nn.Module):
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
         if isinstance(hyp, dict):
             self.small_box_boost = float(hyp.get("small_box_boost", 0.0) or 0.0)
+            self.v3_dark_vfl = bool(hyp.get("v3_dark_vfl", False))
+            self.vfl_alpha = float(hyp.get("vfl_alpha", 1.65))
+            self.vfl_gamma = float(hyp.get("vfl_gamma", 1.5))
+            self.vfl_neg_floor = float(hyp.get("vfl_neg_floor", 0.35))
+            self.dark_pos_boost = float(hyp.get("dark_pos_boost", 0.25))
+            self.crowd_area_cap = float(hyp.get("crowd_area_cap", 0.25))
         elif hyp is not None:
             self.small_box_boost = float(getattr(hyp, "small_box_boost", 0.0) or 0.0)
+            self.v3_dark_vfl = bool(getattr(hyp, "v3_dark_vfl", False))
+            self.vfl_alpha = float(getattr(hyp, "vfl_alpha", 1.65))
+            self.vfl_gamma = float(getattr(hyp, "vfl_gamma", 1.5))
+            self.vfl_neg_floor = float(getattr(hyp, "vfl_neg_floor", 0.35))
+            self.dark_pos_boost = float(getattr(hyp, "dark_pos_boost", 0.25))
+            self.crowd_area_cap = float(getattr(hyp, "crowd_area_cap", 0.25))
         else:
             self.small_box_boost = 0.0
+            self.v3_dark_vfl = False
+            self.vfl_alpha = 1.65
+            self.vfl_gamma = 1.5
+            self.vfl_neg_floor = 0.35
+            self.dark_pos_boost = 0.25
+            self.crowd_area_cap = 0.25
 
     def preprocess(
         self,
@@ -787,6 +805,7 @@ class YOLOv11DetectionLoss(nn.Module):
         self,
         preds: Union[Dict[str, Any], Tuple[Any, Dict[str, Any]]],
         batch: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        img_luma: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if isinstance(preds, tuple):
             preds = preds[1]
@@ -820,18 +839,55 @@ class YOLOv11DetectionLoss(nn.Module):
         target_scores_sum = max(target_scores.sum(), 1)
         loss = torch.zeros(3, device=device)
 
+        gt_areas = None
+        crowd_damp = None
+        if self.v3_dark_vfl or self.small_box_boost > 0.0:
+            gt_areas = (
+                (target_bboxes[..., 2] - target_bboxes[..., 0]).clamp(min=0.0)
+                * (target_bboxes[..., 3] - target_bboxes[..., 1]).clamp(min=0.0)
+            ) / (imgsz[0] * imgsz[1] + 1e-6)
+
         # Cls loss
-        loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum
+        if self.v3_dark_vfl:
+            bce_raw = self.bce(pred_scores, target_scores.to(dtype))
+            pred_prob = pred_scores.detach().sigmoid()
+            pos_mask = target_scores > 0.0
+
+            # Calibrated Asymmetric Focal-BCE negative weighting:
+            # cuts easy dark-background downward drag while strengthening penalty on confident FPs
+            w_neg = self.vfl_neg_floor + self.vfl_alpha * pred_prob.pow(self.vfl_gamma)
+
+            # Crowd-safe dark/small positive weighting:
+            # boosts dark small/medium objects (< crowd_area_cap) and damps giant crowd boxes (> 0.35)
+            non_crowd = (gt_areas < self.crowd_area_cap).to(dtype)
+            crowd_damp = torch.where(
+                gt_areas > 0.35,
+                torch.full_like(gt_areas, 0.85),
+                torch.ones_like(gt_areas),
+            )
+            if img_luma is not None:
+                dark_f = (1.0 - img_luma.to(device=device, dtype=dtype).view(batch_size, 1)).clamp(0.0, 1.0)
+            else:
+                dark_f = torch.full((batch_size, 1), 0.5, device=device, dtype=dtype)
+            sm_f = 1.0 - (gt_areas / 0.04).clamp(0.0, 1.0)
+            w_pos = (
+                crowd_damp * (1.0 + self.dark_pos_boost * dark_f * non_crowd * (0.5 + 0.5 * sm_f))
+            ).unsqueeze(-1)
+
+            cls_w = torch.where(pos_mask, w_pos, w_neg)
+            loss[1] = (bce_raw * cls_w).sum() / target_scores_sum
+        else:
+            loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum
 
         # Box & DFL/L1 loss
         if fg_mask.sum():
             anchor_w = None
             if self.small_box_boost > 0.0:
-                gt_areas = (
-                    (target_bboxes[..., 2] - target_bboxes[..., 0]).clamp(min=0.0)
-                    * (target_bboxes[..., 3] - target_bboxes[..., 1]).clamp(min=0.0)
-                ) / (imgsz[0] * imgsz[1] + 1e-6)
-                anchor_w = (1.0 + self.small_box_boost * (1.0 - (gt_areas[fg_mask] / 0.01).clamp(0.0, 1.0))).unsqueeze(-1)
+                anchor_w = 1.0 + self.small_box_boost * (1.0 - (gt_areas[fg_mask] / 0.01).clamp(0.0, 1.0))
+            if self.v3_dark_vfl and crowd_damp is not None:
+                anchor_w = crowd_damp[fg_mask] if anchor_w is None else (anchor_w * crowd_damp[fg_mask])
+            if anchor_w is not None:
+                anchor_w = anchor_w.unsqueeze(-1)
             loss[0], loss[2] = self.bbox_loss(
                 pred_distri,
                 pred_bboxes,
@@ -985,5 +1041,8 @@ class ComputeLoss(nn.Module):
         self,
         p: Any,
         targets: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        img_luma: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.family == "yolov11":
+            return self.loss_fn(p, targets, img_luma=img_luma)
         return self.loss_fn(p, targets)

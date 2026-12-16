@@ -249,12 +249,18 @@ def train(epoch, backbone_frozen: bool = False):
                 gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
                 imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
+        img_luma = (
+            (0.299 * imgs[:, 0] + 0.587 * imgs[:, 1] + 0.114 * imgs[:, 2]).mean(dim=(1, 2)).detach()
+            if getattr(opt, "v3_dark_vfl", False)
+            else None
+        )
+
         optimizer.zero_grad(set_to_none=True)
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
-                loss, loss_items = criterion(preds, targets)
+                loss, loss_items = criterion(preds, targets, img_luma=img_luma)
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
@@ -263,7 +269,7 @@ def train(epoch, backbone_frozen: bool = False):
             scaler.update()
         else:
             preds = model(imgs)
-            loss, loss_items = criterion(preds, targets)
+            loss, loss_items = criterion(preds, targets, img_luma=img_luma)
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
@@ -344,6 +350,8 @@ def checkpoint(epoch, lr=None, tag=None):
         "model_name": opt.model,
         "num_classes": len(class_names),
         "llod_enhance": bool(getattr(opt, "llod_enhance", True)),
+        "v3_hdr_stem": bool(getattr(opt, "v3_hdr_stem", False)),
+        "v3_p2_backbone_bridge": bool(getattr(opt, "v3_p2_backbone_bridge", False)),
         "state_dict": eval_model.state_dict(),
         "model_state_dict": model.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -457,6 +465,8 @@ def build_model(num_classes: int):
         modular=opt.modular,
         end2end=opt.end2end,
         llod_enhance=getattr(opt, "llod_enhance", True),
+        v3_hdr_stem=getattr(opt, "v3_hdr_stem", False),
+        v3_p2_backbone_bridge=getattr(opt, "v3_p2_backbone_bridge", False),
     )
 
     if opt.gpu_mode:

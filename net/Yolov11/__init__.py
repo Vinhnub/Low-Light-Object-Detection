@@ -48,6 +48,7 @@ from .common import (
     TransformerBlock,
     TransformerLayer,
     AdaptiveDualRangeYCbCrStem,
+    BackboneP2ToP3EnergyBridge,
     LosslessP2ToP3EdgeBridge,
     DarkContrastGate,
     autopad,
@@ -146,6 +147,7 @@ __all__ = [
     "TransformerBlock",
     "C3TR",
     "AdaptiveDualRangeYCbCrStem",
+    "BackboneP2ToP3EnergyBridge",
     "LosslessP2ToP3EdgeBridge",
     "DarkContrastGate",
     # Heads & Models

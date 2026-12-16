@@ -382,6 +382,54 @@ def option():
         default=0.30,
         help="Extra box loss weighting for small/medium GT boxes (<64x64 at 640px, default: 0.30, 0 disables)",
     )
+    parser.add_argument(
+        "--v3_hdr_stem",
+        type=_str2bool,
+        default=False,
+        help="Enable V3 analytic Soft-Knee Highlight Roll-Off + Local Weber Shadow Lift in LLOD stem",
+    )
+    parser.add_argument(
+        "--v3_p2_backbone_bridge",
+        type=_str2bool,
+        default=False,
+        help="Enable V3 Backbone P2 (L02)->P3 (L04) SPD-Edge Energy Bridge and wider Neck P2 bridge",
+    )
+    parser.add_argument(
+        "--v3_dark_vfl",
+        type=_str2bool,
+        default=False,
+        help="Enable V3 Calibrated Asymmetric Focal-BCE + Crowd-Safe Dark/Small Positive Weighting",
+    )
+    parser.add_argument(
+        "--vfl_alpha",
+        type=float,
+        default=1.65,
+        help="Asymmetric Focal-BCE hard-negative scaling alpha (default: 1.65)",
+    )
+    parser.add_argument(
+        "--vfl_gamma",
+        type=float,
+        default=1.5,
+        help="Asymmetric Focal-BCE focal exponent gamma on negative probabilities (default: 1.5)",
+    )
+    parser.add_argument(
+        "--vfl_neg_floor",
+        type=float,
+        default=0.35,
+        help="Minimum easy-negative floor weight in Asymmetric Focal-BCE to prevent low-conf FP bloat (default: 0.35)",
+    )
+    parser.add_argument(
+        "--dark_pos_boost",
+        type=float,
+        default=0.25,
+        help="Dark & small non-crowd positive classification boost factor in V3 loss (default: 0.25)",
+    )
+    parser.add_argument(
+        "--crowd_area_cap",
+        type=float,
+        default=0.25,
+        help="Normalized GT box area threshold above which dark positive boost is suppressed (default: 0.25)",
+    )
 
     # 5. Data Augmentation & Low-Light Enhancement Curve settings
     parser.add_argument(

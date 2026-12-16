@@ -836,17 +836,23 @@ class C3TR(C3):
 
 class AdaptiveDualRangeYCbCrStem(nn.Module):
     """
-    Zero-initialized FP32 Dual-Range YCbCr Illumination & Chroma Stem Adapter (Fast V2).
+    Zero-initialized FP32 Dual-Range YCbCr Illumination & Chroma Stem Adapter (Fast V2 / HDR V3).
     Computes BT.601 Y/Cb/Cr and dual-range (deep shadow log boost + Reinhard glare suppression)
     cues at 1/4 spatial resolution for high throughput (>=55 FPS), predicting per-channel affine
     gain + bias at exact zero-init residual identity.
+    When `hdr_norm=True` (V3), adds an analytic Soft-Knee Highlight Roll-Off + Local Weber Shadow
+    Lift path gated by zero-init `hdr_alpha` (direct 1st-order gradient from step 0) to suppress
+    extreme LED glare spikes (`Max ~61-78` at L00-L01) while lifting dark boundary contrast.
     """
 
-    def __init__(self, hidden_ch: int = 12):
+    def __init__(self, hidden_ch: int = 12, hdr_norm: bool = False):
         super().__init__()
         self.is_new_module = True
+        self.hdr_norm = bool(hdr_norm)
         self.raw_k_dark = nn.Parameter(torch.tensor(8.0))
         self.raw_k_glare = nn.Parameter(torch.tensor(-0.18))
+        if self.hdr_norm:
+            self.hdr_alpha = nn.Parameter(torch.tensor(0.0))
 
         self.body = nn.Sequential(
             nn.Conv2d(5, hidden_ch, kernel_size=3, stride=1, padding=1, bias=False),
@@ -891,22 +897,107 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
             if delta.shape[-2:] != (h_in, w_in):
                 delta = F.interpolate(delta, size=(h_in, w_in), mode="bilinear", align_corners=False)
 
+            x_base = xf
+            if self.hdr_norm:
+                l_full = F.interpolate(l_loc, size=(h_in, w_in), mode="bilinear", align_corners=False)
+                # Soft-knee highlight roll-off above tau=0.60 (suppresses LED billboard saturation)
+                tau = 0.60
+                y_comp = torch.where(
+                    y > tau,
+                    tau + (1.0 - tau) * 0.60 * torch.tanh((y - tau) / (1.0 - tau + 1e-4)),
+                    y,
+                )
+                # Local shadow lift using smooth 1/4-res illumination field
+                gamma_loc = 1.0 - 0.48 * (1.0 - l_full).clamp(0.0, 1.0).pow(2)
+                y_hdr = y_comp.clamp(1e-5, 1.0).pow(gamma_loc)
+                scale = (y_hdr / (y + 1e-3)).clamp(0.45, 2.60)
+                x_hdr = (xf * scale).clamp(0.0, 1.0)
+                x_base = xf + torch.tanh(self.hdr_alpha) * (x_hdr - xf)
+
             gain = 1.0 + 0.6 * torch.tanh(delta[:, :3])
             bias = 0.25 * torch.tanh(delta[:, 3:6])
-            out = (xf * gain + bias).clamp(0.0, 1.0)
+            out = (x_base * gain + bias).clamp(0.0, 1.0)
         return out.to(x.dtype)
+
+
+class BackboneP2ToP3EnergyBridge(nn.Module):
+    """
+    Zero-initialized Backbone Early P2 (L02, 160x160) -> P3 (L04, 80x80) SPD-Edge & Energy Bridge (V3).
+    Directly cures the L04 L2-energy trough (~0.280) before L04 feeds both Stage 3/4 and Neck N3,
+    using lossless 2x2 Space-to-Depth + multi-dilation (d=1, d=2) depthwise refinement to preserve
+    closely packed small objects (bottles, distant cars/people).
+    """
+
+    def __init__(self, c_p2: int, c_p3: int, mid_p2: int = 48):
+        super().__init__()
+        self.is_new_module = True
+        in_ch = mid_p2 * 5
+
+        self.pre_reduce = nn.Sequential(
+            nn.Conv2d(c_p2, mid_p2, kernel_size=1, bias=False),
+            nn.BatchNorm2d(mid_p2),
+            nn.SiLU(inplace=True),
+        )
+        self.align = nn.Sequential(
+            nn.Conv2d(in_ch, c_p3, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c_p3),
+            nn.SiLU(inplace=True),
+        )
+        # Dual-dilation depthwise split: d=1 sharp local edges, d=2 dense neighbor separation
+        half = c_p3 // 2
+        self.dw_d1 = nn.Sequential(
+            nn.Conv2d(half, half, kernel_size=3, stride=1, padding=1, dilation=1, groups=half, bias=False),
+            nn.BatchNorm2d(half),
+            nn.SiLU(inplace=True),
+        )
+        self.dw_d2 = nn.Sequential(
+            nn.Conv2d(c_p3 - half, c_p3 - half, kernel_size=3, stride=1, padding=2, dilation=2, groups=c_p3 - half, bias=False),
+            nn.BatchNorm2d(c_p3 - half),
+            nn.SiLU(inplace=True),
+        )
+        self.proj = nn.Conv2d(c_p3, c_p3, kernel_size=1, bias=True)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+        self.energy_scale = nn.Parameter(torch.zeros(1, c_p3, 1, 1))
+
+    def forward(self, feat_p3: torch.Tensor, feat_p2: torch.Tensor) -> torch.Tensor:
+        th, tw = feat_p3.shape[-2:]
+        p2 = self.pre_reduce(feat_p2)
+        h2, w2 = p2.shape[-2:]
+        if h2 % 2 != 0 or w2 % 2 != 0:
+            p2 = F.pad(p2, (0, w2 % 2, 0, h2 % 2), mode="replicate")
+
+        spd = torch.cat(
+            [
+                p2[..., 0::2, 0::2],
+                p2[..., 1::2, 0::2],
+                p2[..., 0::2, 1::2],
+                p2[..., 1::2, 1::2],
+            ],
+            dim=1,
+        )
+        edge_hp = F.max_pool2d((p2 - F.avg_pool2d(p2, kernel_size=3, stride=1, padding=1)).abs(), 2, 2)
+        if spd.shape[-2:] != (th, tw):
+            spd = F.interpolate(spd, size=(th, tw), mode="bilinear", align_corners=False)
+            edge_hp = F.interpolate(edge_hp, size=(th, tw), mode="bilinear", align_corners=False)
+
+        x = self.align(torch.cat([spd, edge_hp], dim=1))
+        x1, x2 = x.chunk(2, dim=1)
+        x = torch.cat([self.dw_d1(x1), self.dw_d2(x2)], dim=1)
+        gain = 1.0 + 0.5 * torch.tanh(self.energy_scale)
+        return feat_p3 * gain + self.proj(x)
 
 
 class LosslessP2ToP3EdgeBridge(nn.Module):
     """
     Zero-initialized Fast Lossless Space-to-Depth (SPD) + High-Pass Edge bridge from Backbone P2 (160x160)
-    to Neck N3 (80x80), using pre-reduction (`c_p2 -> c_p2 // 4`) + BatchNorm for low latency.
+    to Neck N3 (80x80), using pre-reduction (`c_p2 -> mid_p2`) + BatchNorm for low latency.
     """
 
-    def __init__(self, c_p2: int, c_n3: int):
+    def __init__(self, c_p2: int, c_n3: int, mid_ratio: float = 0.25):
         super().__init__()
         self.is_new_module = True
-        mid_p2 = max(16, c_p2 // 4)
+        mid_p2 = max(16, int(round(c_p2 * mid_ratio)))
         in_ch = mid_p2 * 5
 
         self.pre_reduce = nn.Sequential(

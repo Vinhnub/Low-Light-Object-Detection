@@ -106,6 +106,24 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    llod_enhance = False
+    v3_hdr_stem = False
+    v3_p2_backbone_bridge = False
+    if isinstance(ckpt_meta, dict):
+        sd = ckpt_meta.get("state_dict") or ckpt_meta.get("model_state_dict") or {}
+        if "llod_enhance" in ckpt_meta:
+            llod_enhance = bool(ckpt_meta["llod_enhance"])
+        elif isinstance(sd, dict):
+            llod_enhance = any(k.startswith("llod_") for k in sd.keys())
+        if "v3_hdr_stem" in ckpt_meta:
+            v3_hdr_stem = bool(ckpt_meta["v3_hdr_stem"])
+        elif isinstance(sd, dict):
+            v3_hdr_stem = any("hdr_alpha" in k for k in sd.keys())
+        if "v3_p2_backbone_bridge" in ckpt_meta:
+            v3_p2_backbone_bridge = bool(ckpt_meta["v3_p2_backbone_bridge"])
+        elif isinstance(sd, dict):
+            v3_p2_backbone_bridge = any(k.startswith("llod_p2_bb_bridge.") for k in sd.keys())
+
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +131,9 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        llod_enhance=llod_enhance,
+        v3_hdr_stem=v3_hdr_stem,
+        v3_p2_backbone_bridge=v3_p2_backbone_bridge,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)

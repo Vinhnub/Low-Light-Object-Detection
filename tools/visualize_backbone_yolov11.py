@@ -374,12 +374,33 @@ def load_yolov11_for_backbone(
     )
     cfg_path = cfg_override if (cfg_override and os.path.exists(cfg_override)) else None
 
+    llod_enhance = False
+    v3_hdr_stem = False
+    v3_p2_backbone_bridge = False
+    if isinstance(ckpt_meta, dict):
+        sd = ckpt_meta.get("state_dict") or ckpt_meta.get("model_state_dict") or {}
+        if "llod_enhance" in ckpt_meta:
+            llod_enhance = bool(ckpt_meta["llod_enhance"])
+        elif isinstance(sd, dict):
+            llod_enhance = any(k.startswith("llod_") for k in sd.keys())
+        if "v3_hdr_stem" in ckpt_meta:
+            v3_hdr_stem = bool(ckpt_meta["v3_hdr_stem"])
+        elif isinstance(sd, dict):
+            v3_hdr_stem = any("hdr_alpha" in k for k in sd.keys())
+        if "v3_p2_backbone_bridge" in ckpt_meta:
+            v3_p2_backbone_bridge = bool(ckpt_meta["v3_p2_backbone_bridge"])
+        elif isinstance(sd, dict):
+            v3_p2_backbone_bridge = any(k.startswith("llod_p2_bb_bridge.") for k in sd.keys())
+
     model = build_yolo_model(
         model_name=model_name,
         num_classes=nc,
         in_channels=3,
         cfg=cfg_path,
         modular=is_modular,
+        llod_enhance=llod_enhance,
+        v3_hdr_stem=v3_hdr_stem,
+        v3_p2_backbone_bridge=v3_p2_backbone_bridge,
     )
     if w_str.lower() not in {"none", "false", "no"}:
         load_yolo_checkpoint(model, w_str, model_name=model_name, verbose=True)
@@ -450,9 +471,13 @@ class YOLOv11BackboneRecorder:
         target_indices = list(range(start_idx, 11))
 
         if hasattr(self.model, "model") and isinstance(self.model.model, nn.Sequential):
+            p2_bb_bridge = getattr(self.model, "llod_p2_bb_bridge", None)
             for idx in target_indices:
                 if idx < len(self.model.model):
-                    mod = self.model.model[idx]
+                    if idx == 4 and p2_bb_bridge is not None:
+                        mod = p2_bb_bridge
+                    else:
+                        mod = self.model.model[idx]
                     self.handles.append(mod.register_forward_hook(self._make_hook(idx, mod)))
         elif hasattr(self.model, "backbone"):
             bb = self.model.backbone

@@ -54,6 +54,7 @@ from .common import (
     PSABlock,
     SCDown,
     AdaptiveDualRangeYCbCrStem,
+    BackboneP2ToP3EnergyBridge,
     LosslessP2ToP3EdgeBridge,
     DarkContrastGate,
 )
@@ -722,6 +723,7 @@ class BaseModel(nn.Module):
         if stem_adapter is not None:
             x = stem_adapter(x)
 
+        p2_bb_bridge = getattr(self, "llod_p2_bb_bridge", None)
         p2_bridge = getattr(self, "llod_p2_bridge", None)
         contrast_gates = getattr(self, "llod_contrast_gates", None)
 
@@ -734,6 +736,8 @@ class BaseModel(nn.Module):
                     else [x if j == -1 else y[j] for j in m.f]
                 )
             x = m(x)
+            if p2_bb_bridge is not None and m.i == 4 and len(y) > 2 and y[2] is not None:
+                x = p2_bb_bridge(x, y[2])
             if p2_bridge is not None and m.i == 16 and len(y) > 2 and y[2] is not None:
                 x = p2_bridge(x, y[2])
             if contrast_gates is not None and str(m.i) in contrast_gates:
@@ -791,6 +795,8 @@ class DetectionModel(BaseModel):
         ch: int = 3,
         nc: Optional[int] = None,
         llod_enhance: bool = True,
+        v3_hdr_stem: bool = False,
+        v3_p2_backbone_bridge: bool = False,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -836,9 +842,12 @@ class DetectionModel(BaseModel):
         self.inplace = self.yaml.get("inplace", True)
 
         self.llod_stem_adapter: Optional[nn.Module] = None
+        self.llod_p2_bb_bridge: Optional[nn.Module] = None
         self.llod_p2_bridge: Optional[nn.Module] = None
         self.llod_contrast_gates: Optional[nn.ModuleDict] = None
         self.llod_enhance = bool(llod_enhance)
+        self.v3_hdr_stem = bool(v3_hdr_stem)
+        self.v3_p2_backbone_bridge = bool(v3_p2_backbone_bridge)
 
         # Build strides
         m = self.model[-1]
@@ -856,11 +865,27 @@ class DetectionModel(BaseModel):
                 if hasattr(p2_mod, "cv2") and hasattr(p2_mod.cv2, "conv")
                 else int(m.cv2[0][0].conv.in_channels)
             )
+            p3_mod = self.model[4]
+            c_p3 = (
+                int(p3_mod.cv2.conv.out_channels)
+                if hasattr(p3_mod, "cv2") and hasattr(p3_mod.cv2, "conv")
+                else int(m.cv2[0][0].conv.in_channels) * 2
+            )
             c_n3 = int(m.cv2[0][0].conv.in_channels)
             c_n4 = int(m.cv2[1][0].conv.in_channels)
             c_n5 = int(m.cv2[2][0].conv.in_channels)
-            self.llod_stem_adapter = AdaptiveDualRangeYCbCrStem(hidden_ch=12)
-            self.llod_p2_bridge = LosslessP2ToP3EdgeBridge(c_p2=c_p2, c_n3=c_n3)
+            self.llod_stem_adapter = AdaptiveDualRangeYCbCrStem(
+                hidden_ch=12, hdr_norm=self.v3_hdr_stem
+            )
+            if self.v3_p2_backbone_bridge:
+                self.llod_p2_bb_bridge = BackboneP2ToP3EnergyBridge(
+                    c_p2=c_p2, c_p3=c_p3, mid_p2=48
+                )
+            self.llod_p2_bridge = LosslessP2ToP3EdgeBridge(
+                c_p2=c_p2,
+                c_n3=c_n3,
+                mid_ratio=0.375 if self.v3_p2_backbone_bridge else 0.25,
+            )
             self.llod_contrast_gates = nn.ModuleDict(
                 {
                     "16": DarkContrastGate(c_n3),
@@ -1263,7 +1288,8 @@ def yolov11n(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Nano (~2.6M params)."""
     if modular:
-        kwargs.pop("llod_enhance", None)
+        for _k in ("llod_enhance", "v3_hdr_stem", "v3_p2_backbone_bridge"):
+            kwargs.pop(_k, None)
         return YOLOv11(num_classes=num_classes, variant="n", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11n", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1276,7 +1302,8 @@ def yolov11s(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Small (~9.5M params)."""
     if modular:
-        kwargs.pop("llod_enhance", None)
+        for _k in ("llod_enhance", "v3_hdr_stem", "v3_p2_backbone_bridge"):
+            kwargs.pop(_k, None)
         return YOLOv11(num_classes=num_classes, variant="s", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11s", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1289,7 +1316,8 @@ def yolov11m(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Medium (~20.1M params)."""
     if modular:
-        kwargs.pop("llod_enhance", None)
+        for _k in ("llod_enhance", "v3_hdr_stem", "v3_p2_backbone_bridge"):
+            kwargs.pop(_k, None)
         return YOLOv11(num_classes=num_classes, variant="m", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11m", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1302,7 +1330,8 @@ def yolov11l(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Large (~25.4M params)."""
     if modular:
-        kwargs.pop("llod_enhance", None)
+        for _k in ("llod_enhance", "v3_hdr_stem", "v3_p2_backbone_bridge"):
+            kwargs.pop(_k, None)
         return YOLOv11(num_classes=num_classes, variant="l", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11l", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1315,7 +1344,8 @@ def yolov11x(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-XLarge (~57.0M params)."""
     if modular:
-        kwargs.pop("llod_enhance", None)
+        for _k in ("llod_enhance", "v3_hdr_stem", "v3_p2_backbone_bridge"):
+            kwargs.pop(_k, None)
         return YOLOv11(num_classes=num_classes, variant="x", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11x", ch=in_channels, nc=num_classes, **kwargs)
 

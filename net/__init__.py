@@ -116,6 +116,8 @@ def build_yolo_model(
     modular: bool = False,
     end2end: Optional[bool] = None,
     llod_enhance: Optional[bool] = None,
+    v3_hdr_stem: Optional[bool] = None,
+    v3_p2_backbone_bridge: Optional[bool] = None,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
@@ -133,6 +135,10 @@ def build_yolo_model(
             y11_kwargs: Dict[str, Any] = {"cfg": cfg, "ch": in_channels, "nc": num_classes}
             if llod_enhance is not None:
                 y11_kwargs["llod_enhance"] = llod_enhance
+            if v3_hdr_stem is not None:
+                y11_kwargs["v3_hdr_stem"] = v3_hdr_stem
+            if v3_p2_backbone_bridge is not None:
+                y11_kwargs["v3_p2_backbone_bridge"] = v3_p2_backbone_bridge
             return Yolov11.DetectionModel(**y11_kwargs)
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
@@ -145,8 +151,13 @@ def build_yolo_model(
     kwargs = {"num_classes": num_classes, "in_channels": in_channels, "modular": modular}
     if family == "yolov26" and end2end is not None:
         kwargs["end2end"] = end2end
-    if family == "yolov11" and llod_enhance is not None:
-        kwargs["llod_enhance"] = llod_enhance
+    if family == "yolov11":
+        if llod_enhance is not None:
+            kwargs["llod_enhance"] = llod_enhance
+        if v3_hdr_stem is not None:
+            kwargs["v3_hdr_stem"] = v3_hdr_stem
+        if v3_p2_backbone_bridge is not None:
+            kwargs["v3_p2_backbone_bridge"] = v3_p2_backbone_bridge
     return builder(**kwargs)
 
 
