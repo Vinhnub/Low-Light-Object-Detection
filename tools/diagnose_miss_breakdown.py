@@ -116,11 +116,27 @@ def _load_gt_for_image(
     class_to_id: Dict[str, int],
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Load GT boxes (G, 4) xyxy and classes (G,) in original pixel coordinates."""
-    stem = Path(img_path).stem
+    p_img = Path(img_path)
+    stem = p_img.stem
+    img_name = p_img.name
+    split_name = p_img.parent.name
     candidates: List[Path] = []
     if gt_dir:
-        candidates.append(Path(gt_dir) / f"{stem}.txt")
-    p_img = Path(img_path)
+        g_root = Path(gt_dir)
+        candidates.extend([
+            g_root / f"{stem}.txt",
+            g_root / f"{img_name}.txt",
+            g_root / split_name / f"{stem}.txt",
+            g_root / split_name / f"{img_name}.txt",
+        ])
+    # Standard Ultralytics/ExDark layout: <root>/images/<split>/<img.jpg> -> <root>/labels/<split>/<stem>.txt
+    if len(p_img.parents) >= 3:
+        ds_root = p_img.parents[2]
+        candidates.extend([
+            ds_root / "labels" / split_name / f"{stem}.txt",
+            ds_root / "labels_raw" / split_name / f"{img_name}.txt",
+            ds_root / "labels_raw" / split_name / f"{stem}.txt",
+        ])
     candidates.append(p_img.parent.parent / "labels" / f"{stem}.txt")
     candidates.append(p_img.with_suffix(".txt"))
 
@@ -279,7 +295,16 @@ def run_miss_diagnosis(
     else:
         ds = get_exdark_val_set(data_dir, size=img_size, hyp=hyp)
 
-    gt_dir = str(Path(data_dir) / "labels") if (Path(data_dir) / "labels").exists() else None
+    p_data = Path(data_dir)
+    gt_dir = None
+    for cand in (
+        p_data / "labels",
+        p_data.parent.parent / "labels" / p_data.name,
+        p_data.parent.parent / "labels_raw" / p_data.name,
+    ):
+        if cand.exists():
+            gt_dir = str(cand)
+            break
     loader = DataLoader(
         ds,
         batch_size=batch_size,
