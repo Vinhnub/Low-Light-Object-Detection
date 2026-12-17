@@ -50,6 +50,7 @@ def benchmark_model(
     use_p2n3_scene_se: bool = False,
     use_p2n3_ms_wavelet: bool = False,
     use_p2n3_p3n4_igscga: bool = False,
+    use_p2n3_phys_c2psa: bool = False,
     p2n3_alpha_init: float = 0.1,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -67,6 +68,7 @@ def benchmark_model(
         use_p2n3_scene_se=use_p2n3_scene_se,
         use_p2n3_ms_wavelet=use_p2n3_ms_wavelet,
         use_p2n3_p3n4_igscga=use_p2n3_p3n4_igscga,
+        use_p2n3_phys_c2psa=use_p2n3_phys_c2psa,
         p2n3_alpha_init=p2n3_alpha_init,
     ).to(device)
     x = torch.rand(1, 3, img_size, img_size, device=device)
@@ -128,6 +130,7 @@ if __name__ == "__main__":
     parser.add_argument("--use_p2n3_scene_se", type=_str2bool, default=False)
     parser.add_argument("--use_p2n3_ms_wavelet", type=_str2bool, default=False)
     parser.add_argument("--use_p2n3_p3n4_igscga", type=_str2bool, default=False)
+    parser.add_argument("--use_p2n3_phys_c2psa", type=_str2bool, default=False)
     parser.add_argument("--p2n3_alpha_init", type=float, default=0.1)
     args = parser.parse_args()
 
@@ -151,5 +154,6 @@ if __name__ == "__main__":
             use_p2n3_scene_se=args.use_p2n3_scene_se,
             use_p2n3_ms_wavelet=args.use_p2n3_ms_wavelet,
             use_p2n3_p3n4_igscga=args.use_p2n3_p3n4_igscga,
+            use_p2n3_phys_c2psa=args.use_p2n3_phys_c2psa,
             p2n3_alpha_init=args.p2n3_alpha_init,
         )

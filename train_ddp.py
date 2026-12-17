@@ -585,6 +585,7 @@ def build_model(local_rank: int, num_classes: int):
             f"p2n3_boundary={opt.use_p2n3_boundary}, p2n3_pan_fusion={opt.use_p2n3_pan_fusion}, "
             f"p2n3_bi_physics={opt.use_p2n3_bi_physics}, p2n3_scene_se={opt.use_p2n3_scene_se}, "
             f"p2n3_ms_wavelet={opt.use_p2n3_ms_wavelet}, p2n3_p3n4_igscga={opt.use_p2n3_p3n4_igscga}, "
+            f"p2n3_phys_c2psa={opt.use_p2n3_phys_c2psa}, "
             f"p2n3_alpha={opt.p2n3_alpha_init})"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
@@ -606,6 +607,7 @@ def build_model(local_rank: int, num_classes: int):
         use_p2n3_scene_se=opt.use_p2n3_scene_se,
         use_p2n3_ms_wavelet=opt.use_p2n3_ms_wavelet,
         use_p2n3_p3n4_igscga=opt.use_p2n3_p3n4_igscga,
+        use_p2n3_phys_c2psa=opt.use_p2n3_phys_c2psa,
         p2n3_alpha_init=opt.p2n3_alpha_init,
     )
 
@@ -1024,6 +1026,7 @@ if __name__ == "__main__":
                 f"boundary={opt.use_p2n3_boundary} | pan_fusion={opt.use_p2n3_pan_fusion} | "
                 f"bi_physics={opt.use_p2n3_bi_physics} | scene_se={opt.use_p2n3_scene_se} | "
                 f"ms_wavelet={opt.use_p2n3_ms_wavelet} | p3n4_igscga={opt.use_p2n3_p3n4_igscga} | "
+                f"phys_c2psa={opt.use_p2n3_phys_c2psa} | "
                 f"alpha_init={opt.p2n3_alpha_init}\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")

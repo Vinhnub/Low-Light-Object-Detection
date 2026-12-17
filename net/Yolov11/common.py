@@ -644,7 +644,9 @@ class Attention(nn.Module):
         self.proj = Conv(dim, dim, 1, act=False)
         self.pe = Conv(dim, dim, 3, 1, g=dim, act=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, attn_bias: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         B, C, H, W = x.shape
         N = H * W
         qkv = self.qkv(x)
@@ -652,13 +654,20 @@ class Attention(nn.Module):
             B, self.num_heads, self.key_dim * 2 + self.head_dim, N
         ).split([self.key_dim, self.key_dim, self.head_dim], dim=2)
 
-        if self.format == "coreml" and hasattr(F, "scaled_dot_product_attention"):
+        if (
+            self.format == "coreml"
+            and hasattr(F, "scaled_dot_product_attention")
+            and attn_bias is None
+        ):
             x = F.scaled_dot_product_attention(
                 q.transpose(-2, -1), k.transpose(-2, -1), v.transpose(-2, -1)
             )
             x = x.transpose(-2, -1).reshape(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
         else:
-            attn = ((q * self.scale).transpose(-2, -1) @ k).softmax(dim=-1)
+            logits = (q * self.scale).transpose(-2, -1) @ k
+            if attn_bias is not None:
+                logits = logits + attn_bias.to(dtype=logits.dtype)
+            attn = logits.softmax(dim=-1)
             x = (v @ attn.transpose(-2, -1)).view(B, C, H, W) + self.pe(
                 v.reshape(B, C, H, W)
             )
@@ -681,8 +690,10 @@ class PSABlock(nn.Module):
         self.ffn = nn.Sequential(Conv(c, c * 2, 1), Conv(c * 2, c, 1, act=False))
         self.add = shortcut
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(x) if self.add else self.attn(x)
+    def forward(
+        self, x: torch.Tensor, attn_bias: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        x = x + self.attn(x, attn_bias=attn_bias) if self.add else self.attn(x, attn_bias=attn_bias)
         x = x + self.ffn(x) if self.add else self.ffn(x)
         return x
 
@@ -725,9 +736,15 @@ class C2PSA(nn.Module):
             )
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, attn_bias: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         a, b = self.cv1(x).split((self.c, self.c), dim=1)
-        b = self.m(b)
+        if attn_bias is None:
+            b = self.m(b)
+        else:
+            for blk in self.m:
+                b = blk(b, attn_bias=attn_bias)
         return self.cv2(torch.cat((a, b), 1))
 
 
@@ -2579,6 +2596,171 @@ class PANPhysicsGuidedFusion(nn.Module):
         if self.scene_se is not None and z_scene is not None:
             n5_out = self.scene_se.modulate(n5_out, z_scene, scale_idx=2)
         return n5_out
+
+
+class GlareAwareC2PSAAdapter(nn.Module):
+    """
+    Stage 7: Glare-Aware Illumination-Biased C2PSA Adapter (P5 / L10, ~16K params, BN-free).
+    Addresses "glare attention sink" and low-SNR dark-context starvation inside YOLOv11's
+    global spatial self-attention (`C2PSA` at 20x20, feeding all 3 scales N3/N4/N5) while
+    preserving 100% of pretrained COCO `C2PSA` state_dict keys:
+      1. Extracts a 5-channel FP32 photometric & structural descriptor per 32x32 P5 patch:
+         `[L_raw, D_raw, G_sat (highlight glare density), L_isp, C_struct (intra-patch RMS contrast)]`.
+      2. Predicts per-head Key-Reliability Bias `B_key` (suppresses saturated glare sinks and flat
+         dark ISO background tokens) + bounded low-rank Query-Key Illumination Affinity Bias `B_aff`
+         added directly to `C2PSA` attention logits prior to softmax.
+      3. Applies a lightweight BN-free Spatial-Physics Context Gate on `C2PSA` output so global
+         semantic context propagates cleanly across FPN (N3/N4) and PAN (N5).
+    """
+
+    def __init__(
+        self,
+        feat_ch: int = 512,
+        num_heads: int = 4,
+        phys_mid_ch: int = 24,
+        aff_rank: int = 4,
+        alpha_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.feat_ch = int(feat_ch)
+        self.num_heads = max(1, int(num_heads))
+        self.phys_mid_ch = int(phys_mid_ch)
+        self.aff_rank = max(2, int(aff_rank))
+        self.alpha_init = float(alpha_init)
+        self.cue_ch = 5
+        gn = 4 if self.phys_mid_ch % 4 == 0 else 1
+
+        self.phys_enc = nn.Sequential(
+            nn.Conv2d(
+                self.cue_ch,
+                self.phys_mid_ch,
+                kernel_size=3,
+                padding=1,
+                padding_mode="replicate",
+                bias=False,
+            ),
+            nn.GroupNorm(gn, self.phys_mid_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(
+                self.phys_mid_ch,
+                self.phys_mid_ch,
+                kernel_size=3,
+                padding=1,
+                padding_mode="replicate",
+                groups=self.phys_mid_ch,
+                bias=False,
+            ),
+            nn.Conv2d(self.phys_mid_ch, self.phys_mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(gn, self.phys_mid_ch),
+            nn.SiLU(inplace=True),
+        )
+
+        # Attention logit bias heads (per-head key reliability + low-rank Q-K illumination affinity)
+        self.head_key = nn.Conv2d(self.phys_mid_ch, self.num_heads, kernel_size=1, bias=True)
+        self.proj_q = nn.Conv2d(
+            self.phys_mid_ch, self.num_heads * self.aff_rank, kernel_size=1, bias=False
+        )
+        self.proj_k = nn.Conv2d(
+            self.phys_mid_ch, self.num_heads * self.aff_rank, kernel_size=1, bias=False
+        )
+        self.beta_key = nn.Parameter(torch.full((self.num_heads,), self.alpha_init))
+        self.beta_aff = nn.Parameter(torch.full((self.num_heads,), self.alpha_init))
+
+        # Lightweight BN-free spatial-physics context gate on C2PSA output
+        self.spatial_gate = nn.Conv2d(
+            3 + self.cue_ch,
+            1,
+            kernel_size=3,
+            padding=1,
+            padding_mode="replicate",
+            bias=True,
+        )
+        self.proj_out = nn.Conv2d(self.phys_mid_ch, self.feat_ch, kernel_size=1, bias=True)
+        self.alpha_s = nn.Parameter(torch.tensor(self.alpha_init))
+        self.alpha_f = nn.Parameter(torch.tensor(self.alpha_init))
+        self.reset_physics_priors()
+
+    def reset_physics_priors(self) -> None:
+        for head in (self.head_key, self.proj_q, self.proj_k, self.spatial_gate, self.proj_out):
+            nn.init.kaiming_normal_(head.weight, mode="fan_out", nonlinearity="linear")
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
+        self.beta_key.data.fill_(self.alpha_init)
+        self.beta_aff.data.fill_(self.alpha_init)
+        self.alpha_s.data.fill_(self.alpha_init)
+        self.alpha_f.data.fill_(self.alpha_init)
+
+    @staticmethod
+    def _extract_c2psa_physics(
+        raw_img: Optional[torch.Tensor],
+        isp_img: Optional[torch.Tensor],
+        batch_size: int,
+        target_hw: Tuple[int, int],
+        device: torch.device,
+    ) -> torch.Tensor:
+        img_raw = raw_img if raw_img is not None else isp_img
+        img_isp = isp_img if isp_img is not None else raw_img
+        if img_raw is None or img_isp is None:
+            return torch.zeros(
+                (batch_size, 5, target_hw[0], target_hw[1]),
+                device=device,
+                dtype=torch.float32,
+            )
+        with torch.amp.autocast(device_type=img_raw.device.type, enabled=False):
+            r = img_raw.float().clamp(0.0, 1.0)
+            s = img_isp.float().clamp(0.0, 1.0)
+            v_raw = r.amax(dim=1, keepdim=True)
+            v_isp = s.amax(dim=1, keepdim=True)
+
+            l_raw = F.adaptive_avg_pool2d(v_raw, target_hw)
+            d_raw = (1.0 - l_raw).clamp(0.0, 1.0)
+            g_sat = F.adaptive_avg_pool2d(F.relu(v_raw - 0.80) * 5.0, target_hw).clamp(0.0, 1.0)
+            l_isp = F.adaptive_avg_pool2d(v_isp, target_hw)
+            v_isp_sq = F.adaptive_avg_pool2d(v_isp.pow(2), target_hw)
+            c_struct = torch.sqrt((v_isp_sq - l_isp.pow(2)).clamp(min=0.0) + 1e-6).clamp(0.0, 1.0)
+            return torch.cat((l_raw, d_raw, g_sat, l_isp, c_struct), dim=1)
+
+    def forward(
+        self,
+        c2psa_mod: C2PSA,
+        x: torch.Tensor,
+        raw_img: Optional[torch.Tensor] = None,
+        isp_img: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        b, _, h, w = x.shape
+        n = h * w
+        p_phys = self._extract_c2psa_physics(raw_img, isp_img, b, (h, w), x.device)
+        z_phys = self.phys_enc(p_phys.to(dtype=x.dtype))
+
+        key_proj = self.head_key(z_phys)
+        uq_proj = self.proj_q(z_phys)
+        uk_proj = self.proj_k(z_phys)
+
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            key_raw = key_proj.float().reshape(b, self.num_heads, 1, n)
+            b_key = self.beta_key.float().view(1, self.num_heads, 1, 1) * torch.tanh(key_raw)
+
+            uq = uq_proj.float().reshape(b, self.num_heads, self.aff_rank, n)
+            uk = uk_proj.float().reshape(b, self.num_heads, self.aff_rank, n)
+            uq = F.normalize(uq, dim=2, eps=1e-6)
+            uk = F.normalize(uk, dim=2, eps=1e-6)
+            b_aff = self.beta_aff.float().view(1, self.num_heads, 1, 1) * (
+                uq.transpose(-2, -1) @ uk
+            )
+            attn_bias = b_key + b_aff
+
+        out = c2psa_mod(x, attn_bias=attn_bias)
+
+        f_avg = out.mean(dim=1, keepdim=True)
+        f_max = out.amax(dim=1, keepdim=True)
+        z_avg = z_phys.mean(dim=1, keepdim=True)
+        g_raw = self.spatial_gate(torch.cat((f_avg, f_max, z_avg, p_phys.to(dtype=out.dtype)), dim=1))
+        a_s = self.alpha_s.to(dtype=out.dtype)
+        a_f = self.alpha_f.to(dtype=out.dtype)
+        return out * (1.0 + a_s * torch.tanh(g_raw)) + a_f * torch.sigmoid(g_raw) * self.proj_out(
+            z_phys.to(dtype=out.dtype)
+        )
 
 
 class AdaptiveISPInputAdapter(nn.Module):

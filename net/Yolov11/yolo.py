@@ -54,6 +54,7 @@ from .common import (
     Focus,
     GhostBottleneck,
     GhostConv,
+    GlareAwareC2PSAAdapter,
     IGSCGA,
     LateralP2N3IGSCGA,
     LayerNorm2d,
@@ -770,6 +771,7 @@ class BaseModel(nn.Module):
         ms_outputs = None
         boundary_adapter = getattr(self, "boundary_adapter", None)
         pan_fusion = getattr(self, "pan_physics_fusion", None)
+        phys_c2psa = getattr(self, "phys_c2psa", None)
         fpn_p4_idx = getattr(self, "_fpn_p4_idx", -1)
         pan_n4_idx = getattr(self, "_pan_n4_idx", -1)
         pan_n5_idx = getattr(self, "_pan_n5_idx", -1)
@@ -786,6 +788,8 @@ class BaseModel(nn.Module):
                 )
             if isinstance(m, EdgeSAB):
                 x = m(x, edge_map=edge_map)
+            elif isinstance(m, C2PSA) and phys_c2psa is not None:
+                x = phys_c2psa(m, x, raw_img=raw_img, isp_img=isp_img)
             elif isinstance(m, LateralP2N3IGSCGA):
                 x = m(x, raw_img=raw_img, isp_img=isp_img)
                 phys_p3, cues_p3 = m.pop_phys_outputs()
@@ -910,6 +914,7 @@ class DetectionModel(BaseModel):
         use_p2n3_scene_se: bool = False,
         use_p2n3_ms_wavelet: bool = False,
         use_p2n3_p3n4_igscga: bool = False,
+        use_p2n3_phys_c2psa: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -963,6 +968,7 @@ class DetectionModel(BaseModel):
             "use_p2n3_scene_se": bool(use_p2n3_scene_se),
             "use_p2n3_ms_wavelet": bool(use_p2n3_ms_wavelet),
             "use_p2n3_p3n4_igscga": bool(use_p2n3_p3n4_igscga),
+            "use_p2n3_phys_c2psa": bool(use_p2n3_phys_c2psa),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
         p2n3_kwargs = {
@@ -989,6 +995,21 @@ class DetectionModel(BaseModel):
             else None
         )
         m = self.model[-1]
+        c2psa_mod = next((mod for mod in self.model if isinstance(mod, C2PSA)), None)
+        if use_p2n3_phys_c2psa and c2psa_mod is not None:
+            c2psa_ch = int(c2psa_mod.cv2.conv.out_channels)
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.phys_c2psa: Optional[GlareAwareC2PSAAdapter] = GlareAwareC2PSAAdapter(
+                feat_ch=c2psa_ch,
+                num_heads=c2psa_heads,
+                alpha_init=float(p2n3_alpha_init),
+            )
+        else:
+            self.phys_c2psa = None
         lat_mod = next((mod for mod in self.model if isinstance(mod, LateralP2N3IGSCGA)), None)
         if use_p2n3_boundary and isinstance(m, Detect):
             neck_channels = tuple(int(branch[0].conv.in_channels) for branch in m.cv2)
@@ -1123,6 +1144,7 @@ class DetectionModel(BaseModel):
                     LateralP2N3IGSCGA,
                     MultiScaleAxialBoundaryBoxAdapter,
                     PANPhysicsGuidedFusion,
+                    GlareAwareC2PSAAdapter,
                 ),
             ):
                 mod.reset_physics_priors()
@@ -1315,13 +1337,25 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward_with_p2(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        phys_c2psa: Optional[GlareAwareC2PSAAdapter] = None,
+        raw_img: Optional[torch.Tensor] = None,
+        isp_img: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)                          # P1/2
         p2 = self.stage1(x)                       # P2/4
         p3 = self.stage2(p2)                      # P3/8
         p4 = self.stage3(p3)                      # P4/16
-        p5 = self.stage4(p4)                      # P5/32
+        if phys_c2psa is None:
+            p5 = self.stage4(p4)                  # P5/32
+        else:
+            p5 = p4
+            for sub in self.stage4:
+                if isinstance(sub, C2PSA):
+                    p5 = phys_c2psa(sub, p5, raw_img=raw_img, isp_img=isp_img)
+                else:
+                    p5 = sub(p5)
         return p2, p3, p4, p5
 
     def forward(
@@ -1536,6 +1570,7 @@ class YOLOv11(nn.Module):
         use_p2n3_scene_se: bool = False,
         use_p2n3_ms_wavelet: bool = False,
         use_p2n3_p3n4_igscga: bool = False,
+        use_p2n3_phys_c2psa: bool = False,
         p2n3_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1563,6 +1598,7 @@ class YOLOv11(nn.Module):
             "use_p2n3_scene_se": bool(use_p2n3_scene_se),
             "use_p2n3_ms_wavelet": bool(use_p2n3_ms_wavelet),
             "use_p2n3_p3n4_igscga": bool(use_p2n3_p3n4_igscga),
+            "use_p2n3_phys_c2psa": bool(use_p2n3_phys_c2psa),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
 
@@ -1583,6 +1619,20 @@ class YOLOv11(nn.Module):
             max_channels=max_channels,
             c3k_override=c3k_override,
         )
+        c2psa_mod = next((sub for sub in self.backbone.stage4 if isinstance(sub, C2PSA)), None)
+        if use_p2n3_phys_c2psa and c2psa_mod is not None:
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.phys_c2psa: Optional[GlareAwareC2PSAAdapter] = GlareAwareC2PSAAdapter(
+                feat_ch=self.backbone.out_channels[2],
+                num_heads=c2psa_heads,
+                alpha_init=float(p2n3_alpha_init),
+            )
+        else:
+            self.phys_c2psa = None
         self.neck = YOLOv11Neck(
             in_channels=self.backbone.out_channels,
             depth_multiple=depth_multiple,
@@ -1635,6 +1685,7 @@ class YOLOv11(nn.Module):
                     LateralP2N3IGSCGA,
                     MultiScaleAxialBoundaryBoxAdapter,
                     PANPhysicsGuidedFusion,
+                    GlareAwareC2PSAAdapter,
                 ),
             ):
                 mod.reset_physics_priors()
@@ -1654,7 +1705,9 @@ class YOLOv11(nn.Module):
         if self.input_adapter is not None:
             x = self.input_adapter(x)
         isp_img = x
-        p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
+        p2, p3, p4, p5 = self.backbone.forward_with_p2(
+            x, phys_c2psa=self.phys_c2psa, raw_img=raw_img, isp_img=isp_img
+        )
         neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
         self.neck.pop_phys_p3()
         return (p3, p4, p5), neck_feats
@@ -1664,7 +1717,9 @@ class YOLOv11(nn.Module):
         if self.input_adapter is not None:
             x = self.input_adapter(x)
         isp_img = x
-        p2, p3, p4, p5 = self.backbone.forward_with_p2(x)
+        p2, p3, p4, p5 = self.backbone.forward_with_p2(
+            x, phys_c2psa=self.phys_c2psa, raw_img=raw_img, isp_img=isp_img
+        )
         neck_feats = self.neck((p3, p4, p5), p2=p2, raw_img=raw_img, isp_img=isp_img)
         phys_p3 = self.neck.pop_phys_p3()
         box_feats = (

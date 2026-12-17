@@ -300,6 +300,12 @@ def option():
         help="Stage 6: Physics-Guided Cross-Scale Lateral P3->N4 IGSCGA Cross-Attention at N4 (40x40) + Stage 3B Physics Fusion at N5 (20x20) (default: False)",
     )
     parser.add_argument(
+        "--use_p2n3_phys_c2psa",
+        type=_str2bool,
+        default=False,
+        help="Stage 7: Glare-Aware Illumination-Biased C2PSA Adapter at P5 (L10, 20x20) — injects glare/darkness key reliability + low-rank Q-K illumination affinity bias into YOLOv11 global self-attention (default: False)",
+    )
+    parser.add_argument(
         "--p2n3_alpha_init",
         type=float,
         default=0.1,

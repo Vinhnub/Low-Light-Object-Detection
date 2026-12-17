@@ -126,6 +126,7 @@ def build_yolo_model(
     use_p2n3_scene_se: Optional[bool] = None,
     use_p2n3_ms_wavelet: Optional[bool] = None,
     use_p2n3_p3n4_igscga: Optional[bool] = None,
+    use_p2n3_phys_c2psa: Optional[bool] = None,
     p2n3_alpha_init: Optional[float] = None,
 ) -> nn.Module:
     """
@@ -164,6 +165,8 @@ def build_yolo_model(
                 kwargs["use_p2n3_ms_wavelet"] = use_p2n3_ms_wavelet
             if use_p2n3_p3n4_igscga is not None:
                 kwargs["use_p2n3_p3n4_igscga"] = use_p2n3_p3n4_igscga
+            if use_p2n3_phys_c2psa is not None:
+                kwargs["use_p2n3_phys_c2psa"] = use_p2n3_phys_c2psa
             if p2n3_alpha_init is not None:
                 kwargs["p2n3_alpha_init"] = p2n3_alpha_init
             return Yolov11.DetectionModel(**kwargs)
@@ -201,6 +204,8 @@ def build_yolo_model(
             kwargs["use_p2n3_ms_wavelet"] = use_p2n3_ms_wavelet
         if use_p2n3_p3n4_igscga is not None:
             kwargs["use_p2n3_p3n4_igscga"] = use_p2n3_p3n4_igscga
+        if use_p2n3_phys_c2psa is not None:
+            kwargs["use_p2n3_phys_c2psa"] = use_p2n3_phys_c2psa
         if p2n3_alpha_init is not None:
             kwargs["p2n3_alpha_init"] = p2n3_alpha_init
     return builder(**kwargs)
