@@ -527,6 +527,28 @@ def build_model(num_classes: int):
     return net, checkpoint_data
 
 
+def _apply_unfreeze_isp_lr_mult(optimizer, scheduler, new_mult: float) -> None:
+    """Optionally rescale `input_isp` LR multiplier once backbone unfreezes."""
+    if new_mult <= 0:
+        return
+    for idx, pg in enumerate(optimizer.param_groups):
+        if pg.get("tier") == "input_isp":
+            old_mult = float(pg.get("lr_mult", 1.0))
+            if old_mult > 0 and abs(old_mult - new_mult) > 1e-12:
+                ratio = float(new_mult) / old_mult
+                pg["lr_mult"] = float(new_mult)
+                pg["lr"] = pg["lr"] * ratio
+                if hasattr(scheduler, "base_lrs") and idx < len(scheduler.base_lrs):
+                    scheduler.base_lrs[idx] = scheduler.base_lrs[idx] * ratio
+                after_sched = getattr(scheduler, "after_scheduler", None)
+                if (
+                    after_sched is not None
+                    and hasattr(after_sched, "base_lrs")
+                    and idx < len(after_sched.base_lrs)
+                ):
+                    after_sched.base_lrs[idx] = after_sched.base_lrs[idx] * ratio
+
+
 def make_scheduler(lr=None):
     train_lr = lr if lr is not None else opt.lr
     optimizer = smart_optimizer(
@@ -536,6 +558,7 @@ def make_scheduler(lr=None):
         momentum=opt.momentum,
         decay=opt.weight_decay,
         isp_lr_mult=opt.isp_lr_mult,
+        backbone_lr_mult=opt.backbone_lr_mult,
         verbose=True,
     )
 
@@ -700,12 +723,21 @@ if __name__ == "__main__":
     # Determine learning rate on start / resume
     resume_lr = None
     if opt.start_epoch > 0 or opt.resume:
+        ckpt_lr = None
         if checkpoint_data is not None and isinstance(checkpoint_data, dict):
-            resume_lr = checkpoint_data.get("lr", None)
+            ckpt_lr = checkpoint_data.get("lr", None)
             if opt.start_epoch == 0 and "epoch" in checkpoint_data:
                 opt.start_epoch = int(checkpoint_data["epoch"])
 
-        if resume_lr is not None:
+        if opt.reset_lr:
+            resume_lr = opt.lr
+            ckpt_lr_str = f"{ckpt_lr:.8f}" if ckpt_lr is not None else "None"
+            print(
+                f"===> [Resume + reset_lr] Bỏ qua lr={ckpt_lr_str} & optimizer của checkpoint epoch_{opt.start_epoch}; "
+                f"khởi chạy Stage 2 với lr={resume_lr:.8f} (backbone_lr_mult={opt.backbone_lr_mult}, isp_lr_mult={opt.isp_lr_mult})"
+            )
+        elif ckpt_lr is not None:
+            resume_lr = ckpt_lr
             print(
                 f"===> [Resume] Đã tải learning rate từ checkpoint epoch_{opt.start_epoch}: {resume_lr:.8f}"
             )
@@ -720,7 +752,8 @@ if __name__ == "__main__":
     optimizer, scheduler = make_scheduler(lr=resume_lr)
 
     if (
-        checkpoint_data is not None
+        not opt.reset_lr
+        and checkpoint_data is not None
         and isinstance(checkpoint_data, dict)
         and "optimizer" in checkpoint_data
         and (opt.start_epoch > 0 or opt.resume)
@@ -828,7 +861,9 @@ if __name__ == "__main__":
         f.write(
             f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
             f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
-            f"unfreeze_bn_mom={opt.unfreeze_bn_momentum})\n"
+            f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
+            f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''}"
+            f"{', reset_lr=True' if opt.reset_lr else ''})\n"
         )
         f.write(
             f"input_isp: use={opt.use_input_isp} (curves={opt.isp_num_curves}, lr_mult={opt.isp_lr_mult}, "
@@ -880,6 +915,12 @@ if __name__ == "__main__":
         )
     elif not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
         set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
+        if opt.freeze_epochs > 0 and start_epoch >= opt.freeze_epochs:
+            print(
+                f"===> [Stage 2 Unfreeze] Bắt đầu từ epoch {start_epoch + 1} với toàn bộ Backbone mở khóa "
+                f"(bb_lr_mult={opt.backbone_lr_mult}, freeze_bb_bn={opt.freeze_backbone_bn}, "
+                f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
+            )
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > opt.freeze_epochs:
@@ -887,9 +928,17 @@ if __name__ == "__main__":
             backbone_frozen = False
             if not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
                 set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
+            if opt.unfreeze_isp_lr_mult > 0:
+                _apply_unfreeze_isp_lr_mult(optimizer, scheduler, opt.unfreeze_isp_lr_mult)
+            bb_lr_now = next(
+                (pg["lr"] for pg in optimizer.param_groups if pg.get("tier") == "backbone"),
+                optimizer.param_groups[0]["lr"],
+            )
             print(
                 f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
-                f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                f"(neck_lr={optimizer.param_groups[0]['lr']:.2e}, bb_lr={bb_lr_now:.2e}, "
+                f"bb_lr_mult={opt.backbone_lr_mult}, freeze_bb_bn={opt.freeze_backbone_bn}, "
+                f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
             )
 
         if (

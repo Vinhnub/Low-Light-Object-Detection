@@ -58,6 +58,12 @@ def option():
         default="",
         help="Path to checkpoint (.pt / .pth) to resume training from",
     )
+    parser.add_argument(
+        "--reset_lr",
+        type=_str2bool,
+        default=False,
+        help="When resuming from a converged Stage-1 checkpoint (e.g., best_mAP50_95.pth), ignore stored checkpoint lr/optimizer and start Stage 2 with CLI --lr and fresh cosine schedule (default: False)",
+    )
 
     parser.add_argument(
         "--batchSize",
@@ -184,6 +190,18 @@ def option():
         type=float,
         default=0.01,
         help="BatchNorm running-stat momentum applied to pretrained backbone BN layers after unfreezing when --freeze_backbone_bn is False (0.01 prevents Mosaic BN shock while eliminating frozen-BN covariate shift; <=0 keeps default 0.1)",
+    )
+    parser.add_argument(
+        "--backbone_lr_mult",
+        type=float,
+        default=1.0,
+        help="Learning rate multiplier for pretrained backbone parameter groups relative to base --lr (e.g. 0.15-0.25 for Stage-2 backbone unfreezing; default: 1.0)",
+    )
+    parser.add_argument(
+        "--unfreeze_isp_lr_mult",
+        type=float,
+        default=0.0,
+        help="Optional LR multiplier override applied to AdaptiveISPInputAdapter once backbone unfreezes (e.g. 1.0 to gently stabilize ISP after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult)",
     )
     parser.add_argument(
         "--use_input_isp",

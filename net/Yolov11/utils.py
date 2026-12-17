@@ -81,14 +81,16 @@ def smart_optimizer(
     momentum: float = 0.937,
     decay: float = 5e-5,
     isp_lr_mult: float = 1.0,
+    backbone_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
     Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `input_isp`, `backbone`)
     and weight decay (`wd` on Conv/Linear weights, `no_wd` on Norm weights, biases,
     and standalone `nn.Parameter` attributes such as `SAB.temperature` / `gamma`).
-    Newly added SAB/Edge modules inside the backbone stay in `neck_head`, while
-    `AdaptiveISPInputAdapter` parameters get their own `input_isp` tier scaled by `isp_lr_mult`.
+    Newly added SAB/Edge modules inside the backbone stay in `neck_head`,
+    `AdaptiveISPInputAdapter` parameters get their own `input_isp` tier scaled by `isp_lr_mult`,
+    and pretrained `backbone` parameters are scaled by `backbone_lr_mult` for gentle Stage-2 unfreezing.
     """
     raw_model = de_parallel(model)
 
@@ -166,7 +168,12 @@ def smart_optimizer(
         if not params:
             continue
         tier, apply_wd = key
-        mult = float(isp_lr_mult) if tier == "input_isp" else 1.0
+        if tier == "input_isp":
+            mult = float(isp_lr_mult)
+        elif tier == "backbone":
+            mult = float(backbone_lr_mult)
+        else:
+            mult = 1.0
         param_groups.append(
             {
                 "params": params,
