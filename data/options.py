@@ -53,6 +53,12 @@ def option():
         help="Enable Input-to-COCO Distribution Adapter before YOLOv11 backbone (default: True)",
     )
     parser.add_argument(
+        "--adapter_init_std",
+        type=float,
+        default=0.02,
+        help="Non-zero Gaussian init std for input adapter prediction heads (default: 0.02)",
+    )
+    parser.add_argument(
         "--adapter_lr_mult",
         type=float,
         default=1.0,

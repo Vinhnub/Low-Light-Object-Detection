@@ -14,6 +14,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _init_small_head(layer: nn.Conv2d, init_std: float) -> None:
+    """Initialize a residual/adapter prediction head with small non-zero Gaussian weights & bias."""
+    std = max(float(init_std), 1e-6)
+    nn.init.normal_(layer.weight, mean=0.0, std=std)
+    if layer.bias is not None:
+        nn.init.normal_(layer.bias, mean=0.0, std=std * 0.1)
+
+
 def _rgb_to_ycbcr(x: torch.Tensor) -> torch.Tensor:
     """Convert RGB in [0, 1] (B, 3, H, W) to BT.601 YCbCr with centered Cb/Cr in [-0.5, 0.5]."""
     r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
@@ -329,6 +337,7 @@ class BilateralGridInputAdapter(nn.Module):
         max_diag_log_gain: float = 1.2,
         max_offdiag_delta: float = 0.25,
         max_bias_delta: float = 0.35,
+        init_std: float = 0.02,
     ):
         super().__init__()
         self.is_new_module = True
@@ -340,6 +349,7 @@ class BilateralGridInputAdapter(nn.Module):
         self.max_diag_log_gain = float(max_diag_log_gain)
         self.max_offdiag_delta = float(max_offdiag_delta)
         self.max_bias_delta = float(max_bias_delta)
+        self.init_std = max(float(init_std), 1e-6)
 
         self.chroma_logit = nn.Parameter(torch.tensor(-4.0, dtype=torch.float32))
         self.encoder = _LocalPyramidEncoder(
@@ -360,8 +370,7 @@ class BilateralGridInputAdapter(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(self.base_ch, 12 * self.luma_bins, kernel_size=1, bias=True),
         )
-        nn.init.normal_(self.grid_head[3].weight, mean=0.0, std=1e-3)
-        nn.init.zeros_(self.grid_head[3].bias)
+        _init_small_head(self.grid_head[3], self.init_std)
 
         self.detail_head = nn.Sequential(
             nn.Conv2d(
@@ -377,8 +386,7 @@ class BilateralGridInputAdapter(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(self.base_ch, 2, kernel_size=1, bias=True),
         )
-        nn.init.normal_(self.detail_head[3].weight, mean=0.0, std=1e-3)
-        nn.init.zeros_(self.detail_head[3].bias)
+        _init_small_head(self.detail_head[3], self.init_std)
 
         self.register_buffer(
             "_rgb_to_y",

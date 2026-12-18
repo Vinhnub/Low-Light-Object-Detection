@@ -117,6 +117,7 @@ def build_yolo_model(
     modular: bool = False,
     end2end: Optional[bool] = None,
     use_input_adapter: bool = True,
+    adapter_init_std: float = 0.02,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
@@ -136,6 +137,7 @@ def build_yolo_model(
                 ch=in_channels,
                 nc=num_classes,
                 use_input_adapter=use_input_adapter,
+                adapter_init_std=adapter_init_std,
             )
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
@@ -148,6 +150,7 @@ def build_yolo_model(
     kwargs = {"num_classes": num_classes, "in_channels": in_channels, "modular": modular}
     if family == "yolov11":
         kwargs["use_input_adapter"] = use_input_adapter
+        kwargs["adapter_init_std"] = adapter_init_std
     if family == "yolov26" and end2end is not None:
         kwargs["end2end"] = end2end
     return builder(**kwargs)
