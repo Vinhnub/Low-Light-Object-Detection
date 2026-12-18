@@ -14,6 +14,7 @@ import torch.nn as nn
 from net import Yolov5, Yolov11, Yolov26
 from net.Yolov11.utils import (
     ModelEMA,
+    PerImageMarginBNTracker,
     de_parallel,
     non_max_suppression,
     smart_optimizer,
@@ -115,6 +116,7 @@ def build_yolo_model(
     cfg: Optional[str] = None,
     modular: bool = False,
     end2end: Optional[bool] = None,
+    use_input_adapter: bool = True,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
@@ -129,7 +131,12 @@ def build_yolo_model(
                 kwargs["end2end"] = end2end
             return Yolov26.DetectionModel(**kwargs)
         if family == "yolov11":
-            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
+            return Yolov11.DetectionModel(
+                cfg=cfg,
+                ch=in_channels,
+                nc=num_classes,
+                use_input_adapter=use_input_adapter,
+            )
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
     if key not in MODEL_BUILDERS:
@@ -139,6 +146,8 @@ def build_yolo_model(
 
     builder = MODEL_BUILDERS[key]
     kwargs = {"num_classes": num_classes, "in_channels": in_channels, "modular": modular}
+    if family == "yolov11":
+        kwargs["use_input_adapter"] = use_input_adapter
     if family == "yolov26" and end2end is not None:
         kwargs["end2end"] = end2end
     return builder(**kwargs)
@@ -177,6 +186,7 @@ __all__ = [
     "build_yolo_model",
     "load_yolo_checkpoint",
     "ModelEMA",
+    "PerImageMarginBNTracker",
     "de_parallel",
     "smart_optimizer",
     "non_max_suppression",

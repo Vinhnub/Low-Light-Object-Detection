@@ -54,6 +54,7 @@ from .common import (
     PSABlock,
     SCDown,
 )
+from .input_adapters import Spatial3DLUTInputAdapter
 from .utils import (
     dist2bbox,
     fuse_conv_and_bn,
@@ -715,6 +716,8 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        if hasattr(self, "input_adapter") and self.input_adapter is not None:
+            x = self.input_adapter(x)
         y = []
         for m in self.model:
             if m.f != -1:
@@ -776,6 +779,7 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_input_adapter: bool = True,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -817,6 +821,11 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.input_adapter = (
+            Spatial3DLUTInputAdapter(in_channels=ch)
+            if (use_input_adapter and ch == 3)
+            else None
+        )
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
@@ -974,6 +983,7 @@ class ClassificationModel(BaseModel):
         c.i, c.f, c.type = m.i, m.f, "Classify"
         model.model[-1] = c
         self.model = model.model
+        self.input_adapter = getattr(model, "input_adapter", None)
         self.stride = model.stride
         self.save = []
         self.nc = nc
@@ -1113,6 +1123,7 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_input_adapter: bool = True,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1128,6 +1139,11 @@ class YOLOv11(nn.Module):
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
 
+        self.input_adapter = (
+            Spatial3DLUTInputAdapter(in_channels=in_channels)
+            if (use_input_adapter and in_channels == 3)
+            else None
+        )
         self.backbone = YOLOv11Backbone(
             in_channels=in_channels,
             depth_multiple=depth_multiple,
@@ -1174,11 +1190,15 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
+        if self.input_adapter is not None:
+            x = self.input_adapter(x)
         backbone_feats = self.backbone(x)
         neck_feats = self.neck(backbone_feats)
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
+        if self.input_adapter is not None:
+            x = self.input_adapter(x)
         p3, p4, p5 = self.backbone(x)
         neck_feats = self.neck((p3, p4, p5))
         return self.head(neck_feats)

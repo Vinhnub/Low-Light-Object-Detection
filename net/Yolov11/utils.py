@@ -81,9 +81,10 @@ def smart_optimizer(
     momentum: float = 0.937,
     decay: float = 5e-5,
     verbose: bool = True,
+    adapter_lr_mult: float = 1.0,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `backbone`)
+    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `adapter`, `backbone`)
     and weight decay (`wd` on Conv/Linear weights, `no_wd` on Norm weights, biases,
     and standalone `nn.Parameter` attributes).
     """
@@ -94,8 +95,12 @@ def smart_optimizer(
         n_backbone = len(raw_model.yaml["backbone"])
 
     new_param_ids = set()
+    adapter_param_ids = set()
     for mod in raw_model.modules():
-        if getattr(mod, "is_new_module", False):
+        if getattr(mod, "is_adapter_module", False):
+            for p in mod.parameters():
+                adapter_param_ids.add(id(p))
+        elif getattr(mod, "is_new_module", False):
             for p in mod.parameters():
                 new_param_ids.add(id(p))
 
@@ -112,6 +117,8 @@ def smart_optimizer(
             decay_ids.add(id(v.weight))
 
     def _classify_tier(param_name: str, param: nn.Parameter) -> str:
+        if id(param) in adapter_param_ids or param_name.startswith("input_adapter."):
+            return "adapter"
         if id(param) in new_param_ids:
             return "neck_head"
         if param_name.startswith("backbone."):
@@ -132,6 +139,8 @@ def smart_optimizer(
     ordered_keys = [
         ("neck_head", False),
         ("neck_head", True),
+        ("adapter", False),
+        ("adapter", True),
         ("backbone", False),
         ("backbone", True),
     ]
@@ -141,10 +150,11 @@ def smart_optimizer(
         if not params:
             continue
         tier, apply_wd = key
+        group_lr = lr * float(adapter_lr_mult) if tier == "adapter" else lr
         param_groups.append(
             {
                 "params": params,
-                "lr": lr,
+                "lr": group_lr,
                 "weight_decay": decay if apply_wd else 0.0,
                 "tier": tier,
             }
@@ -705,3 +715,115 @@ def non_max_suppression(
         if (time.time() - t) > time_limit:
             break
     return output
+
+
+class PerImageMarginBNTracker:
+    """
+    Aligns early-backbone per-image pre-BN feature statistics (mean and std)
+    of adapted low-light inputs toward the COCO `running_mean` / `running_var`
+    inside frozen pretrained BatchNorm layers, using a dead-zone margin in units
+    of `running_std` so naturally dark or bright images are not over-equalized.
+
+    Must be instantiated AFTER `ModelEMA` so EMA copies never inherit forward hooks.
+    """
+
+    def __init__(self, model: nn.Module, num_layers: int = 3, margin: float = 0.25):
+        raw_net = de_parallel(model)
+        self._input_adapter = getattr(raw_net, "input_adapter", None)
+        self.margin = float(margin)
+
+        layers: List[nn.Module] = []
+        if hasattr(raw_net, "model") and isinstance(raw_net.model, nn.Sequential):
+            layers = list(raw_net.model[: max(1, int(num_layers))])
+        elif hasattr(raw_net, "backbone"):
+            bb = raw_net.backbone
+            for attr in ("stem", "stage1", "stage2", "stage3", "stage4"):
+                if hasattr(bb, attr) and len(layers) < max(1, int(num_layers)):
+                    layers.append(getattr(bb, attr))
+            if not layers:
+                layers = [bb]
+
+        new_bn_ids = set()
+        for layer in layers:
+            for mod in layer.modules():
+                if getattr(mod, "is_new_module", False) or getattr(
+                    mod, "is_adapter_module", False
+                ):
+                    for sub in mod.modules():
+                        if isinstance(sub, nn.modules.batchnorm._BatchNorm):
+                            new_bn_ids.add(id(sub))
+
+        self.active: bool = False
+        self._layer_losses: List[torch.Tensor] = []
+        self._handles: List[Any] = []
+
+        seen_bn_ids = set()
+        for layer in layers:
+            for mod in layer.modules():
+                if (
+                    isinstance(mod, nn.modules.batchnorm._BatchNorm)
+                    and id(mod) not in new_bn_ids
+                    and id(mod) not in seen_bn_ids
+                    and getattr(mod, "running_mean", None) is not None
+                    and getattr(mod, "running_var", None) is not None
+                ):
+                    seen_bn_ids.add(id(mod))
+                    self._handles.append(mod.register_forward_pre_hook(self._make_hook()))
+
+        self.num_hooks: int = len(self._handles)
+
+    def _make_hook(self):
+        def _hook(mod: nn.modules.batchnorm._BatchNorm, inputs: Tuple[torch.Tensor, ...]):
+            if not self.active or mod.training or not inputs:
+                return
+            z = inputs[0].float()
+            valid_mask = getattr(self._input_adapter, "last_valid_mask", None)
+            if valid_mask is not None and valid_mask.shape[0] == z.shape[0]:
+                m_z = (
+                    F.adaptive_avg_pool2d(
+                        valid_mask.to(device=z.device, dtype=torch.float32),
+                        z.shape[-2:],
+                    )
+                    > 0.5
+                ).float()
+                cnt = m_z.sum(dim=(2, 3), keepdim=True)  # (B, 1, 1, 1)
+                valid_img = (cnt.squeeze(-1).squeeze(-1).squeeze(-1) >= 4.0)
+                if valid_img.all():
+                    cur_mean = (z * m_z).sum(dim=(2, 3)) / cnt.squeeze(-1).squeeze(-1)
+                    cur_var = (
+                        ((z - cur_mean.unsqueeze(-1).unsqueeze(-1)) * m_z)
+                        .pow(2)
+                        .sum(dim=(2, 3))
+                        / cnt.squeeze(-1).squeeze(-1)
+                    )
+                    cur_std = torch.sqrt(cur_var + mod.eps)
+                else:
+                    cur_mean = z.mean(dim=(2, 3))
+                    cur_std = torch.sqrt(z.var(dim=(2, 3), unbiased=False) + mod.eps)
+            else:
+                cur_mean = z.mean(dim=(2, 3))
+                cur_std = torch.sqrt(z.var(dim=(2, 3), unbiased=False) + mod.eps)
+
+            tgt_mean = mod.running_mean.detach().float().view(1, -1)
+            tgt_std = torch.sqrt(mod.running_var.detach().float() + mod.eps).view(1, -1)
+            denom = tgt_std.clamp(min=1e-3)
+            err_m = F.relu((cur_mean - tgt_mean).abs() / denom - self.margin)
+            err_s = F.relu((cur_std - tgt_std).abs() / denom - self.margin)
+            loss_l = err_m.pow(2).mean() + err_s.pow(2).mean()
+            self._layer_losses.append(loss_l)
+
+        return _hook
+
+    def pop_loss(self) -> Optional[torch.Tensor]:
+        """Return and clear accumulated per-image margin BN alignment loss."""
+        if not self._layer_losses:
+            return None
+        total = torch.stack(self._layer_losses).mean()
+        self._layer_losses.clear()
+        return total
+
+    def remove(self) -> None:
+        """Detach all registered forward pre-hooks."""
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
