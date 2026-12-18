@@ -409,7 +409,37 @@ def option():
         "--label_smoothing",
         type=float,
         default=0.0,
-        help="Label smoothing epsilon for classification BCE (default: 0.0)",
+        help="Label smoothing epsilon for foreground classification BCE (default: 0.0, 0.05 recommended for noisy GT)",
+    )
+    parser.add_argument(
+        "--neg_margin",
+        type=float,
+        default=0.0,
+        help="Asymmetric probability margin shift on background negatives p_m = max(p - m, 0) (default: 0.0, 0.03-0.05 recommended)",
+    )
+    parser.add_argument(
+        "--neg_gamma",
+        type=float,
+        default=0.0,
+        help="Asymmetric negative focusing exponent on background negatives (default: 0.0, 1.0-1.5 recommended)",
+    )
+    parser.add_argument(
+        "--neg_blur_tau",
+        type=float,
+        default=1.0,
+        help="High-confidence negative suppression threshold tau (>=1.0 disables, 0.70-0.75 forgives missing/out-of-class objects)",
+    )
+    parser.add_argument(
+        "--neg_blur_alpha",
+        type=float,
+        default=0.10,
+        help="Exponential decay temperature alpha for high-confidence negative blur exp(-(p - tau)/alpha) (default: 0.10)",
+    )
+    parser.add_argument(
+        "--blur_warmup_epochs",
+        type=int,
+        default=15,
+        help="Initial warmup epochs before enabling high-confidence negative blur (default: 15)",
     )
     parser.add_argument(
         "--iou_type",
