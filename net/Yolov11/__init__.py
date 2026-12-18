@@ -52,6 +52,7 @@ from .common import (
 from .input_adapters import BilateralGridInputAdapter
 from .utils import (
     PRETRAINED_URLS,
+    L2SPAnchor,
     ModelEMA,
     PerImageMarginBNTracker,
     bbox2dist,
@@ -179,6 +180,7 @@ __all__ = [
     "de_parallel",
     "ModelEMA",
     "PerImageMarginBNTracker",
+    "L2SPAnchor",
     "BilateralGridInputAdapter",
     "smart_optimizer",
     "load_yolov11_checkpoint",

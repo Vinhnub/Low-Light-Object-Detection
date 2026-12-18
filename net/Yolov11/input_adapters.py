@@ -131,6 +131,24 @@ def _dark_chroma_smooth(
     return _ycbcr_to_rgb(torch.cat([y, cbcr_out], dim=1)).clamp(0.0, 1.0)
 
 
+def _compute_structure_coherence(
+    y_in: torch.Tensor,
+    sobel_x: torch.Tensor,
+    sobel_y: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute detached Sobel gradients, magnitude, and directional structure coherence in [0, 1]."""
+    y_in_p = F.pad(y_in, (1, 1, 1, 1), mode="replicate")
+    gx_in = F.conv2d(y_in_p, sobel_x)
+    gy_in = F.conv2d(y_in_p, sobel_y)
+    mag_in = torch.sqrt(gx_in.pow(2) + gy_in.pow(2) + 1e-6)
+
+    jxx = _box_blur(gx_in * gx_in, radius=2)
+    jyy = _box_blur(gy_in * gy_in, radius=2)
+    jxy = _box_blur(gx_in * gy_in, radius=2)
+    coherence = ((jxx - jyy).pow(2) + 4.0 * jxy.pow(2)) / (jxx + jyy + 1e-4).pow(2)
+    return coherence.clamp(0.0, 1.0).detach(), gx_in.detach(), gy_in.detach(), mag_in.detach()
+
+
 def _compute_structure_tensor_loss(
     x_in: torch.Tensor,
     x_out: torch.Tensor,
@@ -138,6 +156,7 @@ def _compute_structure_tensor_loss(
     rgb_to_y: torch.Tensor,
     sobel_x: torch.Tensor,
     sobel_y: torch.Tensor,
+    coherence: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Structure-tensor noise-aware edge loss:
@@ -155,35 +174,27 @@ def _compute_structure_tensor_loss(
     y_in = (x_in * rgb_to_y).sum(dim=1, keepdim=True)
     y_out = (x_out * rgb_to_y).sum(dim=1, keepdim=True)
 
-    y_in_p = F.pad(y_in, (1, 1, 1, 1), mode="replicate")
-    y_out_p = F.pad(y_out, (1, 1, 1, 1), mode="replicate")
+    c2, gx_in, gy_in, mag_in = _compute_structure_coherence(y_in, sobel_x, sobel_y)
+    if coherence is not None:
+        c2 = coherence.detach()
 
-    gx_in = F.conv2d(y_in_p, sobel_x)
-    gy_in = F.conv2d(y_in_p, sobel_y)
+    y_out_p = F.pad(y_out, (1, 1, 1, 1), mode="replicate")
     gx_out = F.conv2d(y_out_p, sobel_x)
     gy_out = F.conv2d(y_out_p, sobel_y)
-
-    mag_in = torch.sqrt(gx_in.pow(2) + gy_in.pow(2) + 1e-6)
     mag_out = torch.sqrt(gx_out.pow(2) + gy_out.pow(2) + 1e-6)
 
-    jxx = _box_blur(gx_in * gx_in, radius=2)
-    jyy = _box_blur(gy_in * gy_in, radius=2)
-    jxy = _box_blur(gx_in * gy_in, radius=2)
-    coherence = ((jxx - jyy).pow(2) + 4.0 * jxy.pow(2)) / (jxx + jyy + 1e-4).pow(2)
-    coherence = coherence.clamp(0.0, 1.0).detach()
-
     cos_sim = (gx_in * gx_out + gy_in * gy_out) / (mag_in * mag_out)
-    w_edge = valid_int * coherence * mag_in.detach()
+    w_edge = valid_int * c2 * mag_in
     loss_dir = ((1.0 - cos_sim) * w_edge).sum() / w_edge.sum().clamp(min=1e-4)
 
     w_sharp = w_edge * (y_in.detach() < 0.85).float()
     loss_sharp = (
-        F.relu(1.0 - mag_out / (mag_in.detach() + 1e-3)) * w_sharp
+        F.relu(1.0 - mag_out / (mag_in + 1e-3)) * w_sharp
     ).sum() / w_sharp.sum().clamp(min=1e-4)
 
-    w_noise = valid_int * (1.0 - coherence) * (y_in.detach() < 0.35).float()
+    w_noise = valid_int * (1.0 - c2) * (y_in.detach() < 0.35).float()
     loss_denoise = (
-        F.relu(mag_out - 1.15 * mag_in.detach()) * w_noise
+        F.relu(mag_out - 1.15 * mag_in) * w_noise
     ).sum() / w_noise.sum().clamp(min=1e-4)
 
     return loss_dir + loss_sharp + 0.5 * loss_denoise
@@ -334,9 +345,10 @@ class BilateralGridInputAdapter(nn.Module):
         base_ch: int = 32,
         feat_ch: int = 64,
         luma_bins: int = 8,
-        max_diag_log_gain: float = 1.2,
+        max_log_k: float = 10.0,
+        max_diag_log_gain: float = 1.5,
         max_offdiag_delta: float = 0.25,
-        max_bias_delta: float = 0.35,
+        max_bias_delta: float = 0.40,
         init_std: float = 0.02,
     ):
         super().__init__()
@@ -346,15 +358,32 @@ class BilateralGridInputAdapter(nn.Module):
         self.base_ch = int(base_ch)
         self.feat_ch = int(feat_ch)
         self.luma_bins = int(luma_bins)
+        self.max_log_k = float(max_log_k)
         self.max_diag_log_gain = float(max_diag_log_gain)
         self.max_offdiag_delta = float(max_offdiag_delta)
         self.max_bias_delta = float(max_bias_delta)
         self.init_std = max(float(init_std), 1e-6)
 
-        self.chroma_logit = nn.Parameter(torch.tensor(-4.0, dtype=torch.float32))
+        self.chroma_logit = nn.Parameter(torch.tensor(-1.5, dtype=torch.float32))
         self.encoder = _LocalPyramidEncoder(
             in_channels=self.in_channels, base_ch=self.base_ch, feat_ch=self.feat_ch
         )
+
+        self.stretch_head = nn.Sequential(
+            nn.Conv2d(
+                self.feat_ch,
+                self.base_ch,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                padding_mode="replicate",
+                bias=False,
+            ),
+            nn.GroupNorm(4, self.base_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(self.base_ch, 1, kernel_size=1, bias=True),
+        )
+        _init_small_head(self.stretch_head[3], self.init_std)
 
         self.grid_head = nn.Sequential(
             nn.Conv2d(
@@ -446,8 +475,15 @@ class BilateralGridInputAdapter(nn.Module):
             y_guide = (x_base_smooth * self._rgb_to_y).sum(dim=1, keepdim=True)
 
             feat = self.encoder(x_base_smooth)
+            k_low = self.stretch_head(feat)  # (B, 1, hg, wg)
             raw_grid = self.grid_head(feat)  # (B, 12*D, hg, wg)
             raw_detail = self.detail_head(feat)  # (B, 2, hg, wg)
+
+            k_up = F.interpolate(k_low, size=(h, w), mode="bilinear", align_corners=False)
+            k = 0.05 + self.max_log_k * torch.sigmoid(k_up - 1.5)
+            x_base_stretched = (
+                torch.log1p(k * x_base_smooth) / torch.log1p(k)
+            ).clamp(0.0, 1.0)
 
             _, _, hg, wg = raw_grid.shape
             grid_3d = raw_grid.view(b, 12, self.luma_bins, hg, wg)
@@ -482,13 +518,23 @@ class BilateralGridInputAdapter(nn.Module):
             a_mat = a_diag + a_off
             b_vec = self.max_bias_delta * torch.tanh(b_raw)
 
-            x_base_out = (a_mat * x_base_smooth.unsqueeze(1)).sum(dim=2) + b_vec
+            x_base_out = (a_mat * x_base_stretched.unsqueeze(1)).sum(dim=2) + b_vec
+
+            y_in = (x_fp32 * self._rgb_to_y).sum(dim=1, keepdim=True)
+            coherence, _, _, _ = _compute_structure_coherence(
+                y_in, self._sobel_x, self._sobel_y
+            )
 
             detail_up = F.interpolate(
                 raw_detail, size=(h, w), mode="bilinear", align_corners=False
             )
-            g_luma = 2.0 * torch.sigmoid(detail_up[:, 0:1])
-            g_chroma = 2.0 * torch.sigmoid(detail_up[:, 1:2])
+            g_luma_raw_g = 0.25 + 1.0 * torch.sigmoid(detail_up[:, 0:1] + 0.8)
+            g_luma = torch.where(
+                g_luma_raw_g > 1.0,
+                1.0 + (g_luma_raw_g - 1.0) * coherence,
+                g_luma_raw_g,
+            )
+            g_chroma = torch.sigmoid(detail_up[:, 1:2] + 1.5)
 
             ycc_det = _rgb_to_ycbcr(x_detail)
             ycc_det_gated = torch.cat(
@@ -514,7 +560,20 @@ class BilateralGridInputAdapter(nn.Module):
                 else:
                     tv_grid_luma = raw_grid.new_zeros(())
                 tv_detail = _masked_spatial_tv(raw_detail, mask_low_f)
-                self._last_reg_loss = tv_grid_spatial + tv_grid_luma + tv_detail
+                tv_stretch = _masked_spatial_tv(k_low, mask_low_f)
+                dark_det_pen = (
+                    F.relu(g_luma_raw_g - 0.85)
+                    * (1.0 - coherence)
+                    * (y_in.detach() < 0.20).float()
+                    * valid_mask
+                ).pow(2).sum() / valid_mask.sum().clamp(min=1.0)
+                self._last_reg_loss = (
+                    tv_grid_spatial
+                    + tv_grid_luma
+                    + tv_detail
+                    + tv_stretch
+                    + 2.0 * dark_det_pen
+                )
                 self._last_edge_loss = _compute_structure_tensor_loss(
                     x_fp32,
                     x_out,
@@ -522,6 +581,7 @@ class BilateralGridInputAdapter(nn.Module):
                     self._rgb_to_y,
                     self._sobel_x,
                     self._sobel_y,
+                    coherence=coherence,
                 )
             else:
                 self._last_reg_loss = None

@@ -65,6 +65,12 @@ def option():
         help="Learning rate multiplier for input adapter parameters (default: 1.0)",
     )
     parser.add_argument(
+        "--backbone_lr_mult",
+        type=float,
+        default=0.15,
+        help="Learning rate multiplier for unfrozen pretrained backbone layers (default: 0.15)",
+    )
+    parser.add_argument(
         "--adapter_reg_weight",
         type=float,
         default=0.02,
@@ -91,8 +97,20 @@ def option():
     parser.add_argument(
         "--bn_align_layers",
         type=int,
-        default=3,
-        help="Number of early backbone layers to align against frozen COCO BN statistics (default: 3)",
+        default=5,
+        help="Number of early backbone layers to align against frozen COCO BN statistics (default: 5, covering L0-L4)",
+    )
+    parser.add_argument(
+        "--l2sp_weight",
+        type=float,
+        default=1e-3,
+        help="L2-SP regularization weight anchoring unfrozen backbone weights to COCO pretrained values (default: 1e-3, 0 disables)",
+    )
+    parser.add_argument(
+        "--neck_dropout",
+        type=float,
+        default=0.10,
+        help="Spatial Dropout2d rate on YOLOv11 Neck C3k2 outputs during training to reduce overfitting (default: 0.10, 0 disables)",
     )
     parser.add_argument(
         "--pretrained",
@@ -226,6 +244,18 @@ def option():
         type=int,
         default=5,
         help="Ramp-up epochs for backbone LR right after unfreezing (default: 5, 0 disables)",
+    )
+    parser.add_argument(
+        "--unfreeze_from_layer",
+        type=int,
+        default=6,
+        help="First backbone layer index to unfreeze after --freeze_epochs (default: 6 unfreezes L6-L10 P4/P5/SPPF/C2PSA while keeping L0-L5 frozen; 0 unfreezes all)",
+    )
+    parser.add_argument(
+        "--unfreeze_bn_momentum",
+        type=float,
+        default=0.01,
+        help="Slow BatchNorm momentum for unfrozen backbone layers when --freeze_backbone_bn is False (default: 0.01; <=0 keeps default)",
     )
 
     # 3. Dataset paths & Selection

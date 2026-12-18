@@ -91,6 +91,7 @@ def smart_optimizer(
     decay: float = 5e-5,
     verbose: bool = True,
     adapter_lr_mult: float = 1.0,
+    backbone_lr_mult: float = 1.0,
 ) -> torch.optim.Optimizer:
     """
     Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `adapter`, `backbone`)
@@ -159,7 +160,12 @@ def smart_optimizer(
         if not params:
             continue
         tier, apply_wd = key
-        group_lr = lr * float(adapter_lr_mult) if tier == "adapter" else lr
+        if tier == "adapter":
+            group_lr = lr * float(adapter_lr_mult)
+        elif tier == "backbone":
+            group_lr = lr * float(backbone_lr_mult)
+        else:
+            group_lr = lr
         param_groups.append(
             {
                 "params": params,
@@ -836,3 +842,64 @@ class PerImageMarginBNTracker:
         for h in self._handles:
             h.remove()
         self._handles.clear()
+
+
+class L2SPAnchor:
+    """
+    L2-SP (L2 Starting Point) regularizer anchoring unfrozen pretrained backbone
+    Conv/Linear weights toward their initial COCO pretrained values to prevent
+    catastrophic forgetting and overfitting on small low-light datasets.
+    """
+
+    def __init__(self, model: nn.Module):
+        raw_net = de_parallel(model)
+        self._anchors: List[Tuple[nn.Parameter, torch.Tensor]] = []
+
+        if hasattr(raw_net, "backbone"):
+            target = raw_net.backbone
+        elif hasattr(raw_net, "model") and isinstance(raw_net.model, nn.Sequential):
+            n_bb = (
+                len(raw_net.yaml["backbone"])
+                if hasattr(raw_net, "yaml") and isinstance(raw_net.yaml, dict) and "backbone" in raw_net.yaml
+                else 11
+            )
+            target = raw_net.model[:n_bb]
+        else:
+            target = None
+
+        if target is None:
+            self.num_tensors = 0
+            return
+
+        new_param_ids = set()
+        for mod in target.modules():
+            if getattr(mod, "is_new_module", False) or getattr(
+                mod, "is_adapter_module", False
+            ):
+                for p in mod.parameters():
+                    new_param_ids.add(id(p))
+
+        for mod in target.modules():
+            if isinstance(mod, (nn.Conv2d, nn.Linear)):
+                w = getattr(mod, "weight", None)
+                if isinstance(w, nn.Parameter) and id(w) not in new_param_ids:
+                    self._anchors.append((w, w.detach().clone().cpu()))
+
+        self.num_tensors: int = len(self._anchors)
+        self._gpu_refs: Dict[Tuple[int, str], torch.Tensor] = {}
+
+    def compute_loss(self, device: Optional[torch.device] = None) -> Optional[torch.Tensor]:
+        """Compute mean per-tensor L2-SP MSE over currently trainable backbone weights."""
+        losses: List[torch.Tensor] = []
+        for idx, (p, ref) in enumerate(self._anchors):
+            if not p.requires_grad:
+                continue
+            cache_key = (idx, str(p.device))
+            ref_t = self._gpu_refs.get(cache_key)
+            if ref_t is None:
+                ref_t = ref.to(device=p.device, dtype=torch.float32)
+                self._gpu_refs[cache_key] = ref_t
+            losses.append((p.float() - ref_t).pow(2).mean())
+        if not losses:
+            return None
+        return torch.stack(losses).mean()

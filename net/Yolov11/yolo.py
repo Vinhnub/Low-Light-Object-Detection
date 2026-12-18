@@ -719,6 +719,7 @@ class BaseModel(nn.Module):
         if hasattr(self, "input_adapter") and self.input_adapter is not None:
             x = self.input_adapter(x)
         y = []
+        neck_drop = getattr(self, "neck_drop", None)
         for m in self.model:
             if m.f != -1:
                 x = (
@@ -727,6 +728,8 @@ class BaseModel(nn.Module):
                     else [x if j == -1 else y[j] for j in m.f]
                 )
             x = m(x)
+            if self.training and neck_drop is not None and m.i in (13, 16, 19, 22):
+                x = neck_drop(x)
             y.append(x if m.i in self.save else None)
         return x
 
@@ -781,6 +784,7 @@ class DetectionModel(BaseModel):
         nc: Optional[int] = None,
         use_input_adapter: bool = True,
         adapter_init_std: float = 0.02,
+        neck_dropout: float = 0.0,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -826,6 +830,9 @@ class DetectionModel(BaseModel):
             BilateralGridInputAdapter(in_channels=ch, init_std=adapter_init_std)
             if (use_input_adapter and ch == 3)
             else None
+        )
+        self.neck_drop = (
+            nn.Dropout2d(p=float(neck_dropout)) if float(neck_dropout) > 0.0 else None
         )
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
@@ -1068,6 +1075,7 @@ class YOLOv11Neck(nn.Module):
         width_multiple: float = 0.50,
         max_channels: int = 1024,
         c3k_override: bool = False,
+        neck_dropout: float = 0.0,
     ):
         super().__init__()
         c3, c4, c5 = in_channels
@@ -1093,6 +1101,9 @@ class YOLOv11Neck(nn.Module):
 
         self.down_p4 = Conv(c4_out, c4_out, k=3, s=2)  # Layer 20
         self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 22 (N5/32)
+        self.neck_drop = (
+            nn.Dropout2d(p=float(neck_dropout)) if float(neck_dropout) > 0.0 else None
+        )
 
     def forward(
         self, features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -1101,11 +1112,19 @@ class YOLOv11Neck(nn.Module):
 
         # Top-down FPN
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
+        if self.training and self.neck_drop is not None:
+            f_p4 = self.neck_drop(f_p4)
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        if self.training and self.neck_drop is not None:
+            n3 = self.neck_drop(n3)
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
+        if self.training and self.neck_drop is not None:
+            n4 = self.neck_drop(n4)
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
+        if self.training and self.neck_drop is not None:
+            n5 = self.neck_drop(n5)
 
         return [n3, n4, n5]
 
@@ -1127,6 +1146,7 @@ class YOLOv11(nn.Module):
         inplace: bool = True,
         use_input_adapter: bool = True,
         adapter_init_std: float = 0.02,
+        neck_dropout: float = 0.0,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1160,6 +1180,7 @@ class YOLOv11(nn.Module):
             width_multiple=width_multiple,
             max_channels=max_channels,
             c3k_override=c3k_override,
+            neck_dropout=neck_dropout,
         )
         self.head = Detect(
             nc=num_classes,
