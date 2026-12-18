@@ -103,14 +103,14 @@ def option():
     parser.add_argument(
         "--l2sp_weight",
         type=float,
-        default=1e-3,
-        help="L2-SP regularization weight anchoring unfrozen backbone weights to COCO pretrained values (default: 1e-3, 0 disables)",
+        default=5e-3,
+        help="L2-SP regularization weight anchoring unfrozen backbone weights to COCO pretrained values (default: 5e-3, 0 disables)",
     )
     parser.add_argument(
         "--neck_dropout",
         type=float,
-        default=0.10,
-        help="Spatial Dropout2d rate on YOLOv11 Neck C3k2 outputs during training to reduce overfitting (default: 0.10, 0 disables)",
+        default=0.15,
+        help="Spatial Dropout2d rate on YOLOv11 Neck C3k2 outputs during training to reduce overfitting (default: 0.15, 0 disables)",
     )
     parser.add_argument(
         "--pretrained",
@@ -248,8 +248,8 @@ def option():
     parser.add_argument(
         "--unfreeze_from_layer",
         type=int,
-        default=6,
-        help="First backbone layer index to unfreeze after --freeze_epochs (default: 6 unfreezes L6-L10 P4/P5/SPPF/C2PSA while keeping L0-L5 frozen; 0 unfreezes all)",
+        default=8,
+        help="First backbone layer index to unfreeze after --freeze_epochs (default: 8 unfreezes L8-L10 P5/SPPF/C2PSA while keeping L0-L7 frozen; 0 unfreezes all)",
     )
     parser.add_argument(
         "--unfreeze_bn_momentum",
@@ -487,6 +487,18 @@ def option():
         help="MixUp augmentation probability (0.0 to 1.0)",
     )
     parser.add_argument(
+        "--close_mosaic",
+        type=int,
+        default=15,
+        help="Close Mosaic, MixUp, and Copy-Paste for the final N epochs (default: 15, 0 disables)",
+    )
+    parser.add_argument(
+        "--copy_paste",
+        type=float,
+        default=0.15,
+        help="Feathered bounding-box Copy-Paste augmentation probability (default: 0.15, 0.0 disables)",
+    )
+    parser.add_argument(
         "--hsv_h",
         type=float,
         default=0.015,
@@ -550,6 +562,30 @@ def option():
     )
     parser.add_argument("--start_gamma", type=int, default=60)
     parser.add_argument("--end_gamma", type=int, default=120)
+    parser.add_argument(
+        "--dark_aug_prob",
+        type=float,
+        default=0.50,
+        help="Probability of asymmetric low-light darkening + sensor noise augmentation (default: 0.50, 0.0 disables)",
+    )
+    parser.add_argument(
+        "--dark_gamma_min",
+        type=float,
+        default=1.15,
+        help="Minimum darkening gamma exponent (> 1.0 darkens via x ** gamma, default: 1.15)",
+    )
+    parser.add_argument(
+        "--dark_gamma_max",
+        type=float,
+        default=2.40,
+        help="Maximum darkening gamma exponent to match dark test tail (default: 2.40)",
+    )
+    parser.add_argument(
+        "--dark_noise_std",
+        type=float,
+        default=0.025,
+        help="Maximum heteroscedastic read+shot sensor noise std in [0, 1] during dark augmentation (default: 0.025, 0.0 disables)",
+    )
 
     # 6. Gradient & Evaluation / NMS settings
     parser.add_argument(

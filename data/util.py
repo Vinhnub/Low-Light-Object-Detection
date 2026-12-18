@@ -302,6 +302,49 @@ def random_gamma(
     return cv2.LUT(im, table)
 
 
+def augment_lowlight_dark_noise(
+    im: np.ndarray,
+    gamma_min: float = 1.15,
+    gamma_max: float = 2.40,
+    noise_std: float = 0.025,
+) -> np.ndarray:
+    """
+    Apply asymmetric low-light darkening (x ** gamma * scale) and heteroscedastic
+    read+shot sensor noise while preserving flat (114, 114, 114) letterbox borders.
+    """
+    is_114 = (im[:, :, 0] == 114) & (im[:, :, 1] == 114) & (im[:, :, 2] == 114)
+    pad_mask = cv2.erode(is_114.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+    g_lo = max(1.0, float(gamma_min))
+    g_hi = max(g_lo, float(gamma_max))
+    gamma = random.uniform(g_lo, g_hi)
+    scale = random.uniform(0.70, 0.95) if random.random() < 0.25 else 1.0
+
+    table = np.clip(
+        (((np.arange(256, dtype=np.float32) / 255.0) ** gamma) * scale) * 255.0,
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    out = cv2.LUT(im, table)
+
+    if float(noise_std) > 0.0 and random.random() < 0.70:
+        x = out.astype(np.float32) / 255.0
+        n_max = float(noise_std)
+        sigma_read = random.uniform(min(0.004, n_max), n_max)
+        sigma_shot = random.uniform(min(0.004, n_max * 0.8), max(min(0.004, n_max * 0.8), n_max * 0.8))
+        sigma = np.sqrt(sigma_read * sigma_read + (sigma_shot * sigma_shot) * x)
+        x = np.clip(
+            x + np.random.normal(0.0, 1.0, size=x.shape).astype(np.float32) * sigma,
+            0.0,
+            1.0,
+        )
+        out = (x * 255.0 + 0.5).astype(np.uint8)
+
+    if np.any(pad_mask):
+        out[pad_mask] = 114
+    return out
+
+
 def parse_label_file(
     label_path: str,
     img_w: Optional[int] = None,

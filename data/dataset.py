@@ -27,6 +27,7 @@ from data.util import (
     EXDARK_CLASS_TO_ID,
     IMG_EXTENSIONS,
     augment_hsv,
+    augment_lowlight_dark_noise,
     clip_coords,
     img2label_paths,
     is_image_file,
@@ -55,6 +56,11 @@ DEFAULT_AUG_HYP: Dict[str, Any] = {
     "gamma": False,
     "start_gamma": 60,
     "end_gamma": 120,
+    "copy_paste": 0.0,
+    "dark_aug_prob": 0.0,
+    "dark_gamma_min": 1.15,
+    "dark_gamma_max": 2.40,
+    "dark_noise_std": 0.025,
     "cache_images": False,
 }
 
@@ -102,6 +108,8 @@ class YOLODataset(Dataset):
         self.augment = augment
         self.hyp = _extract_aug_hyp(hyp)
         self.mosaic = self.augment and (self.hyp.get("mosaic", 1.0) > 0)
+        self.copy_paste = self.augment and (float(self.hyp.get("copy_paste", 0.0)) > 0.0)
+        self.mixup_enabled = self.augment and (float(self.hyp.get("mixup", 0.0)) > 0.0)
         self.mosaic_border = [-img_size // 2, -img_size // 2]
         self.stride = stride
         self.pad = pad
@@ -431,6 +439,130 @@ class YOLODataset(Dataset):
 
         return img4, labels4
 
+    def _apply_feathered_copy_paste(
+        self,
+        img: np.ndarray,
+        labels: np.ndarray,
+        max_paste: int = 3,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Paste up to `max_paste` non-overlapping objects from a random donor image with cosine-feathered borders."""
+        if self.n <= 1:
+            return img, labels
+
+        h, w = img.shape[:2]
+        if h < 32 or w < 32:
+            return img, labels
+
+        idx2 = random.randint(0, self.n - 1)
+        im2, (h0, w0), (h2, w2) = self.load_image(idx2)
+        lbl2 = self._get_labels(idx2, h0, w0)
+        if not lbl2.size:
+            return img, labels
+
+        xyxy2 = lbl2.copy()
+        xyxy2[:, 1:] = xywhn2xyxy(xyxy2[:, 1:], w2, h2, padw=0, padh=0)
+        xyxy2[:, [1, 3]] = np.clip(xyxy2[:, [1, 3]], 0.0, float(w2))
+        xyxy2[:, [2, 4]] = np.clip(xyxy2[:, [2, 4]], 0.0, float(h2))
+
+        candidates = []
+        max_area = 0.25 * float(h * w)
+        for row in xyxy2:
+            cls_id = row[0]
+            x1, y1, x2, y2 = int(row[1]), int(row[2]), int(row[3]), int(row[4])
+            bw, bh = x2 - x1, y2 - y1
+            if bw >= 16 and bh >= 16 and float(bw * bh) < max_area:
+                candidates.append((cls_id, x1, y1, x2, y2))
+
+        if not candidates:
+            return img, labels
+
+        img = img.copy()
+        if labels is None or len(labels) == 0:
+            cur_labels = np.zeros((0, 5), dtype=np.float32)
+        else:
+            cur_labels = labels.astype(np.float32, copy=True)
+
+        random.shuffle(candidates)
+        n_paste = random.randint(1, min(int(max_paste), len(candidates)))
+        added = []
+
+        for cls_id, x1, y1, x2, y2 in candidates[:n_paste]:
+            crop = im2[y1:y2, x1:x2]
+            if crop.size == 0:
+                continue
+            if random.random() < 0.5:
+                crop = np.ascontiguousarray(crop[:, ::-1, :])
+
+            scale_f = random.uniform(0.85, 1.15)
+            cw = max(16, min(w - 2, int(round(crop.shape[1] * scale_f))))
+            ch = max(16, min(h - 2, int(round(crop.shape[0] * scale_f))))
+            if cw != crop.shape[1] or ch != crop.shape[0]:
+                crop = cv2.resize(crop, (cw, ch), interpolation=cv2.INTER_LINEAR)
+
+            max_x = max(0, w - cw)
+            max_y = max(0, h - ch)
+            placed = None
+            all_boxes = (
+                np.concatenate([cur_labels, np.array(added, dtype=np.float32)], axis=0)
+                if added
+                else cur_labels
+            )
+            pasted_area = float(cw * ch) + 1e-6
+
+            for _ in range(8):
+                px1 = random.randint(0, max_x)
+                py1 = random.randint(0, max_y)
+                px2 = px1 + cw
+                py2 = py1 + ch
+                ok = True
+                if len(all_boxes) > 0:
+                    ix1 = np.maximum(all_boxes[:, 1], float(px1))
+                    iy1 = np.maximum(all_boxes[:, 2], float(py1))
+                    ix2 = np.minimum(all_boxes[:, 3], float(px2))
+                    iy2 = np.minimum(all_boxes[:, 4], float(py2))
+                    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+                    ex_area = np.maximum(
+                        1e-6,
+                        (all_boxes[:, 3] - all_boxes[:, 1])
+                        * (all_boxes[:, 4] - all_boxes[:, 2]),
+                    )
+                    if np.any(inter / ex_area >= 0.30) or np.any(
+                        inter / pasted_area >= 0.30
+                    ):
+                        ok = False
+                if ok:
+                    placed = (px1, py1, px2, py2)
+                    break
+
+            if placed is None:
+                continue
+
+            px1, py1, px2, py2 = placed
+            margin = max(3, int(round(0.10 * min(ch, cw))))
+            mx = min(margin, max(1, cw // 2))
+            my = min(margin, max(1, ch // 2))
+
+            wx = np.ones(cw, dtype=np.float32)
+            wy = np.ones(ch, dtype=np.float32)
+            rx = 0.5 * (1.0 - np.cos(np.pi * (np.arange(mx, dtype=np.float32) + 0.5) / float(mx)))
+            ry = 0.5 * (1.0 - np.cos(np.pi * (np.arange(my, dtype=np.float32) + 0.5) / float(my)))
+            wx[:mx] = rx
+            wx[-mx:] = rx[::-1]
+            wy[:my] = ry
+            wy[-my:] = ry[::-1]
+            alpha = (wy[:, None] * wx[None, :])[:, :, None]
+
+            patch = img[py1:py2, px1:px2].astype(np.float32)
+            blended = crop.astype(np.float32) * alpha + patch * (1.0 - alpha)
+            img[py1:py2, px1:px2] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
+            added.append([float(cls_id), float(px1), float(py1), float(px2), float(py2)])
+
+        if added:
+            cur_labels = np.concatenate(
+                [cur_labels, np.array(added, dtype=np.float32)], axis=0
+            )
+        return img, cur_labels
+
     def __getitem__(
         self, index: int
     ) -> Tuple[torch.Tensor, torch.Tensor, str, Tuple[Tuple[int, int], Tuple[Tuple[float, float], Tuple[float, float]]]]:
@@ -443,7 +575,7 @@ class YOLODataset(Dataset):
             shapes = None
 
             # MixUp augmentation
-            if random.random() < hyp["mixup"]:
+            if self.mixup_enabled and random.random() < hyp["mixup"]:
                 img2, labels2 = self.load_mosaic(random.randint(0, self.n - 1))
                 r = np.random.beta(32.0, 32.0)  # mixup ratio, alpha=beta=32.0
                 img = (img * r + img2 * (1 - r)).astype(np.uint8)
@@ -483,6 +615,9 @@ class YOLODataset(Dataset):
                     perspective=hyp["perspective"],
                 )
 
+        if self.augment and self.copy_paste and random.random() < float(hyp.get("copy_paste", 0.0)):
+            img, labels = self._apply_feathered_copy_paste(img, labels, max_paste=3)
+
         nl = len(labels)  # number of labels
         if nl:
             labels[:, 1:5] = xyxy2xywhn(
@@ -494,8 +629,16 @@ class YOLODataset(Dataset):
             )
 
         if self.augment:
-            # Random Gamma curve for low-light illumination generalization
-            if hyp.get("gamma", False):
+            # Asymmetric low-light darkening + sensor noise, or standard Random Gamma curve
+            dark_p = float(hyp.get("dark_aug_prob", 0.0))
+            if dark_p > 0.0 and random.random() < dark_p:
+                img = augment_lowlight_dark_noise(
+                    img,
+                    gamma_min=float(hyp.get("dark_gamma_min", 1.15)),
+                    gamma_max=float(hyp.get("dark_gamma_max", 2.40)),
+                    noise_std=float(hyp.get("dark_noise_std", 0.025)),
+                )
+            elif hyp.get("gamma", False):
                 img = random_gamma(
                     img,
                     start_gamma=int(hyp.get("start_gamma", 60)),

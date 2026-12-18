@@ -379,11 +379,6 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             )
             and bn_align_tracker.num_hooks > 0
         )
-    if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
-        if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
-            if is_master():
-                print(f"===> [Epoch {epoch}] Closing Mosaic augmentation for final fine-tuning.")
-            training_data_loader.dataset.mosaic = False
 
     device = torch.device(f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
@@ -421,11 +416,6 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             targets = targets.cuda(local_rank, non_blocking=True)
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
-
-        # Random gamma illumination curve
-        if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
         optimizer.zero_grad(set_to_none=True)
 
@@ -631,26 +621,13 @@ def load_datasets():
         train_set.as_uint8 = True
 
     pin_memory = opt.gpu_mode and torch.cuda.is_available()
-    use_persistent = opt.threads > 0
-    prefetch = 2 if opt.threads > 0 else None
     val_workers = 0 if os.name == "nt" else min(2, max(1, opt.threads))
     eval_batch_size = max(1, opt.batchSize * 2)
 
-    # Khi dùng DDP, sử dụng DistributedSampler cho cả train và val để chia đều tải cho 2 GPU
+    training_data_loader = _build_train_loader(train_set)
+
+    # Khi dùng DDP, sử dụng DistributedSampler cho val để chia đều tải cho các GPU
     if dist.is_initialized():
-        train_sampler = DistributedSampler(train_set, shuffle=opt.shuffle)
-        training_data_loader = DataLoader(
-            dataset=train_set,
-            num_workers=opt.threads,
-            batch_size=opt.batchSize,
-            sampler=train_sampler,
-            shuffle=False,
-            pin_memory=pin_memory,
-            persistent_workers=use_persistent,
-            prefetch_factor=prefetch,
-            worker_init_fn=_dataloader_worker_init_fn,
-            collate_fn=collate_fn,
-        )
         val_sampler = DistributedSampler(val_set, shuffle=False, drop_last=False)
         testing_data_loader = DataLoader(
             dataset=val_set,
@@ -664,17 +641,6 @@ def load_datasets():
             collate_fn=collate_fn,
         )
     else:
-        training_data_loader = DataLoader(
-            dataset=train_set,
-            num_workers=opt.threads,
-            batch_size=opt.batchSize,
-            shuffle=opt.shuffle,
-            pin_memory=pin_memory,
-            persistent_workers=use_persistent,
-            prefetch_factor=prefetch,
-            worker_init_fn=_dataloader_worker_init_fn,
-            collate_fn=collate_fn,
-        )
         testing_data_loader = DataLoader(
             dataset=val_set,
             num_workers=val_workers,
@@ -701,6 +667,38 @@ def load_datasets():
             f"Test samples: {len(test_set)} | World size: {get_world_size()}"
         )
     return training_data_loader, testing_data_loader, final_test_data_loader
+
+
+def _build_train_loader(train_set):
+    """Build the training DataLoader so closing Mosaic/MixUp/Copy-Paste rebuilds persistent workers."""
+    pin_memory = opt.gpu_mode and torch.cuda.is_available()
+    use_persistent = opt.threads > 0
+    prefetch = 2 if opt.threads > 0 else None
+    if dist.is_initialized():
+        train_sampler = DistributedSampler(train_set, shuffle=opt.shuffle)
+        return DataLoader(
+            dataset=train_set,
+            num_workers=opt.threads,
+            batch_size=opt.batchSize,
+            sampler=train_sampler,
+            shuffle=False,
+            pin_memory=pin_memory,
+            persistent_workers=use_persistent,
+            prefetch_factor=prefetch,
+            worker_init_fn=_dataloader_worker_init_fn,
+            collate_fn=collate_fn,
+        )
+    return DataLoader(
+        dataset=train_set,
+        num_workers=opt.threads,
+        batch_size=opt.batchSize,
+        shuffle=opt.shuffle,
+        pin_memory=pin_memory,
+        persistent_workers=use_persistent,
+        prefetch_factor=prefetch,
+        worker_init_fn=_dataloader_worker_init_fn,
+        collate_fn=collate_fn,
+    )
 
 
 def build_model(local_rank: int, num_classes: int):
@@ -994,7 +992,11 @@ if __name__ == "__main__":
                 f"reg_w={opt.adapter_reg_weight}, edge_w={opt.adapter_edge_weight}, "
                 f"bn_w={opt.bn_align_weight}, bn_margin={opt.bn_align_margin}, bn_layers={opt.bn_align_layers})\n"
             )
-            f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
+            f.write(
+                f"mosaic: {opt.mosaic} (close_mosaic={opt.close_mosaic}) | mixup: {opt.mixup} | "
+                f"copy_paste: {opt.copy_paste} | gamma: {opt.gamma} | "
+                f"dark_aug: p={opt.dark_aug_prob} (gamma=[{opt.dark_gamma_min}, {opt.dark_gamma_max}], noise={opt.dark_noise_std})\n\n"
+            )
             f.write(
                 f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
             )
@@ -1057,6 +1059,28 @@ if __name__ == "__main__":
                     pg["lr"] = pg["lr"] * ramp
 
         current_lr = optimizer.param_groups[0]["lr"]
+        close_m = max(0, int(opt.close_mosaic))
+        if close_m > 0 and epoch > max(1, opt.nEpochs - close_m):
+            ds = getattr(training_data_loader, "dataset", None)
+            if ds is not None and (
+                getattr(ds, "mosaic", False)
+                or getattr(ds, "copy_paste", False)
+                or getattr(ds, "mixup_enabled", False)
+            ):
+                ds.mosaic = False
+                if hasattr(ds, "copy_paste"):
+                    ds.copy_paste = False
+                if hasattr(ds, "mixup_enabled"):
+                    ds.mixup_enabled = False
+                if is_master():
+                    print(
+                        f"===> [Epoch {epoch}] Closing Mosaic / MixUp / Copy-Paste and rebuilding DataLoader workers "
+                        f"(final {close_m} epochs)."
+                    )
+                old_loader = training_data_loader
+                training_data_loader = _build_train_loader(ds)
+                del old_loader
+
         epoch_loss, pic_num, detailed_losses = train(
             epoch, local_rank, backbone_frozen=backbone_frozen
         )
