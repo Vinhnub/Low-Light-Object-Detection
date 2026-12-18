@@ -788,6 +788,8 @@ class DetectionModel(BaseModel):
         ch: int = 3,
         nc: Optional[int] = None,
         use_input_adapter: bool = True,
+        adapter_init_std: float = 0.02,
+        film_init_std: float = 0.01,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -830,7 +832,7 @@ class DetectionModel(BaseModel):
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
         self.input_adapter = (
-            BilateralGridInputAdapter(in_channels=ch)
+            BilateralGridInputAdapter(in_channels=ch, init_std=adapter_init_std)
             if (use_input_adapter and ch == 3)
             else None
         )
@@ -850,11 +852,15 @@ class DetectionModel(BaseModel):
             self.model.train()
             if p2_ch is not None:
                 self.p2_film = ZeroInitReliabilityFiLM(
-                    prior_ch=self.input_adapter.prior_ch, feat_ch=p2_ch
+                    prior_ch=self.input_adapter.prior_ch,
+                    feat_ch=p2_ch,
+                    init_std=film_init_std,
                 )
             if p3_ch is not None:
                 self.p3_film = ZeroInitReliabilityFiLM(
-                    prior_ch=self.input_adapter.prior_ch, feat_ch=p3_ch
+                    prior_ch=self.input_adapter.prior_ch,
+                    feat_ch=p3_ch,
+                    init_std=film_init_std,
                 )
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
@@ -1156,6 +1162,8 @@ class YOLOv11(nn.Module):
         end2end: bool = False,
         inplace: bool = True,
         use_input_adapter: bool = True,
+        adapter_init_std: float = 0.02,
+        film_init_std: float = 0.01,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1172,7 +1180,7 @@ class YOLOv11(nn.Module):
         self.inplace = inplace
 
         self.input_adapter = (
-            BilateralGridInputAdapter(in_channels=in_channels)
+            BilateralGridInputAdapter(in_channels=in_channels, init_std=adapter_init_std)
             if (use_input_adapter and in_channels == 3)
             else None
         )
@@ -1187,6 +1195,7 @@ class YOLOv11(nn.Module):
             ZeroInitReliabilityFiLM(
                 prior_ch=self.input_adapter.prior_ch,
                 feat_ch=self.backbone.stage1[-1].cv2.conv.out_channels,
+                init_std=film_init_std,
             )
             if self.input_adapter is not None
             else None
@@ -1195,6 +1204,7 @@ class YOLOv11(nn.Module):
             ZeroInitReliabilityFiLM(
                 prior_ch=self.input_adapter.prior_ch,
                 feat_ch=self.backbone.out_channels[0],
+                init_std=film_init_std,
             )
             if self.input_adapter is not None
             else None
