@@ -491,6 +491,7 @@ def build_model(num_classes: int):
         modular=opt.modular,
         end2end=opt.end2end,
         use_input_adapter=opt.use_input_adapter,
+        adapter_init_std=opt.adapter_init_std,
     )
 
     if opt.gpu_mode:
@@ -728,7 +729,7 @@ if __name__ == "__main__":
         )
         f.write(
             f"input_adapter: {type(getattr(de_parallel(model), 'input_adapter', None)).__name__} "
-            f"(enabled={opt.use_input_adapter}, lr_mult={opt.adapter_lr_mult}, "
+            f"(enabled={opt.use_input_adapter}, init_std={opt.adapter_init_std}, lr_mult={opt.adapter_lr_mult}, "
             f"reg_w={opt.adapter_reg_weight}, edge_w={opt.adapter_edge_weight}, "
             f"bn_w={opt.bn_align_weight}, bn_margin={opt.bn_align_margin})\n"
         )

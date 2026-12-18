@@ -780,6 +780,7 @@ class DetectionModel(BaseModel):
         ch: int = 3,
         nc: Optional[int] = None,
         use_input_adapter: bool = True,
+        adapter_init_std: float = 0.02,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -822,7 +823,7 @@ class DetectionModel(BaseModel):
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
         self.input_adapter = (
-            Spatial3DLUTInputAdapter(in_channels=ch)
+            Spatial3DLUTInputAdapter(in_channels=ch, init_std=adapter_init_std)
             if (use_input_adapter and ch == 3)
             else None
         )
@@ -1124,6 +1125,7 @@ class YOLOv11(nn.Module):
         end2end: bool = False,
         inplace: bool = True,
         use_input_adapter: bool = True,
+        adapter_init_std: float = 0.02,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1140,7 +1142,7 @@ class YOLOv11(nn.Module):
         self.inplace = inplace
 
         self.input_adapter = (
-            Spatial3DLUTInputAdapter(in_channels=in_channels)
+            Spatial3DLUTInputAdapter(in_channels=in_channels, init_std=adapter_init_std)
             if (use_input_adapter and in_channels == 3)
             else None
         )

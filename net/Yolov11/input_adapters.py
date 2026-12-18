@@ -14,6 +14,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _init_small_head(layer: nn.Conv2d, init_std: float) -> None:
+    """Initialize a residual/adapter prediction head with small non-zero Gaussian weights & bias."""
+    std = max(float(init_std), 1e-6)
+    nn.init.normal_(layer.weight, mean=0.0, std=std)
+    if layer.bias is not None:
+        nn.init.normal_(layer.bias, mean=0.0, std=std * 0.1)
+
+
 def _rgb_to_ycbcr(x: torch.Tensor) -> torch.Tensor:
     """Convert RGB in [0, 1] (B, 3, H, W) to BT.601 YCbCr with centered Cb/Cr in [-0.5, 0.5]."""
     r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
@@ -328,6 +336,7 @@ class Spatial3DLUTInputAdapter(nn.Module):
         num_tone_steps: int = 2,
         max_beta: float = 0.6,
         max_lut_delta: float = 0.5,
+        init_std: float = 0.02,
     ):
         super().__init__()
         self.is_new_module = True
@@ -340,6 +349,7 @@ class Spatial3DLUTInputAdapter(nn.Module):
         self.num_tone_steps = int(num_tone_steps)
         self.max_beta = float(max_beta)
         self.max_lut_delta = float(max_lut_delta)
+        self.init_std = max(float(init_std), 1e-6)
 
         self.chroma_logit = nn.Parameter(torch.tensor(-4.0, dtype=torch.float32))
         self.encoder = _LocalPyramidEncoder(
@@ -360,8 +370,7 @@ class Spatial3DLUTInputAdapter(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(self.base_ch, 3 * self.num_tone_steps, kernel_size=1, bias=True),
         )
-        nn.init.normal_(self.tone_head[3].weight, mean=0.0, std=1e-3)
-        nn.init.zeros_(self.tone_head[3].bias)
+        _init_small_head(self.tone_head[3], self.init_std)
 
         self.weight_head = nn.Sequential(
             nn.Conv2d(
@@ -389,8 +398,7 @@ class Spatial3DLUTInputAdapter(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(self.base_ch, self.num_basis, kernel_size=1, bias=True),
         )
-        nn.init.normal_(self.weight_head[6].weight, mean=0.0, std=1e-3)
-        nn.init.zeros_(self.weight_head[6].bias)
+        _init_small_head(self.weight_head[6], self.init_std)
 
         coords_1d = torch.linspace(0.0, 1.0, self.lut_dim, dtype=torch.float32)
         b_grid, g_grid, r_grid = torch.meshgrid(
@@ -400,7 +408,7 @@ class Spatial3DLUTInputAdapter(nn.Module):
         self.register_buffer("identity_lut", identity_lut, persistent=False)
         self.basis_deltas = nn.Parameter(
             torch.randn(self.num_basis, 3, self.lut_dim, self.lut_dim, self.lut_dim)
-            * 1e-3
+            * self.init_std
         )
 
         self.register_buffer(
