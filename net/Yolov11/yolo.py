@@ -879,13 +879,14 @@ class DetectionModel(BaseModel):
                     out = out["one2many"]
                 return out["feats"]
 
-            self.model.eval()
+            self.eval()
             m.training = True
-            m.stride = torch.tensor(
-                [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
-            )
+            with torch.no_grad():
+                m.stride = torch.tensor(
+                    [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
+                )
             self.stride = m.stride
-            self.model.train()
+            self.train()
             m.bias_init()
         else:
             self.stride = torch.tensor([32.0])

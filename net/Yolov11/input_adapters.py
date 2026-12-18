@@ -444,7 +444,11 @@ class BilateralGridInputAdapter(nn.Module):
         with torch.amp.autocast("cuda", enabled=False):
             b, _, h, w = x.shape
             x_fp32 = x.float().clamp(0.0, 1.0)
-            valid_mask = _detect_valid_mask(x_fp32) if self.training else None
+            valid_mask = (
+                _detect_valid_mask(x_fp32)
+                if (self.training and torch.is_grad_enabled())
+                else None
+            )
             self.last_valid_mask = valid_mask
 
             x_base, x_detail = _edge_preserving_base_detail_split(
@@ -519,7 +523,7 @@ class BilateralGridInputAdapter(nn.Module):
             )
             side_prior = self.prior_proj(torch.cat([feat, cues_low], dim=1))
 
-            if self.training:
+            if self.training and torch.is_grad_enabled():
                 mask_low = F.adaptive_avg_pool2d(valid_mask, (hg, wg)) > 0.5
                 mask_low_f = mask_low.float()
                 tv_grid_spatial = _masked_spatial_tv(raw_grid, mask_low_f)

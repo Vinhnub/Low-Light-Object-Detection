@@ -353,6 +353,10 @@ def train(epoch, backbone_frozen: bool = False):
             except Exception as e:
                 print(f"[Warn] Could not save training preview image: {e}")
 
+    if bn_align_tracker is not None:
+        bn_align_tracker.active = False
+        bn_align_tracker.pop_loss()
+
     lbox_mean, lobj_mean, lcls_mean = (
         (loss_items_acc / pic_cnt).detach().cpu().tolist() if pic_cnt > 0 else [0.0, 0.0, 0.0]
     )
