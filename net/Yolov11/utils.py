@@ -44,7 +44,16 @@ class ModelEMA:
         tau: float = 2000.0,
         updates: int = 0,
     ):
-        self.ema = copy.deepcopy(de_parallel(model)).eval()  # FP32 EMA
+        raw_model = de_parallel(model)
+        adapter = getattr(raw_model, "input_adapter", None)
+        if adapter is not None:
+            if hasattr(adapter, "pop_reg_loss"):
+                adapter.pop_reg_loss()
+            if hasattr(adapter, "pop_edge_loss"):
+                adapter.pop_edge_loss()
+            if hasattr(adapter, "last_valid_mask"):
+                adapter.last_valid_mask = None
+        self.ema = copy.deepcopy(raw_model).eval()  # FP32 EMA
         self.updates = updates
         self.decay = lambda x: decay * (1.0 - math.exp(-x / tau))
         for p in self.ema.parameters():
@@ -774,7 +783,7 @@ class PerImageMarginBNTracker:
 
     def _make_hook(self):
         def _hook(mod: nn.modules.batchnorm._BatchNorm, inputs: Tuple[torch.Tensor, ...]):
-            if not self.active or mod.training or not inputs:
+            if not self.active or mod.training or not torch.is_grad_enabled() or not inputs:
                 return
             z = inputs[0].float()
             valid_mask = getattr(self._input_adapter, "last_valid_mask", None)

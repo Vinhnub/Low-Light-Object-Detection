@@ -455,7 +455,11 @@ class Spatial3DLUTInputAdapter(nn.Module):
         with torch.amp.autocast("cuda", enabled=False):
             b, _, h, w = x.shape
             x_fp32 = x.float().clamp(0.0, 1.0)
-            valid_mask = _detect_valid_mask(x_fp32) if self.training else None
+            valid_mask = (
+                _detect_valid_mask(x_fp32)
+                if (self.training and torch.is_grad_enabled())
+                else None
+            )
             self.last_valid_mask = valid_mask
 
             x_smooth = _dark_chroma_smooth(x_fp32, self.chroma_logit)
@@ -501,7 +505,7 @@ class Spatial3DLUTInputAdapter(nn.Module):
             delta_rgb = (w_lut.unsqueeze(2) * sampled).sum(dim=1)
             x_out = (x_tone + self.max_lut_delta * torch.tanh(delta_rgb)).clamp(0.0, 1.0)
 
-            if self.training:
+            if self.training and torch.is_grad_enabled():
                 mask_tone = (
                     F.adaptive_avg_pool2d(valid_mask, tone_raw_low.shape[-2:]) > 0.5
                 ).float()
