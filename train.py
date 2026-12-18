@@ -469,9 +469,7 @@ def build_model(num_classes: int):
     print(
         f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
         f"p2n3_illum={opt.use_p2n3_illum}, p2n3_edge={opt.use_p2n3_edge}, "
-        f"p2n3_boundary={opt.use_p2n3_boundary}, p2n3_pan_fusion={opt.use_p2n3_pan_fusion}, "
-        f"p2n3_bi_physics={opt.use_p2n3_bi_physics}, p2n3_scene_se={opt.use_p2n3_scene_se}, "
-        f"p2n3_ms_wavelet={opt.use_p2n3_ms_wavelet}, p2n3_p3n4_igscga={opt.use_p2n3_p3n4_igscga}, "
+        f"p2n3_pan_fusion={opt.use_p2n3_pan_fusion}, "
         f"p2n3_phys_c2psa={opt.use_p2n3_phys_c2psa}, "
         f"p2n3_alpha={opt.p2n3_alpha_init})"
     )
@@ -488,12 +486,7 @@ def build_model(num_classes: int):
         isp_max_ccm_delta=opt.isp_max_ccm_delta,
         use_p2n3_illum=opt.use_p2n3_illum,
         use_p2n3_edge=opt.use_p2n3_edge,
-        use_p2n3_boundary=opt.use_p2n3_boundary,
         use_p2n3_pan_fusion=opt.use_p2n3_pan_fusion,
-        use_p2n3_bi_physics=opt.use_p2n3_bi_physics,
-        use_p2n3_scene_se=opt.use_p2n3_scene_se,
-        use_p2n3_ms_wavelet=opt.use_p2n3_ms_wavelet,
-        use_p2n3_p3n4_igscga=opt.use_p2n3_p3n4_igscga,
         use_p2n3_phys_c2psa=opt.use_p2n3_phys_c2psa,
         p2n3_alpha_init=opt.p2n3_alpha_init,
     )
@@ -874,10 +867,7 @@ if __name__ == "__main__":
         )
         f.write(
             f"p2n3_physics: illum={opt.use_p2n3_illum} | edge={opt.use_p2n3_edge} | "
-            f"boundary={opt.use_p2n3_boundary} | pan_fusion={opt.use_p2n3_pan_fusion} | "
-            f"bi_physics={opt.use_p2n3_bi_physics} | scene_se={opt.use_p2n3_scene_se} | "
-            f"ms_wavelet={opt.use_p2n3_ms_wavelet} | p3n4_igscga={opt.use_p2n3_p3n4_igscga} | "
-            f"phys_c2psa={opt.use_p2n3_phys_c2psa} | "
+            f"pan_fusion={opt.use_p2n3_pan_fusion} | phys_c2psa={opt.use_p2n3_phys_c2psa} | "
             f"alpha_init={opt.p2n3_alpha_init}\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")

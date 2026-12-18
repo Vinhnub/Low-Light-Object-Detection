@@ -109,9 +109,21 @@ def build_eval_model(
     num_classes = num_classes or 12
 
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
+    _valid_p2n3_keys = {
+        "use_input_isp",
+        "isp_num_curves",
+        "isp_max_ccm_delta",
+        "use_p2n3_illum",
+        "use_p2n3_edge",
+        "use_p2n3_pan_fusion",
+        "use_p2n3_phys_c2psa",
+        "p2n3_alpha_init",
+    }
     extra_kwargs = {}
     if isinstance(ckpt_meta, dict) and isinstance(ckpt_meta.get("p2n3_cfg"), dict):
-        extra_kwargs.update(ckpt_meta["p2n3_cfg"])
+        extra_kwargs.update(
+            {k: v for k, v in ckpt_meta["p2n3_cfg"].items() if k in _valid_p2n3_keys}
+        )
     model = build_yolo_model(
         model_name=model_name,
         num_classes=num_classes,

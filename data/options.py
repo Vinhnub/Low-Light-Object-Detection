@@ -254,62 +254,32 @@ def option():
     parser.add_argument(
         "--use_p2n3_illum",
         type=_str2bool,
-        default=False,
-        help="Stage 1: Enable Retinex Illumination Prior (L_raw, D_raw, L_isp, R_isp) inside LateralP2N3IGSCGA (default: False)",
+        default=True,
+        help="Stage 1: Enable Retinex Illumination Prior (L_raw, D_raw, L_isp, R_isp) inside LateralP2N3IGSCGA (default: True)",
     )
     parser.add_argument(
         "--use_p2n3_edge",
         type=_str2bool,
-        default=False,
-        help="Stage 2: Enable Darkness-Adaptive 2D Haar Edge Prior inside LateralP2N3IGSCGA (default: False)",
-    )
-    parser.add_argument(
-        "--use_p2n3_boundary",
-        type=_str2bool,
-        default=False,
-        help="Stage 3: Enable Multi-Scale Axial Boundary Box Adapter for Detect.cv2 (Box Head only, default: False)",
+        default=True,
+        help="Stage 2: Enable Darkness-Adaptive 2D Haar Edge Prior inside LateralP2N3IGSCGA (default: True)",
     )
     parser.add_argument(
         "--use_p2n3_pan_fusion",
         type=_str2bool,
-        default=False,
-        help="Stage 3B (Huong A): Enable lightweight BN-free Physics-Guided Fusion (Illum+Edge) on PAN Neck N4 (40x40) & N5 (20x20) (default: False)",
-    )
-    parser.add_argument(
-        "--use_p2n3_bi_physics",
-        type=_str2bool,
-        default=False,
-        help="Stage 4: Bi-Directional FPN(F_P4)+PAN(N4/N5) Physics Fusion + Axial Edge in L17 + Global Scene-Darkness Channel Modulation across N3/N4/N5 (default: False)",
-    )
-    parser.add_argument(
-        "--use_p2n3_scene_se",
-        type=_str2bool,
-        default=False,
-        help="Stage 4B: Clean Stage 3B (PAN N4/N5, no L13 F_P4) + Axial Edge in L17 + Global Scene-Darkness Channel Modulation across N3/N4/N5 (default: False)",
-    )
-    parser.add_argument(
-        "--use_p2n3_ms_wavelet",
-        type=_str2bool,
-        default=False,
-        help="Stage 5: Multi-Scale Retinex (3-scale + backlight contrast) + 3-Level Darkness-Adaptive Haar Wavelet Pyramid (L1->N3, L2->N4, L3->N5) + Lossless P3->N4 & P4->N5 Detail Fusion (default: False)",
-    )
-    parser.add_argument(
-        "--use_p2n3_p3n4_igscga",
-        type=_str2bool,
-        default=False,
-        help="Stage 6: Physics-Guided Cross-Scale Lateral P3->N4 IGSCGA Cross-Attention at N4 (40x40) + Stage 3B Physics Fusion at N5 (20x20) (default: False)",
+        default=True,
+        help="Stage 3B: Enable lightweight BN-free Physics-Guided Fusion (Illum+Edge) on PAN Neck N4 (40x40) & N5 (20x20) (default: True)",
     )
     parser.add_argument(
         "--use_p2n3_phys_c2psa",
         type=_str2bool,
-        default=False,
-        help="Stage 7: Glare-Aware Illumination-Biased C2PSA Adapter at P5 (L10, 20x20) — injects glare/darkness key reliability + low-rank Q-K illumination affinity bias into YOLOv11 global self-attention (default: False)",
+        default=True,
+        help="Stage 7: Glare-Aware Illumination-Biased C2PSA Adapter at P5 (L10, 20x20) — injects glare/darkness key reliability + low-rank Q-K illumination affinity bias into YOLOv11 global self-attention (default: True)",
     )
     parser.add_argument(
         "--p2n3_alpha_init",
         type=float,
         default=0.1,
-        help="Initial learnable residual scale alpha for P2->N3 Illumination/Edge/Boundary prior injectors (default: 0.1)",
+        help="Initial learnable residual scale alpha for physics prior injectors (default: 0.1)",
     )
 
     # 3. Dataset paths & Selection
