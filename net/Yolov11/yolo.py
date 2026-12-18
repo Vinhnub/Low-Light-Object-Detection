@@ -54,6 +54,7 @@ from .common import (
     PSABlock,
     SCDown,
 )
+from .input_adapters import BilateralGridInputAdapter, ZeroInitReliabilityFiLM
 from .utils import (
     dist2bbox,
     fuse_conv_and_bn,
@@ -715,7 +716,12 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        side_prior = None
+        if hasattr(self, "input_adapter") and self.input_adapter is not None:
+            x, side_prior = self.input_adapter.forward_with_prior(x)
         y = []
+        p2_film = getattr(self, "p2_film", None)
+        p3_film = getattr(self, "p3_film", None)
         for m in self.model:
             if m.f != -1:
                 x = (
@@ -724,6 +730,11 @@ class BaseModel(nn.Module):
                     else [x if j == -1 else y[j] for j in m.f]
                 )
             x = m(x)
+            if side_prior is not None:
+                if m.i == 2 and p2_film is not None:
+                    x = p2_film(x, side_prior)
+                elif m.i == 4 and p3_film is not None:
+                    x = p3_film(x, side_prior)
             y.append(x if m.i in self.save else None)
         return x
 
@@ -776,6 +787,7 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_input_adapter: bool = True,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -817,6 +829,33 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.input_adapter = (
+            BilateralGridInputAdapter(in_channels=ch)
+            if (use_input_adapter and ch == 3)
+            else None
+        )
+        self.p2_film = None
+        self.p3_film = None
+        if self.input_adapter is not None and len(self.model) > 4:
+            self.model.eval()
+            with torch.no_grad():
+                z = torch.zeros(1, ch, 64, 64)
+                p2_ch, p3_ch = None, None
+                for idx in range(5):
+                    z = self.model[idx](z)
+                    if idx == 2:
+                        p2_ch = int(z.shape[1])
+                    elif idx == 4:
+                        p3_ch = int(z.shape[1])
+            self.model.train()
+            if p2_ch is not None:
+                self.p2_film = ZeroInitReliabilityFiLM(
+                    prior_ch=self.input_adapter.prior_ch, feat_ch=p2_ch
+                )
+            if p3_ch is not None:
+                self.p3_film = ZeroInitReliabilityFiLM(
+                    prior_ch=self.input_adapter.prior_ch, feat_ch=p3_ch
+                )
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
@@ -974,6 +1013,9 @@ class ClassificationModel(BaseModel):
         c.i, c.f, c.type = m.i, m.f, "Classify"
         model.model[-1] = c
         self.model = model.model
+        self.input_adapter = getattr(model, "input_adapter", None)
+        self.p2_film = getattr(model, "p2_film", None)
+        self.p3_film = getattr(model, "p3_film", None)
         self.stride = model.stride
         self.save = []
         self.nc = nc
@@ -1113,6 +1155,7 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_input_adapter: bool = True,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1128,12 +1171,33 @@ class YOLOv11(nn.Module):
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
 
+        self.input_adapter = (
+            BilateralGridInputAdapter(in_channels=in_channels)
+            if (use_input_adapter and in_channels == 3)
+            else None
+        )
         self.backbone = YOLOv11Backbone(
             in_channels=in_channels,
             depth_multiple=depth_multiple,
             width_multiple=width_multiple,
             max_channels=max_channels,
             c3k_override=c3k_override,
+        )
+        self.p2_film = (
+            ZeroInitReliabilityFiLM(
+                prior_ch=self.input_adapter.prior_ch,
+                feat_ch=self.backbone.stage1[-1].cv2.conv.out_channels,
+            )
+            if self.input_adapter is not None
+            else None
+        )
+        self.p3_film = (
+            ZeroInitReliabilityFiLM(
+                prior_ch=self.input_adapter.prior_ch,
+                feat_ch=self.backbone.out_channels[0],
+            )
+            if self.input_adapter is not None
+            else None
         )
         self.neck = YOLOv11Neck(
             in_channels=self.backbone.out_channels,
@@ -1174,12 +1238,37 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
-        backbone_feats = self.backbone(x)
+        if self.input_adapter is not None:
+            x, side_prior = self.input_adapter.forward_with_prior(x)
+            p1 = self.backbone.stem(x)
+            p2 = self.backbone.stage1(p1)
+            if self.p2_film is not None:
+                p2 = self.p2_film(p2, side_prior)
+            p3 = self.backbone.stage2(p2)
+            if self.p3_film is not None:
+                p3 = self.p3_film(p3, side_prior)
+            p4 = self.backbone.stage3(p3)
+            p5 = self.backbone.stage4(p4)
+            backbone_feats = (p3, p4, p5)
+        else:
+            backbone_feats = self.backbone(x)
         neck_feats = self.neck(backbone_feats)
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
+        if self.input_adapter is not None:
+            x, side_prior = self.input_adapter.forward_with_prior(x)
+            p1 = self.backbone.stem(x)
+            p2 = self.backbone.stage1(p1)
+            if self.p2_film is not None:
+                p2 = self.p2_film(p2, side_prior)
+            p3 = self.backbone.stage2(p2)
+            if self.p3_film is not None:
+                p3 = self.p3_film(p3, side_prior)
+            p4 = self.backbone.stage3(p3)
+            p5 = self.backbone.stage4(p4)
+        else:
+            p3, p4, p5 = self.backbone(x)
         neck_feats = self.neck((p3, p4, p5))
         return self.head(neck_feats)
 

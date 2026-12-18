@@ -32,6 +32,7 @@ from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
     ModelEMA,
+    PerImageMarginBNTracker,
     build_yolo_model,
     de_parallel,
     get_model_family,
@@ -128,6 +129,17 @@ def save_training_visual_sample(img_tensor, targets_tensor, preds_raw, class_nam
     was_training = vis_model.training
     vis_model.eval()
     with torch.no_grad():
+        if getattr(vis_model, "input_adapter", None) is not None:
+            adapted_t = vis_model.input_adapter(img_tensor[0:1])
+            adapted_np = (
+                (adapted_t[0].detach().cpu().numpy().transpose(1, 2, 0) * 255.0)
+                .clip(0, 255)
+                .astype(np.uint8)
+            )
+            cv2.imwrite(
+                os.path.join(save_dir, "adapted.png"),
+                cv2.cvtColor(adapted_np, cv2.COLOR_RGB2BGR),
+            )
         pred_out, _ = vis_model(img_tensor[0:1])
         dets = non_max_suppression(
             pred_out,
@@ -210,6 +222,15 @@ def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
 def train(epoch, backbone_frozen: bool = False):
     model.train()
     keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
+    raw_net = de_parallel(model)
+    adapter = getattr(raw_net, "input_adapter", None)
+    if bn_align_tracker is not None:
+        bn_align_tracker.active = bool(
+            adapter is not None
+            and opt.bn_align_weight > 0
+            and (backbone_frozen or opt.freeze_backbone_bn)
+            and bn_align_tracker.num_hooks > 0
+        )
     # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
@@ -247,6 +268,17 @@ def train(epoch, backbone_frozen: bool = False):
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
                 loss, loss_items = criterion(preds, targets)
+                if adapter is not None:
+                    reg_loss = adapter.pop_reg_loss()
+                    if reg_loss is not None and opt.adapter_reg_weight > 0:
+                        loss = loss + opt.adapter_reg_weight * reg_loss
+                    edge_loss = adapter.pop_edge_loss()
+                    if edge_loss is not None and opt.adapter_edge_weight > 0:
+                        loss = loss + opt.adapter_edge_weight * edge_loss
+                if bn_align_tracker is not None:
+                    bn_loss = bn_align_tracker.pop_loss()
+                    if bn_loss is not None and opt.bn_align_weight > 0:
+                        loss = loss + opt.bn_align_weight * bn_loss
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
@@ -256,6 +288,17 @@ def train(epoch, backbone_frozen: bool = False):
         else:
             preds = model(imgs)
             loss, loss_items = criterion(preds, targets)
+            if adapter is not None:
+                reg_loss = adapter.pop_reg_loss()
+                if reg_loss is not None and opt.adapter_reg_weight > 0:
+                    loss = loss + opt.adapter_reg_weight * reg_loss
+                edge_loss = adapter.pop_edge_loss()
+                if edge_loss is not None and opt.adapter_edge_weight > 0:
+                    loss = loss + opt.adapter_edge_weight * edge_loss
+            if bn_align_tracker is not None:
+                bn_loss = bn_align_tracker.pop_loss()
+                if bn_loss is not None and opt.bn_align_weight > 0:
+                    loss = loss + opt.bn_align_weight * bn_loss
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
@@ -447,6 +490,7 @@ def build_model(num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_input_adapter=opt.use_input_adapter,
     )
 
     if opt.gpu_mode:
@@ -489,6 +533,7 @@ def make_scheduler(lr=None):
         momentum=opt.momentum,
         decay=opt.weight_decay,
         verbose=True,
+        adapter_lr_mult=opt.adapter_lr_mult,
     )
 
     if opt.cos_restart_cyclic:
@@ -603,6 +648,20 @@ if __name__ == "__main__":
     criterion = init_loss()
     scaler = torch.amp.GradScaler("cuda", enabled=(opt.amp and opt.gpu_mode))
     ema = ModelEMA(model) if opt.ema else None
+    bn_align_tracker = (
+        PerImageMarginBNTracker(
+            model,
+            num_layers=opt.bn_align_layers,
+            margin=opt.bn_align_margin,
+        )
+        if getattr(de_parallel(model), "input_adapter", None) is not None
+        else None
+    )
+    if bn_align_tracker is not None and bn_align_tracker.num_hooks > 0:
+        print(
+            f"===> [InputAdapter] PerImageMarginBNTracker active hooks={bn_align_tracker.num_hooks} "
+            f"(layers={opt.bn_align_layers}, margin={opt.bn_align_margin}, weight={opt.bn_align_weight})"
+        )
     if (
         ema is not None
         and checkpoint_data is not None
@@ -666,6 +725,12 @@ if __name__ == "__main__":
         f.write(
             f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
             f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs})\n"
+        )
+        f.write(
+            f"input_adapter: {type(getattr(de_parallel(model), 'input_adapter', None)).__name__} "
+            f"(enabled={opt.use_input_adapter}, lr_mult={opt.adapter_lr_mult}, "
+            f"reg_w={opt.adapter_reg_weight}, edge_w={opt.adapter_edge_weight}, "
+            f"bn_w={opt.bn_align_weight}, bn_margin={opt.bn_align_margin})\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(

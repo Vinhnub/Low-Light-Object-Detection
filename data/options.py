@@ -47,6 +47,48 @@ def option():
         help="Override end2end NMS-free inference mode (default: auto from model family)",
     )
     parser.add_argument(
+        "--use_input_adapter",
+        type=_str2bool,
+        default=True,
+        help="Enable Input-to-COCO Distribution Adapter before YOLOv11 backbone (default: True)",
+    )
+    parser.add_argument(
+        "--adapter_lr_mult",
+        type=float,
+        default=1.0,
+        help="Learning rate multiplier for input adapter parameters (default: 1.0)",
+    )
+    parser.add_argument(
+        "--adapter_reg_weight",
+        type=float,
+        default=0.02,
+        help="Smoothness / monotonicity regularization loss weight for input adapter (default: 0.02)",
+    )
+    parser.add_argument(
+        "--adapter_edge_weight",
+        type=float,
+        default=0.05,
+        help="Structure-tensor edge/denoise preservation loss weight for input adapter (default: 0.05)",
+    )
+    parser.add_argument(
+        "--bn_align_weight",
+        type=float,
+        default=0.05,
+        help="Per-image margin frozen-BN alignment loss weight for early COCO backbone layers (default: 0.05)",
+    )
+    parser.add_argument(
+        "--bn_align_margin",
+        type=float,
+        default=0.25,
+        help="Dead-zone margin (in units of COCO running_std) for per-image BN alignment (default: 0.25)",
+    )
+    parser.add_argument(
+        "--bn_align_layers",
+        type=int,
+        default=3,
+        help="Number of early backbone layers to align against frozen COCO BN statistics (default: 3)",
+    )
+    parser.add_argument(
         "--pretrained",
         type=str,
         default="auto",

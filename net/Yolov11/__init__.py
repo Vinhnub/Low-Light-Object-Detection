@@ -49,9 +49,11 @@ from .common import (
     TransformerLayer,
     autopad,
 )
+from .input_adapters import BilateralGridInputAdapter, ZeroInitReliabilityFiLM
 from .utils import (
     PRETRAINED_URLS,
     ModelEMA,
+    PerImageMarginBNTracker,
     bbox2dist,
     box_iou,
     clip_boxes,
@@ -176,6 +178,9 @@ __all__ = [
     "is_parallel",
     "de_parallel",
     "ModelEMA",
+    "PerImageMarginBNTracker",
+    "BilateralGridInputAdapter",
+    "ZeroInitReliabilityFiLM",
     "smart_optimizer",
     "load_yolov11_checkpoint",
     "make_divisible",
