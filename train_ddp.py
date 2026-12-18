@@ -814,6 +814,10 @@ if __name__ == "__main__":
             f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
             f.write(f"cls_weight: {opt.cls_weight}\n")
             f.write(
+                f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "
+                f"neg_blur_tau: {opt.neg_blur_tau} (alpha={opt.neg_blur_alpha}, warmup={opt.blur_warmup_epochs})\n"
+            )
+            f.write(
                 f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
                 f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs})\n"
             )

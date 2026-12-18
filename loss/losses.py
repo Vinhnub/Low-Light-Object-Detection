@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 from loss.loss_utils import (
     BCEBlurWithLogitsLoss,
+    BlurredAsymmetricBCELoss,
     FocalLoss,
     QFocalLoss,
     bbox_iou,
@@ -27,21 +28,32 @@ from net.Yolov11.utils import bbox2dist, dist2bbox, make_anchors, xywh2xyxy
 
 # Default YOLOv5 hyperparameters (hyp.scratch-low.yaml)
 DEFAULT_HYP: Dict[str, float] = {
-    "box": 0.05,            # box loss gain
-    "cls": 0.5,             # cls loss gain
-    "cls_pw": 1.0,          # cls BCELoss positive_weight
-    "obj": 1.0,             # obj loss gain (scale with pixels)
-    "obj_pw": 1.0,          # obj BCELoss positive_weight
-    "anchor_t": 4.0,        # anchor-multiple threshold
-    "fl_gamma": 0.0,        # focal loss gamma
-    "label_smoothing": 0.0, # label smoothing epsilon
+    "box": 0.05,                # box loss gain
+    "cls": 0.5,                 # cls loss gain
+    "cls_pw": 1.0,              # cls BCELoss positive_weight
+    "obj": 1.0,                 # obj loss gain (scale with pixels)
+    "obj_pw": 1.0,              # obj BCELoss positive_weight
+    "anchor_t": 4.0,            # anchor-multiple threshold
+    "fl_gamma": 0.0,            # focal loss gamma
+    "label_smoothing": 0.0,     # label smoothing epsilon
+    "neg_margin": 0.0,          # Asymmetric probability margin shift on background
+    "neg_gamma": 0.0,           # Asymmetric negative focusing exponent
+    "neg_blur_tau": 1.0,        # High-confidence negative blur threshold (>=1.0 disables)
+    "neg_blur_alpha": 0.10,     # High-confidence negative blur decay temperature
+    "blur_warmup_epochs": 15.0, # Warmup epochs before activating high-conf negative blur
 }
 
-# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml)
+# Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + asymmetric/blur cls extensions)
 DEFAULT_V11_HYP: Dict[str, float] = {
-    "box": 7.5,             # box loss gain
-    "cls": 0.5,             # cls loss gain
-    "dfl": 1.5,             # dfl / l1 box regression loss gain
+    "box": 7.5,                 # box loss gain
+    "cls": 0.5,                 # cls loss gain
+    "dfl": 1.5,                 # dfl / l1 box regression loss gain
+    "label_smoothing": 0.0,     # foreground label smoothing epsilon
+    "neg_margin": 0.0,          # Asymmetric probability margin shift on background
+    "neg_gamma": 0.0,           # Asymmetric negative focusing exponent
+    "neg_blur_tau": 1.0,        # High-confidence negative blur threshold (>=1.0 disables)
+    "neg_blur_alpha": 0.10,     # High-confidence negative blur decay temperature
+    "blur_warmup_epochs": 15.0, # Warmup epochs before activating high-conf negative blur
 }
 
 
@@ -63,12 +75,20 @@ def _get_detect_head(model: nn.Module) -> nn.Module:
 
 
 def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[str, float]:
-    """Extract YOLOv11/YOLOv26 loss gains from dict or argparse Namespace."""
+    """Extract YOLOv11/YOLOv26 loss gains and asymmetric/blur cls parameters from dict or Namespace."""
     h = dict(DEFAULT_V11_HYP)
     if hyp is None:
         return h
+    extra_keys = (
+        "label_smoothing",
+        "neg_margin",
+        "neg_gamma",
+        "neg_blur_tau",
+        "neg_blur_alpha",
+        "blur_warmup_epochs",
+    )
     if isinstance(hyp, dict):
-        for k in ("box", "cls", "dfl"):
+        for k in ("box", "cls", "dfl", *extra_keys):
             if hyp.get(k) is not None:
                 h[k] = float(hyp[k])
         return h
@@ -84,6 +104,9 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         h["dfl"] = float(hyp.dfl_weight)
     elif getattr(hyp, "dfl", None) is not None:
         h["dfl"] = float(hyp.dfl)
+    for k in extra_keys:
+        if getattr(hyp, k, None) is not None:
+            h[k] = float(getattr(hyp, k))
     return h
 
 
@@ -204,6 +227,15 @@ class YOLOv5DetectionLoss(nn.Module):
                     h["fl_gamma"] = float(hyp.fl_gamma)
                 if getattr(hyp, "label_smoothing", None) is not None:
                     h["label_smoothing"] = float(hyp.label_smoothing)
+                for k in (
+                    "neg_margin",
+                    "neg_gamma",
+                    "neg_blur_tau",
+                    "neg_blur_alpha",
+                    "blur_warmup_epochs",
+                ):
+                    if getattr(hyp, k, None) is not None:
+                        h[k] = float(getattr(hyp, k))
                 if getattr(hyp, "iou_type", None) is not None:
                     iou_type = str(hyp.iou_type)
 
@@ -216,14 +248,39 @@ class YOLOv5DetectionLoss(nn.Module):
         self.hyp = h
         self.iou_type = iou_type.lower()
 
-        BCEcls = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["cls_pw"]], device=device))
-        BCEobj = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["obj_pw"]], device=device))
+        use_asym_blur_bce = (
+            h.get("neg_margin", 0.0) > 0.0
+            or h.get("neg_gamma", 0.0) > 0.0
+            or h.get("neg_blur_tau", 1.0) < 1.0
+        )
 
         self.cp, self.cn = smooth_BCE(eps=h.get("label_smoothing", 0.0))
 
         g = h["fl_gamma"]
         if g > 0:
-            BCEcls, BCEobj = FocalLoss(BCEcls, g), FocalLoss(BCEobj, g)
+            BCEcls = FocalLoss(
+                nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["cls_pw"]], device=device)), g
+            )
+            BCEobj = FocalLoss(
+                nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["obj_pw"]], device=device)), g
+            )
+        elif use_asym_blur_bce:
+            BCEcls = BlurredAsymmetricBCELoss(
+                pos_weight=h["cls_pw"],
+                reduction="mean",
+            ).to(device)
+            BCEobj = BlurredAsymmetricBCELoss(
+                pos_weight=h["obj_pw"],
+                neg_margin=h["neg_margin"],
+                neg_gamma=h["neg_gamma"],
+                neg_blur_tau=h["neg_blur_tau"],
+                neg_blur_alpha=h["neg_blur_alpha"],
+                blur_warmup_epochs=int(h["blur_warmup_epochs"]),
+                reduction="mean",
+            ).to(device)
+        else:
+            BCEcls = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["cls_pw"]], device=device))
+            BCEobj = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["obj_pw"]], device=device))
 
         self.balance = {3: [4.0, 1.0, 0.4]}.get(m.nl, [4.0, 1.0, 0.25, 0.06, 0.02])
         self.ssi = list(m.stride).index(16) if autobalance else 0
@@ -237,6 +294,21 @@ class YOLOv5DetectionLoss(nn.Module):
         self.nl = m.nl
         self.anchors = m.anchors
         self.device = device
+        self.updates = 0
+
+    def update(self) -> None:
+        """Advance epoch counter for warmup-gated negative blur."""
+        self.updates += 1
+        for m_bce in (self.BCEcls, self.BCEobj):
+            if hasattr(m_bce, "update"):
+                m_bce.update()
+
+    def sync_updates(self, completed_epochs: int) -> None:
+        """Synchronize epoch counter when resuming training."""
+        self.updates = max(int(completed_epochs), 0)
+        for m_bce in (self.BCEcls, self.BCEobj):
+            if hasattr(m_bce, "sync_updates"):
+                m_bce.sync_updates(completed_epochs)
 
     def __call__(
         self,
@@ -286,7 +358,11 @@ class YOLOv5DetectionLoss(nn.Module):
                 if self.nc > 1:
                     t = torch.full_like(pcls, self.cn, device=device)
                     t[range(n), tcls[i]] = self.cp
-                    lcls += self.BCEcls(pcls, t)
+                    if isinstance(self.BCEcls, BlurredAsymmetricBCELoss):
+                        fg_all = torch.ones(n, dtype=torch.bool, device=device)
+                        lcls += self.BCEcls(pcls, t, fg_mask=fg_all)
+                    else:
+                        lcls += self.BCEcls(pcls, t)
 
             obji = self.BCEobj(pi[..., 4], tobj)
             lobj += obji * self.balance[i]
@@ -695,7 +771,16 @@ class YOLOv11DetectionLoss(nn.Module):
         m = _get_detect_head(model)
 
         self.hyp = _resolve_v11_hyp(hyp)
-        self.bce = nn.BCEWithLogitsLoss(reduction="none")
+        self.label_smoothing = float(self.hyp.get("label_smoothing", 0.0))
+        self.cp, self.cn = smooth_BCE(eps=self.label_smoothing)
+        self.bce = BlurredAsymmetricBCELoss(
+            neg_margin=self.hyp.get("neg_margin", 0.0),
+            neg_gamma=self.hyp.get("neg_gamma", 0.0),
+            neg_blur_tau=self.hyp.get("neg_blur_tau", 1.0),
+            neg_blur_alpha=self.hyp.get("neg_blur_alpha", 0.10),
+            blur_warmup_epochs=int(self.hyp.get("blur_warmup_epochs", 15)),
+            reduction="none",
+        ).to(device)
         self.stride = m.stride.to(device)
         self.nc = m.nc
         self.no = m.nc + m.reg_max * 4
@@ -714,6 +799,17 @@ class YOLOv11DetectionLoss(nn.Module):
         )
         self.bbox_loss = BboxLoss(m.reg_max, iou_type=iou_type).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
+        self.updates = 0
+
+    def update(self) -> None:
+        """Advance epoch counter once per epoch for warmup-gated negative blur."""
+        self.updates += 1
+        self.bce.update()
+
+    def sync_updates(self, completed_epochs: int) -> None:
+        """Synchronize epoch counter when resuming from an existing epoch."""
+        self.updates = max(int(completed_epochs), 0)
+        self.bce.sync_updates(completed_epochs)
 
     def preprocess(
         self,
@@ -801,8 +897,20 @@ class YOLOv11DetectionLoss(nn.Module):
         target_scores_sum = max(target_scores.sum(), 1)
         loss = torch.zeros(3, device=device)
 
-        # Cls loss
-        loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum
+        # Cls loss (with optional foreground label smoothing + BlurredAsymmetricBCELoss)
+        if self.label_smoothing > 0.0:
+            fg_quality = target_scores.sum(dim=-1, keepdim=True)
+            if self.nc > 1:
+                cls_targets = target_scores * (self.cp - self.cn) + fg_quality * self.cn
+            else:
+                cls_targets = target_scores * self.cp
+        else:
+            cls_targets = target_scores
+
+        loss[1] = (
+            self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask).sum()
+            / target_scores_sum
+        )
 
         # Box & DFL/L1 loss
         if fg_mask.sum():
@@ -864,18 +972,22 @@ class YOLOv26DetectionLoss(nn.Module):
         self.o2o = 1.0 - self.o2m
 
     def update(self) -> None:
-        """Advance decay schedule once per epoch (`o2m`: 0.8 -> 0.1, `o2o`: 0.2 -> 0.9)."""
+        """Advance decay schedule & warmup counters once per epoch (`o2m`: 0.8 -> 0.1, `o2o`: 0.2 -> 0.9)."""
         self.updates += 1
         progress = min(self.updates / self.total_updates, 1.0)
         self.o2m = self.initial_o2m - (self.initial_o2m - self.final_o2m) * progress
         self.o2o = 1.0 - self.o2m
+        self.one2many.update()
+        self.one2one.update()
 
     def sync_updates(self, completed_epochs: int) -> None:
-        """Synchronize decay schedule when resuming from an existing epoch."""
+        """Synchronize decay schedule & warmup counters when resuming from an existing epoch."""
         self.updates = max(int(completed_epochs), 0)
         progress = min(self.updates / self.total_updates, 1.0)
         self.o2m = self.initial_o2m - (self.initial_o2m - self.final_o2m) * progress
         self.o2o = 1.0 - self.o2m
+        self.one2many.sync_updates(completed_epochs)
+        self.one2one.sync_updates(completed_epochs)
 
     def forward(
         self,
