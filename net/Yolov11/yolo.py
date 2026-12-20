@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from .common import (
-    AdaptiveISPInputAdapter,
+    AdaptiveDualRangeYCbCrStem,
     C1,
     C2,
     C2PSA,
@@ -653,7 +653,7 @@ def parse_model(
         "EdgeSAB": EdgeSAB,
         "IGSCGA": IGSCGA,
         "LateralP2N3IGSCGA": LateralP2N3IGSCGA,
-        "AdaptiveISPInputAdapter": AdaptiveISPInputAdapter,
+        "AdaptiveDualRangeYCbCrStem": AdaptiveDualRangeYCbCrStem,
         "LayerNorm2d": LayerNorm2d,
         "Concat": Concat,
         "Proto": Proto,
@@ -837,8 +837,8 @@ class DetectionModel(BaseModel):
         ch: int = 3,
         nc: Optional[int] = None,
         use_input_isp: bool = True,
-        isp_num_curves: int = 3,
-        isp_max_ccm_delta: float = 0.15,
+        hdr_stem_hidden: int = 12,
+        v3_hdr_stem: bool = True,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -886,8 +886,8 @@ class DetectionModel(BaseModel):
 
         self.p2n3_cfg: Dict[str, Any] = {
             "use_input_isp": bool(use_input_isp),
-            "isp_num_curves": int(isp_num_curves),
-            "isp_max_ccm_delta": float(isp_max_ccm_delta),
+            "hdr_stem_hidden": int(hdr_stem_hidden),
+            "v3_hdr_stem": bool(v3_hdr_stem),
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
@@ -902,10 +902,10 @@ class DetectionModel(BaseModel):
         }
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch, p2n3_kwargs=p2n3_kwargs)
         self.input_adapter = (
-            AdaptiveISPInputAdapter(
+            AdaptiveDualRangeYCbCrStem(
                 in_channels=ch,
-                num_curves=isp_num_curves,
-                max_ccm_delta=isp_max_ccm_delta,
+                hidden_ch=hdr_stem_hidden,
+                hdr_norm=v3_hdr_stem,
             )
             if (use_input_isp and ch == 3)
             else None
@@ -1325,8 +1325,8 @@ class YOLOv11(nn.Module):
         end2end: bool = False,
         inplace: bool = True,
         use_input_isp: bool = True,
-        isp_num_curves: int = 3,
-        isp_max_ccm_delta: float = 0.15,
+        hdr_stem_hidden: int = 12,
+        v3_hdr_stem: bool = True,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -1348,8 +1348,8 @@ class YOLOv11(nn.Module):
         self.inplace = inplace
         self.p2n3_cfg: Dict[str, Any] = {
             "use_input_isp": bool(use_input_isp),
-            "isp_num_curves": int(isp_num_curves),
-            "isp_max_ccm_delta": float(isp_max_ccm_delta),
+            "hdr_stem_hidden": int(hdr_stem_hidden),
+            "v3_hdr_stem": bool(v3_hdr_stem),
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
@@ -1358,10 +1358,10 @@ class YOLOv11(nn.Module):
         }
 
         self.input_adapter = (
-            AdaptiveISPInputAdapter(
+            AdaptiveDualRangeYCbCrStem(
                 in_channels=in_channels,
-                num_curves=isp_num_curves,
-                max_ccm_delta=isp_max_ccm_delta,
+                hidden_ch=hdr_stem_hidden,
+                hdr_norm=v3_hdr_stem,
             )
             if (use_input_isp and in_channels == 3)
             else None

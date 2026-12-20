@@ -111,8 +111,8 @@ def build_eval_model(
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     _valid_p2n3_keys = {
         "use_input_isp",
-        "isp_num_curves",
-        "isp_max_ccm_delta",
+        "hdr_stem_hidden",
+        "v3_hdr_stem",
         "use_p2n3_illum",
         "use_p2n3_edge",
         "use_p2n3_pan_fusion",
@@ -124,6 +124,20 @@ def build_eval_model(
         extra_kwargs.update(
             {k: v for k, v in ckpt_meta["p2n3_cfg"].items() if k in _valid_p2n3_keys}
         )
+    elif isinstance(ckpt_meta, dict):
+        sd = (
+            ckpt_meta.get("state_dict")
+            or ckpt_meta.get("ema")
+            or ckpt_meta.get("model")
+            or ckpt_meta.get("model_state_dict")
+            or ckpt_meta
+        )
+        if hasattr(sd, "state_dict"):
+            sd = sd.state_dict()
+        if isinstance(sd, dict):
+            keys = [k[7:] if isinstance(k, str) and k.startswith("module.") else k for k in sd]
+            extra_kwargs["use_input_isp"] = any(isinstance(k, str) and k.startswith("input_adapter.") for k in keys)
+            extra_kwargs["v3_hdr_stem"] = any(isinstance(k, str) and "hdr_alpha" in k for k in keys)
     model = build_yolo_model(
         model_name=model_name,
         num_classes=num_classes,

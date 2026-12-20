@@ -595,8 +595,8 @@ def build_model(local_rank: int, num_classes: int):
         modular=opt.modular,
         end2end=opt.end2end,
         use_input_isp=opt.use_input_isp,
-        isp_num_curves=opt.isp_num_curves,
-        isp_max_ccm_delta=opt.isp_max_ccm_delta,
+        hdr_stem_hidden=opt.hdr_stem_hidden,
+        v3_hdr_stem=opt.v3_hdr_stem,
         use_p2n3_illum=opt.use_p2n3_illum,
         use_p2n3_edge=opt.use_p2n3_edge,
         use_p2n3_pan_fusion=opt.use_p2n3_pan_fusion,
@@ -691,7 +691,7 @@ def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
                 "EdgeExtractor",
                 "IGSCGA",
                 "LateralP2N3IGSCGA",
-                "AdaptiveISPInputAdapter",
+                "AdaptiveDualRangeYCbCrStem",
             }:
                 for p in mod.parameters():
                     p.requires_grad = True
@@ -716,7 +716,7 @@ def _iter_pretrained_backbone_bns(net: torch.nn.Module):
             "EdgeExtractor",
             "IGSCGA",
             "LateralP2N3IGSCGA",
-            "AdaptiveISPInputAdapter",
+            "AdaptiveDualRangeYCbCrStem",
         }:
             for sub in mod.modules():
                 if isinstance(sub, torch.nn.modules.batchnorm._BatchNorm):
@@ -933,15 +933,17 @@ if __name__ == "__main__":
         else None
     )
     raw_input_adapter = getattr(get_model_module(model), "input_adapter", None)
+    if raw_input_adapter is not None:
+        raw_input_adapter.compute_edge_loss = bool(opt.isp_edge_weight > 0)
     if raw_input_adapter is not None and is_master():
         isp_params = sum(p.numel() for p in raw_input_adapter.parameters())
         hooks_cnt = bn_align_tracker.num_hooks if bn_align_tracker is not None else 0
         print(
-            f"===> [Input ISP] AdaptiveISPInputAdapter active (params={isp_params:,}, "
-            f"curves={opt.isp_num_curves}, lr_mult={opt.isp_lr_mult}, "
-            f"ccm_delta={opt.isp_max_ccm_delta}, tv_w={opt.isp_tv_weight}, "
-            f"edge_w={opt.isp_edge_weight}, bn_align_w={opt.bn_align_weight}, "
-            f"bn_hooks={hooks_cnt} across L0..L{max(0, opt.bn_align_layers - 1)})"
+            f"===> [HDR Stem] AdaptiveDualRangeYCbCrStem active (params={isp_params:,}, "
+            f"hidden={opt.hdr_stem_hidden}, hdr_norm={opt.v3_hdr_stem}, lr_mult={opt.isp_lr_mult}, "
+            f"tv_w={opt.isp_tv_weight}, edge_w={opt.isp_edge_weight}, "
+            f"bn_align_w={opt.bn_align_weight}, bn_hooks={hooks_cnt} "
+            f"across L0..L{max(0, opt.bn_align_layers - 1)})"
         )
 
     map50_history = []
@@ -1010,8 +1012,8 @@ if __name__ == "__main__":
                 f"{', reset_lr=True' if opt.reset_lr else ''})\n"
             )
             f.write(
-                f"input_isp: use={opt.use_input_isp} (curves={opt.isp_num_curves}, lr_mult={opt.isp_lr_mult}, "
-                f"ccm_delta={opt.isp_max_ccm_delta}, bn_align_w={opt.bn_align_weight}, "
+                f"input_isp: use={opt.use_input_isp} (hidden={opt.hdr_stem_hidden}, hdr_norm={opt.v3_hdr_stem}, "
+                f"lr_mult={opt.isp_lr_mult}, bn_align_w={opt.bn_align_weight}, "
                 f"layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight}, edge_w={opt.isp_edge_weight})\n"
             )
             f.write(

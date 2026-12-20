@@ -42,6 +42,8 @@ def benchmark_model(
     warmup: int = 50,
     iters: int = 100,
     use_input_isp: bool = True,
+    hdr_stem_hidden: int = 12,
+    v3_hdr_stem: bool = True,
     use_p2n3_illum: bool = True,
     use_p2n3_edge: bool = True,
     use_p2n3_pan_fusion: bool = True,
@@ -55,6 +57,8 @@ def benchmark_model(
         in_channels=3,
         modular=modular,
         use_input_isp=use_input_isp,
+        hdr_stem_hidden=hdr_stem_hidden,
+        v3_hdr_stem=v3_hdr_stem,
         use_p2n3_illum=use_p2n3_illum,
         use_p2n3_edge=use_p2n3_edge,
         use_p2n3_pan_fusion=use_p2n3_pan_fusion,
@@ -112,6 +116,8 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--use_input_isp", type=_str2bool, default=True)
+    parser.add_argument("--hdr_stem_hidden", type=int, default=12)
+    parser.add_argument("--v3_hdr_stem", type=_str2bool, default=True)
     parser.add_argument("--use_p2n3_illum", type=_str2bool, default=True)
     parser.add_argument("--use_p2n3_edge", type=_str2bool, default=True)
     parser.add_argument("--use_p2n3_pan_fusion", type=_str2bool, default=True)
@@ -131,6 +137,8 @@ if __name__ == "__main__":
             warmup=args.warmup,
             iters=args.iters,
             use_input_isp=args.use_input_isp,
+            hdr_stem_hidden=args.hdr_stem_hidden,
+            v3_hdr_stem=args.v3_hdr_stem,
             use_p2n3_illum=args.use_p2n3_illum,
             use_p2n3_edge=args.use_p2n3_edge,
             use_p2n3_pan_fusion=args.use_p2n3_pan_fusion,

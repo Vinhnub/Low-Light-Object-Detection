@@ -11,7 +11,7 @@ Submodules:
 """
 
 from .common import (
-    AdaptiveISPInputAdapter,
+    AdaptiveDualRangeYCbCrStem,
     Attention,
     Bottleneck,
     BottleneckCSP,
@@ -159,7 +159,7 @@ __all__ = [
     "ScalePhysicsFusion",
     "PANPhysicsGuidedFusion",
     "GlareAwareC2PSAAdapter",
-    "AdaptiveISPInputAdapter",
+    "AdaptiveDualRangeYCbCrStem",
     "LayerNorm2d",
     "SCDown",
     "TransformerLayer",

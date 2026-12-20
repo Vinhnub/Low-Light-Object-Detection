@@ -116,8 +116,8 @@ def build_yolo_model(
     modular: bool = False,
     end2end: Optional[bool] = None,
     use_input_isp: Optional[bool] = None,
-    isp_num_curves: Optional[int] = None,
-    isp_max_ccm_delta: Optional[float] = None,
+    hdr_stem_hidden: Optional[int] = None,
+    v3_hdr_stem: Optional[bool] = None,
     use_p2n3_illum: Optional[bool] = None,
     use_p2n3_edge: Optional[bool] = None,
     use_p2n3_pan_fusion: Optional[bool] = None,
@@ -140,10 +140,10 @@ def build_yolo_model(
             kwargs = {"cfg": cfg, "ch": in_channels, "nc": num_classes}
             if use_input_isp is not None:
                 kwargs["use_input_isp"] = use_input_isp
-            if isp_num_curves is not None:
-                kwargs["isp_num_curves"] = isp_num_curves
-            if isp_max_ccm_delta is not None:
-                kwargs["isp_max_ccm_delta"] = isp_max_ccm_delta
+            if hdr_stem_hidden is not None:
+                kwargs["hdr_stem_hidden"] = hdr_stem_hidden
+            if v3_hdr_stem is not None:
+                kwargs["v3_hdr_stem"] = v3_hdr_stem
             if use_p2n3_illum is not None:
                 kwargs["use_p2n3_illum"] = use_p2n3_illum
             if use_p2n3_edge is not None:
@@ -169,10 +169,10 @@ def build_yolo_model(
     if family == "yolov11":
         if use_input_isp is not None:
             kwargs["use_input_isp"] = use_input_isp
-        if isp_num_curves is not None:
-            kwargs["isp_num_curves"] = isp_num_curves
-        if isp_max_ccm_delta is not None:
-            kwargs["isp_max_ccm_delta"] = isp_max_ccm_delta
+        if hdr_stem_hidden is not None:
+            kwargs["hdr_stem_hidden"] = hdr_stem_hidden
+        if v3_hdr_stem is not None:
+            kwargs["v3_hdr_stem"] = v3_hdr_stem
         if use_p2n3_illum is not None:
             kwargs["use_p2n3_illum"] = use_p2n3_illum
         if use_p2n3_edge is not None:
