@@ -188,10 +188,7 @@ def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
                     p.requires_grad = True
 
 
-def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
-    """Lock BatchNorm running stats inside the pretrained backbone during staged fine-tuning."""
-    if not freeze_bn:
-        return
+def _iter_pretrained_backbone_bns(net: torch.nn.Module):
     raw_net = de_parallel(net)
     target = _get_backbone_target(raw_net)
     if target is None:
@@ -204,7 +201,23 @@ def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
                     new_bn_ids.add(id(sub))
     for mod in target.modules():
         if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm) and id(mod) not in new_bn_ids:
-            mod.eval()
+            yield mod
+
+
+def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
+    """Lock BatchNorm running stats inside the pretrained backbone during staged fine-tuning."""
+    if not freeze_bn:
+        return
+    for mod in _iter_pretrained_backbone_bns(net):
+        mod.eval()
+
+
+def set_backbone_bn_momentum(net: torch.nn.Module, momentum: float) -> None:
+    """Set running-stat momentum for pretrained backbone BatchNorm layers after unfreezing."""
+    if momentum <= 0.0:
+        return
+    for mod in _iter_pretrained_backbone_bns(net):
+        mod.momentum = float(momentum)
 
 
 def train(epoch, backbone_frozen: bool = False):
@@ -480,6 +493,28 @@ def build_model(num_classes: int):
     return net, checkpoint_data
 
 
+def _apply_unfreeze_isp_lr_mult(optimizer, scheduler, new_mult: float) -> None:
+    """Optionally rescale `input_isp` LR multiplier once backbone unfreezes (no-op if absent)."""
+    if new_mult <= 0:
+        return
+    for idx, pg in enumerate(optimizer.param_groups):
+        if pg.get("tier") == "input_isp":
+            old_mult = float(pg.get("lr_mult", 1.0))
+            if old_mult > 0 and abs(old_mult - new_mult) > 1e-12:
+                ratio = float(new_mult) / old_mult
+                pg["lr_mult"] = float(new_mult)
+                pg["lr"] = pg["lr"] * ratio
+                if hasattr(scheduler, "base_lrs") and idx < len(scheduler.base_lrs):
+                    scheduler.base_lrs[idx] = scheduler.base_lrs[idx] * ratio
+                after_sched = getattr(scheduler, "after_scheduler", None)
+                if (
+                    after_sched is not None
+                    and hasattr(after_sched, "base_lrs")
+                    and idx < len(after_sched.base_lrs)
+                ):
+                    after_sched.base_lrs[idx] = after_sched.base_lrs[idx] * ratio
+
+
 def make_scheduler(lr=None):
     train_lr = lr if lr is not None else opt.lr
     optimizer = smart_optimizer(
@@ -488,6 +523,7 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        backbone_lr_mult=opt.backbone_lr_mult,
         verbose=True,
     )
 
@@ -592,10 +628,23 @@ if __name__ == "__main__":
         and (opt.start_epoch > 0 or opt.resume)
     ):
         try:
+            saved_mults = [pg.get("lr_mult", 1.0) for pg in optimizer.param_groups]
+            saved_tiers = [pg.get("tier") for pg in optimizer.param_groups]
             optimizer.load_state_dict(checkpoint_data["optimizer"])
             target_lr = resume_lr if resume_lr is not None else opt.lr
-            for param_group in optimizer.param_groups:
-                param_group["lr"] = target_lr
+            same_groups = len(optimizer.param_groups) == len(saved_mults)
+            for idx, param_group in enumerate(optimizer.param_groups):
+                if same_groups:
+                    param_group["lr_mult"] = saved_mults[idx]
+                    if "tier" not in param_group and saved_tiers[idx] is not None:
+                        param_group["tier"] = saved_tiers[idx]
+                else:
+                    param_group["lr_mult"] = (
+                        float(opt.backbone_lr_mult)
+                        if param_group.get("tier") == "backbone"
+                        else 1.0
+                    )
+                param_group["lr"] = target_lr * param_group["lr_mult"]
             print("===> Đã khôi phục trạng thái optimizer từ checkpoint")
         except Exception as e:
             print(f"===> Không thể nạp trạng thái optimizer ({e}), sử dụng optimizer mới")
@@ -669,7 +718,9 @@ if __name__ == "__main__":
         )
         f.write(
             f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
-            f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs})\n"
+            f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
+            f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
+            f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(
@@ -707,14 +758,32 @@ if __name__ == "__main__":
             f"===> [Staged Fine-Tuning] Đóng băng Backbone (giữ BN eval) trong "
             f"{opt.freeze_epochs} epochs đầu (đến epoch {opt.freeze_epochs})."
         )
+    elif not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
+        set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
+        if opt.freeze_epochs > 0 and start_epoch >= opt.freeze_epochs:
+            print(
+                f"===> [Stage 2 Unfreeze] Bắt đầu từ epoch {start_epoch + 1} với toàn bộ Backbone mở khóa "
+                f"(bb_lr_mult={opt.backbone_lr_mult}, freeze_bb_bn={opt.freeze_backbone_bn}, "
+                f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
+            )
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > opt.freeze_epochs:
             set_backbone_trainable(model, True)
             backbone_frozen = False
+            if not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
+                set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
+            if opt.unfreeze_isp_lr_mult > 0:
+                _apply_unfreeze_isp_lr_mult(optimizer, scheduler, opt.unfreeze_isp_lr_mult)
+            bb_lr_now = next(
+                (pg["lr"] for pg in optimizer.param_groups if pg.get("tier") == "backbone"),
+                optimizer.param_groups[0]["lr"],
+            )
             print(
                 f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
-                f"(freeze_bb_bn={opt.freeze_backbone_bn}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                f"(neck_lr={optimizer.param_groups[0]['lr']:.2e}, bb_lr={bb_lr_now:.2e}, "
+                f"bb_lr_mult={opt.backbone_lr_mult}, freeze_bb_bn={opt.freeze_backbone_bn}, "
+                f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
             )
 
         if (

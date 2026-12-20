@@ -118,10 +118,10 @@ class CosineAnnealingRestartCyclicLR(_LRScheduler):
         eta_min = self.eta_mins[idx]
 
         return [
-            eta_min
+            (eta_min if eta_min < base_lr else base_lr * 0.01)
             + current_weight
             * 0.5
-            * (base_lr - eta_min)
+            * (base_lr - (eta_min if eta_min < base_lr else base_lr * 0.01))
             * (
                 1
                 + math.cos(
@@ -161,10 +161,10 @@ class CosineAnnealingRestartLR(_LRScheduler):
         current_period = self.periods[idx]
 
         return [
-            self.eta_min
+            (self.eta_min if self.eta_min < base_lr else base_lr * 0.01)
             + current_weight
             * 0.5
-            * (base_lr - self.eta_min)
+            * (base_lr - (self.eta_min if self.eta_min < base_lr else base_lr * 0.01))
             * (
                 1
                 + math.cos(

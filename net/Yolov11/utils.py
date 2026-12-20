@@ -80,12 +80,18 @@ def smart_optimizer(
     lr: float = 1e-4,
     momentum: float = 0.937,
     decay: float = 5e-5,
+    isp_lr_mult: float = 1.0,
+    backbone_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `backbone`)
+    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `input_isp`, `backbone`)
     and weight decay (`wd` on Conv/Linear weights, `no_wd` on Norm weights, biases,
     and standalone `nn.Parameter` attributes).
+    Newly added modules (`is_new_module=True`) inside the backbone stay in `neck_head`,
+    `AdaptiveISPInputAdapter` parameters (if present) get their own `input_isp` tier scaled by
+    `isp_lr_mult`, and pretrained `backbone` parameters are scaled by `backbone_lr_mult`
+    for gentle Stage-2 unfreezing.
     """
     raw_model = de_parallel(model)
 
@@ -93,11 +99,19 @@ def smart_optimizer(
     if hasattr(raw_model, "yaml") and isinstance(raw_model.yaml, dict) and "backbone" in raw_model.yaml:
         n_backbone = len(raw_model.yaml["backbone"])
 
+    isp_param_ids = set()
     new_param_ids = set()
     for mod in raw_model.modules():
-        if getattr(mod, "is_new_module", False):
+        if type(mod).__name__ == "AdaptiveISPInputAdapter":
+            for p in mod.parameters():
+                isp_param_ids.add(id(p))
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ == "AdaptiveISPInputAdapter":
             for p in mod.parameters():
                 new_param_ids.add(id(p))
+    if getattr(raw_model, "input_adapter", None) is not None:
+        for p in raw_model.input_adapter.parameters():
+            isp_param_ids.add(id(p))
+            new_param_ids.add(id(p))
 
     bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
     no_decay_ids = set()
@@ -105,13 +119,15 @@ def smart_optimizer(
     for v in raw_model.modules():
         if hasattr(v, "bias") and isinstance(v.bias, nn.Parameter):
             no_decay_ids.add(id(v.bias))
-        if isinstance(v, bn_types):
+        if isinstance(v, bn_types) or "Norm" in type(v).__name__:
             if hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
                 no_decay_ids.add(id(v.weight))
         elif hasattr(v, "weight") and isinstance(v.weight, nn.Parameter):
             decay_ids.add(id(v.weight))
 
     def _classify_tier(param_name: str, param: nn.Parameter) -> str:
+        if id(param) in isp_param_ids:
+            return "input_isp"
         if id(param) in new_param_ids:
             return "neck_head"
         if param_name.startswith("backbone."):
@@ -132,6 +148,8 @@ def smart_optimizer(
     ordered_keys = [
         ("neck_head", False),
         ("neck_head", True),
+        ("input_isp", False),
+        ("input_isp", True),
         ("backbone", False),
         ("backbone", True),
     ]
@@ -141,10 +159,17 @@ def smart_optimizer(
         if not params:
             continue
         tier, apply_wd = key
+        if tier == "input_isp":
+            mult = float(isp_lr_mult)
+        elif tier == "backbone":
+            mult = float(backbone_lr_mult)
+        else:
+            mult = 1.0
         param_groups.append(
             {
                 "params": params,
-                "lr": lr,
+                "lr": lr * mult,
+                "lr_mult": mult,
                 "weight_decay": decay if apply_wd else 0.0,
                 "tier": tier,
             }
