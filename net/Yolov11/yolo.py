@@ -87,6 +87,114 @@ YOLOV11_SCALES: Dict[str, Tuple[float, float, int]] = {
 }
 
 
+def _parse_yaml_scalar_or_list(expr: str) -> Any:
+    """Parse a YOLO YAML value (scalar or flow list) without requiring PyYAML."""
+    s = expr.strip()
+    if not s:
+        return ""
+    if s in {"True", "true"}:
+        return True
+    if s in {"False", "false"}:
+        return False
+    if s in {"None", "null", "~"}:
+        return None
+    if s[0] not in {"[", "{"}:
+        try:
+            return ast.literal_eval(s)
+        except (ValueError, SyntaxError):
+            return s.strip("\"'")
+
+    # Quote bare identifiers (e.g. Conv, nn.Upsample, nc) outside string literals
+    out: List[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in {'"', "'"}:
+            q = ch
+            j = i + 1
+            while j < n and s[j] != q:
+                if s[j] == "\\" and j + 1 < n:
+                    j += 2
+                else:
+                    j += 1
+            out.append(s[i : j + 1])
+            i = j + 1
+        elif ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (s[j].isalnum() or s[j] in {"_", "."}):
+                j += 1
+            tok = s[i:j]
+            if tok in {"True", "False", "None"}:
+                out.append(tok)
+            elif tok == "true":
+                out.append("True")
+            elif tok == "false":
+                out.append("False")
+            elif tok == "null":
+                out.append("None")
+            else:
+                out.append(repr(tok))
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    return ast.literal_eval("".join(out))
+
+
+def _load_yolo_yaml(cfg_path: Union[str, Path]) -> Dict[str, Any]:
+    """Load a YOLO architecture YAML file using PyYAML if available, else stdlib fallback."""
+    try:
+        import yaml
+
+        with open(cfg_path, encoding="utf-8") as f:
+            return yaml.safe_load(f)
+    except ImportError:
+        pass
+
+    data: Dict[str, Any] = {}
+    section: Optional[str] = None
+    with open(cfg_path, encoding="utf-8") as f:
+        for raw_line in f:
+            # Strip comments outside quotes
+            line_chars: List[str] = []
+            in_q: Optional[str] = None
+            for ch in raw_line:
+                if ch in {'"', "'"}:
+                    if in_q is None:
+                        in_q = ch
+                    elif in_q == ch:
+                        in_q = None
+                elif ch == "#" and in_q is None:
+                    break
+                line_chars.append(ch)
+            line = "".join(line_chars).rstrip()
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            stripped = line.strip()
+            if indent == 0 and ":" in stripped and not stripped.startswith("-"):
+                k, v = stripped.split(":", 1)
+                k, v = k.strip(), v.strip()
+                if not v:
+                    section = k
+                    data[k] = {} if k == "scales" else []
+                else:
+                    section = None
+                    data[k] = _parse_yaml_scalar_or_list(v)
+            elif section is not None:
+                if stripped.startswith("-"):
+                    item = stripped[1:].strip()
+                    if not isinstance(data[section], list):
+                        data[section] = []
+                    data[section].append(_parse_yaml_scalar_or_list(item))
+                elif ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    if not isinstance(data[section], dict):
+                        data[section] = {}
+                    data[section][k.strip()] = _parse_yaml_scalar_or_list(v.strip())
+    return data
+
+
 def get_yolov11_cfg_dict(
     variant: str = "s",
     nc: int = 80,
@@ -853,11 +961,8 @@ class DetectionModel(BaseModel):
             and Path(cfg).suffix in {".yaml", ".yml"}
             and Path(cfg).exists()
         ):
-            import yaml
-
             self.yaml_file = Path(cfg).name
-            with open(cfg, encoding="utf-8") as f:
-                self.yaml = yaml.safe_load(f)
+            self.yaml = _load_yolo_yaml(cfg)
             if "scale" not in self.yaml:
                 for s in ("n", "s", "m", "l", "x"):
                     if f"yolo11{s}" in self.yaml_file.lower() or f"yolov11{s}" in self.yaml_file.lower():
@@ -868,15 +973,9 @@ class DetectionModel(BaseModel):
             variant = cfg_str.replace("yolov11", "").replace("yolo11", "")
             config_file = Path(__file__).parent / "configs" / f"yolov11{variant}.yaml"
             if config_file.exists():
-                try:
-                    import yaml
-
-                    with open(config_file, encoding="utf-8") as f:
-                        self.yaml = yaml.safe_load(f)
-                    if "scale" not in self.yaml:
-                        self.yaml["scale"] = variant
-                except ImportError:
-                    self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
+                self.yaml = _load_yolo_yaml(config_file)
+                if "scale" not in self.yaml:
+                    self.yaml["scale"] = variant
             else:
                 self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
 
