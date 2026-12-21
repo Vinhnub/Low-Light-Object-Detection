@@ -119,7 +119,7 @@ def train_init() -> int:
             torch.cuda.set_device(0)
 
     seed_torch()
-    cudnn.benchmark = True
+    cudnn.benchmark = not opt.multi_scale
     cudnn.deterministic = False
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -309,7 +309,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     pic_cnt = 0
     pic_last_10 = 0
     ms_choices = (
-        list(range(opt.ms_min, opt.ms_max + 1, 32))
+        list(range(opt.ms_min, opt.ms_max + 1, max(32, opt.ms_step)))
         if (opt.multi_scale and epoch <= max(1, opt.nEpochs - opt.close_mosaic_epochs))
         else []
     )
@@ -758,6 +758,7 @@ def make_scheduler(lr=None):
         decay=opt.weight_decay,
         backbone_lr_mult=opt.backbone_lr_mult,
         new_lr_mult=opt.new_lr_mult,
+        pretrained_wd=(0.0 if opt.l2sp_weight > 0.0 else None),
         verbose=is_master(),
     )
 
@@ -950,7 +951,7 @@ if __name__ == "__main__":
             f.write(f"iou_type: {opt.iou_type}\n")
             f.write(f"box_weight: {opt.box_weight}\n")
             f.write(f"obj_weight: {opt.obj_weight} | dfl_weight: {opt.dfl_weight}\n")
-            f.write(f"cls_weight: {opt.cls_weight}\n")
+            f.write(f"cls_weight: {opt.cls_weight} | label_smoothing: {opt.label_smoothing}\n")
             f.write(
                 f"neg_margin: {opt.neg_margin} | neg_gamma: {opt.neg_gamma} | "
                 f"neg_blur_tau: {opt.neg_blur_tau} (alpha={opt.neg_blur_alpha}, warmup={opt.blur_warmup_epochs})\n"
@@ -971,8 +972,8 @@ if __name__ == "__main__":
             )
             f.write(
                 f"ema: enabled={opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau}) | "
-                f"multi_scale={opt.multi_scale} ({opt.ms_min}..{opt.ms_max}) | "
-                f"close_mosaic={opt.close_mosaic_epochs}\n"
+                f"multi_scale={opt.multi_scale} ({opt.ms_min}..{opt.ms_max}, step={opt.ms_step}) | "
+                f"close_mosaic={opt.close_mosaic_epochs} | late_snapshots={opt.late_snapshots}\n"
             )
             f.write(
                 f"mosaic: {opt.mosaic} | mixup: {opt.mixup} | gamma: {opt.gamma} "
@@ -1120,7 +1121,9 @@ if __name__ == "__main__":
         if hasattr(criterion, "update"):
             criterion.update()
 
-        if epoch % opt.snapshots == 0 or epoch == opt.nEpochs:
+        in_late_phase = epoch > max(1, opt.nEpochs - opt.close_mosaic_epochs)
+        snap_interval = opt.late_snapshots if (in_late_phase and opt.late_snapshots > 0) else opt.snapshots
+        if (epoch % snap_interval == 0) or (epoch == opt.nEpochs):
             if opt.save_all_snapshots:
                 checkpoint(epoch, lr=current_lr)
             last_model_path = checkpoint(epoch, lr=current_lr, tag="last")
@@ -1135,7 +1138,7 @@ if __name__ == "__main__":
                 cur_map50 = results["mAP50"]
                 cur_map75 = results["mAP75"]
                 cur_map50_95 = results["mAP50_95"]
-                cur_fitness = 0.25 * cur_map50 + 0.25 * cur_map75 + 0.50 * cur_map50_95
+                cur_fitness = 0.10 * cur_map50 + 0.90 * cur_map50_95
                 cur_p = results["mean_precision"]
                 cur_r = results["mean_recall"]
 

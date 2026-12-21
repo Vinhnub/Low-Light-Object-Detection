@@ -542,7 +542,14 @@ def option():
     parser.add_argument("--multi_scale", type=_str2bool, default=False, help="Enable DDP-synchronized multi-scale training")
     parser.add_argument("--ms_min", type=int, default=480, help="Multi-scale minimum resolution")
     parser.add_argument("--ms_max", type=int, default=768, help="Multi-scale maximum resolution")
+    parser.add_argument("--ms_step", type=int, default=64, help="Multi-scale stride step (multiple of 32)")
     parser.add_argument("--close_mosaic_epochs", type=int, default=15, help="Disable mosaic/multi-scale for last N epochs")
+    parser.add_argument(
+        "--late_snapshots",
+        type=int,
+        default=2,
+        help="Val snapshot interval during final close_mosaic polish phase (<=0 uses --snapshots)",
+    )
     parser.add_argument(
         "--per_image_gamma",
         type=_str2bool,

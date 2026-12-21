@@ -83,6 +83,7 @@ def smart_optimizer(
     isp_lr_mult: float = 1.0,
     backbone_lr_mult: float = 1.0,
     new_lr_mult: float = 1.0,
+    pretrained_wd: Optional[float] = None,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
@@ -166,12 +167,18 @@ def smart_optimizer(
             mult = float(backbone_lr_mult)
         else:
             mult = 1.0
+        if not apply_wd:
+            wd_val = 0.0
+        elif pretrained_wd is not None and tier in {"backbone", "neck_head"}:
+            wd_val = float(pretrained_wd)
+        else:
+            wd_val = decay
         param_groups.append(
             {
                 "params": params,
                 "lr": lr * mult,
                 "lr_mult": mult,
-                "weight_decay": decay if apply_wd else 0.0,
+                "weight_decay": wd_val,
                 "tier": tier,
             }
         )
