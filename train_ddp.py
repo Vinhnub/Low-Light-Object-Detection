@@ -581,7 +581,7 @@ def build_model(local_rank: int, num_classes: int):
     if is_master():
         print(
             f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
-            f"p2n3_illum={opt.use_p2n3_illum}, p2n3_edge={opt.use_p2n3_edge}, "
+            f"use_p2n3={opt.use_p2n3}, p2n3_illum={opt.use_p2n3_illum}, p2n3_edge={opt.use_p2n3_edge}, "
             f"p2n3_pan_fusion={opt.use_p2n3_pan_fusion}, "
             f"p2n3_phys_c2psa={opt.use_p2n3_phys_c2psa}, "
             f"p2n3_alpha={opt.p2n3_alpha_init})"
@@ -598,6 +598,7 @@ def build_model(local_rank: int, num_classes: int):
         tone_stem_hidden=opt.tone_stem_hidden,
         tone_pivot=opt.tone_pivot,
         tone_glare_target=opt.tone_glare_target,
+        use_p2n3=opt.use_p2n3,
         use_p2n3_illum=opt.use_p2n3_illum,
         use_p2n3_edge=opt.use_p2n3_edge,
         use_p2n3_pan_fusion=opt.use_p2n3_pan_fusion,
@@ -1020,9 +1021,9 @@ if __name__ == "__main__":
                 f"layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight}, glare_w={opt.isp_glare_weight})\n"
             )
             f.write(
-                f"p2n3_physics: illum={opt.use_p2n3_illum} | edge={opt.use_p2n3_edge} | "
-                f"pan_fusion={opt.use_p2n3_pan_fusion} | phys_c2psa={opt.use_p2n3_phys_c2psa} | "
-                f"alpha_init={opt.p2n3_alpha_init}\n"
+                f"p2n3_physics: use_p2n3={opt.use_p2n3} | illum={bool(opt.use_p2n3 and opt.use_p2n3_illum)} | "
+                f"edge={bool(opt.use_p2n3 and opt.use_p2n3_edge)} | pan_fusion={bool(opt.use_p2n3 and opt.use_p2n3_pan_fusion)} | "
+                f"phys_c2psa={opt.use_p2n3_phys_c2psa} | alpha_init={opt.p2n3_alpha_init}\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(

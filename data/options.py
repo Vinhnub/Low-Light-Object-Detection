@@ -258,6 +258,12 @@ def option():
         help="Relative glare compression regularization weight for over-bright regions in dark scenes (0 disables; default: 0.05)",
     )
     parser.add_argument(
+        "--use_p2n3",
+        type=_str2bool,
+        default=True,
+        help="Enable LateralP2N3IGSCGA (P2->N3) block in YOLOv11 neck; setting False removes P2->N3 and dependent illum/edge/pan_fusion modules to use standard 24-layer YOLOv11 neck (default: True)",
+    )
+    parser.add_argument(
         "--use_p2n3_illum",
         type=_str2bool,
         default=True,

@@ -45,6 +45,7 @@ def benchmark_model(
     tone_stem_hidden: int = 8,
     tone_pivot: float = 0.45,
     tone_glare_target: float = 0.70,
+    use_p2n3: bool = True,
     use_p2n3_illum: bool = True,
     use_p2n3_edge: bool = True,
     use_p2n3_pan_fusion: bool = True,
@@ -61,6 +62,7 @@ def benchmark_model(
         tone_stem_hidden=tone_stem_hidden,
         tone_pivot=tone_pivot,
         tone_glare_target=tone_glare_target,
+        use_p2n3=use_p2n3,
         use_p2n3_illum=use_p2n3_illum,
         use_p2n3_edge=use_p2n3_edge,
         use_p2n3_pan_fusion=use_p2n3_pan_fusion,
@@ -121,6 +123,7 @@ if __name__ == "__main__":
     parser.add_argument("--tone_stem_hidden", type=int, default=8)
     parser.add_argument("--tone_pivot", type=float, default=0.45)
     parser.add_argument("--tone_glare_target", type=float, default=0.70)
+    parser.add_argument("--use_p2n3", type=_str2bool, default=True)
     parser.add_argument("--use_p2n3_illum", type=_str2bool, default=True)
     parser.add_argument("--use_p2n3_edge", type=_str2bool, default=True)
     parser.add_argument("--use_p2n3_pan_fusion", type=_str2bool, default=True)
@@ -143,6 +146,7 @@ if __name__ == "__main__":
             tone_stem_hidden=args.tone_stem_hidden,
             tone_pivot=args.tone_pivot,
             tone_glare_target=args.tone_glare_target,
+            use_p2n3=args.use_p2n3,
             use_p2n3_illum=args.use_p2n3_illum,
             use_p2n3_edge=args.use_p2n3_edge,
             use_p2n3_pan_fusion=args.use_p2n3_pan_fusion,

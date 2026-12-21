@@ -542,6 +542,46 @@ class Classify(nn.Module):
 # 3. YAML / Dict Model Parser & Official YOLOv11 Model Classes
 # ==================================================================================================
 
+def _strip_p2n3_from_yaml(yaml_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a deep copy of a YOLOv11 YAML dict with `LateralP2N3IGSCGA` removed and indices remapped."""
+    d = copy.deepcopy(yaml_dict)
+    old_to_new: Dict[int, int] = {}
+    old_idx = 0
+    new_idx = 0
+
+    for section in ("backbone", "head"):
+        entries = d.get(section)
+        if not isinstance(entries, list):
+            continue
+        rebuilt: List[Any] = []
+        for entry in entries:
+            f, n, m, args = entry
+            if str(m) == "LateralP2N3IGSCGA":
+                src0 = f[0] if isinstance(f, list) else f
+                src0_abs = old_idx + src0 if src0 < 0 else src0
+                old_to_new[old_idx] = old_to_new[src0_abs]
+                old_idx += 1
+                continue
+
+            def _remap(j: int) -> int:
+                if j < 0:
+                    target = old_idx + j
+                    if target < 0:
+                        return -1
+                    mapped = old_to_new[target]
+                    return -1 if mapped == new_idx - 1 else mapped
+                return old_to_new[j]
+
+            new_f = [_remap(j) for j in f] if isinstance(f, list) else _remap(f)
+            old_to_new[old_idx] = new_idx
+            rebuilt.append([new_f, n, m, args])
+            old_idx += 1
+            new_idx += 1
+        d[section] = rebuilt
+
+    return d
+
+
 def parse_model(
     d: Dict[str, Any],
     ch: int = 3,
@@ -840,6 +880,7 @@ class DetectionModel(BaseModel):
         tone_stem_hidden: int = 8,
         tone_pivot: float = 0.45,
         tone_glare_target: float = 0.70,
+        use_p2n3: bool = True,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -885,20 +926,28 @@ class DetectionModel(BaseModel):
         if nc and nc != self.yaml["nc"]:
             self.yaml["nc"] = nc
 
+        eff_p2n3 = bool(use_p2n3)
+        eff_illum = bool(eff_p2n3 and use_p2n3_illum)
+        eff_edge = bool(eff_p2n3 and use_p2n3_edge)
+        eff_pan_fusion = bool(eff_p2n3 and use_p2n3_pan_fusion)
+        if not eff_p2n3:
+            self.yaml = _strip_p2n3_from_yaml(self.yaml)
+
         self.p2n3_cfg: Dict[str, Any] = {
             "use_input_isp": bool(use_input_isp),
             "tone_stem_hidden": int(tone_stem_hidden),
             "tone_pivot": float(tone_pivot),
             "tone_glare_target": float(tone_glare_target),
-            "use_p2n3_illum": bool(use_p2n3_illum),
-            "use_p2n3_edge": bool(use_p2n3_edge),
-            "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
+            "use_p2n3": eff_p2n3,
+            "use_p2n3_illum": eff_illum,
+            "use_p2n3_edge": eff_edge,
+            "use_p2n3_pan_fusion": eff_pan_fusion,
             "use_p2n3_phys_c2psa": bool(use_p2n3_phys_c2psa),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
         p2n3_kwargs = {
-            "use_illum": bool(use_p2n3_illum),
-            "use_edge": bool(use_p2n3_edge),
+            "use_illum": eff_illum,
+            "use_edge": eff_edge,
             "prior_alpha_init": float(p2n3_alpha_init),
             "in_channels": ch,
         }
@@ -938,7 +987,8 @@ class DetectionModel(BaseModel):
         self._pan_n4_idx: int = -1
         self._pan_n5_idx: int = -1
         if (
-            use_p2n3_pan_fusion
+            eff_pan_fusion
+            and lat_mod is not None
             and isinstance(m, Detect)
             and isinstance(m.f, (list, tuple))
             and len(m.f) >= 3
@@ -1228,6 +1278,7 @@ class YOLOv11Neck(nn.Module):
         c3k_override: bool = False,
         num_heads: int = 4,
         p2_channels: Optional[int] = None,
+        use_p2n3: bool = True,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -1251,16 +1302,20 @@ class YOLOv11Neck(nn.Module):
 
         self.upsample2 = nn.Upsample(scale_factor=2, mode="nearest")  # Layer 14
         self.c3k2_p3 = C3k2(c4_fpn + c3, c3_out, n=d(2), c3k=c3k_override)  # Layer 16 (N3/8)
-        self.attn_p3 = LateralP2N3IGSCGA(
-            c3_out,
-            p2_ch,
-            num_heads=num_heads,
-            bias=False,
-            reduction=2,
-            gamma_init=0.1,
-            use_illum=use_p2n3_illum,
-            use_edge=use_p2n3_edge,
-            prior_alpha_init=p2n3_alpha_init,
+        self.attn_p3: Optional[LateralP2N3IGSCGA] = (
+            LateralP2N3IGSCGA(
+                c3_out,
+                p2_ch,
+                num_heads=num_heads,
+                bias=False,
+                reduction=2,
+                gamma_init=0.1,
+                use_illum=use_p2n3_illum,
+                use_edge=use_p2n3_edge,
+                prior_alpha_init=p2n3_alpha_init,
+            )
+            if use_p2n3
+            else None
         )  # Layer 17 (Lateral P2->N3 IG-SCGA Adapter)
 
         # Bottom-up PAN pathway
@@ -1277,7 +1332,7 @@ class YOLOv11Neck(nn.Module):
                 cue_ch=self.attn_p3.extra_cue_ch,
                 alpha_init=float(p2n3_alpha_init),
             )
-            if use_p2n3_pan_fusion
+            if (use_p2n3 and use_p2n3_pan_fusion and self.attn_p3 is not None)
             else None
         )
 
@@ -1297,7 +1352,7 @@ class YOLOv11Neck(nn.Module):
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
         phys_p3, cues_p3, phys_n4 = None, None, None
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
-        if p2 is not None:
+        if self.attn_p3 is not None and p2 is not None:
             n3 = self.attn_p3([n3, p2], raw_img=raw_img, isp_img=isp_img)
             phys_p3, cues_p3 = self.attn_p3.pop_phys_outputs()
 
@@ -1331,6 +1386,7 @@ class YOLOv11(nn.Module):
         tone_stem_hidden: int = 8,
         tone_pivot: float = 0.45,
         tone_glare_target: float = 0.70,
+        use_p2n3: bool = True,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -1350,14 +1406,19 @@ class YOLOv11(nn.Module):
         self.variant = variant
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
+        eff_p2n3 = bool(use_p2n3)
+        eff_illum = bool(eff_p2n3 and use_p2n3_illum)
+        eff_edge = bool(eff_p2n3 and use_p2n3_edge)
+        eff_pan_fusion = bool(eff_p2n3 and use_p2n3_pan_fusion)
         self.p2n3_cfg: Dict[str, Any] = {
             "use_input_isp": bool(use_input_isp),
             "tone_stem_hidden": int(tone_stem_hidden),
             "tone_pivot": float(tone_pivot),
             "tone_glare_target": float(tone_glare_target),
-            "use_p2n3_illum": bool(use_p2n3_illum),
-            "use_p2n3_edge": bool(use_p2n3_edge),
-            "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
+            "use_p2n3": eff_p2n3,
+            "use_p2n3_illum": eff_illum,
+            "use_p2n3_edge": eff_edge,
+            "use_p2n3_pan_fusion": eff_pan_fusion,
             "use_p2n3_phys_c2psa": bool(use_p2n3_phys_c2psa),
             "p2n3_alpha_init": float(p2n3_alpha_init),
         }
@@ -1401,9 +1462,10 @@ class YOLOv11(nn.Module):
             max_channels=max_channels,
             c3k_override=c3k_override,
             p2_channels=self.backbone.p2_channels,
-            use_p2n3_illum=use_p2n3_illum,
-            use_p2n3_edge=use_p2n3_edge,
-            use_p2n3_pan_fusion=use_p2n3_pan_fusion,
+            use_p2n3=eff_p2n3,
+            use_p2n3_illum=eff_illum,
+            use_p2n3_edge=eff_edge,
+            use_p2n3_pan_fusion=eff_pan_fusion,
             p2n3_alpha_init=p2n3_alpha_init,
         )
         self.head = Detect(

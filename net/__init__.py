@@ -119,6 +119,7 @@ def build_yolo_model(
     tone_stem_hidden: Optional[int] = None,
     tone_pivot: Optional[float] = None,
     tone_glare_target: Optional[float] = None,
+    use_p2n3: Optional[bool] = None,
     use_p2n3_illum: Optional[bool] = None,
     use_p2n3_edge: Optional[bool] = None,
     use_p2n3_pan_fusion: Optional[bool] = None,
@@ -147,6 +148,8 @@ def build_yolo_model(
                 kwargs["tone_pivot"] = tone_pivot
             if tone_glare_target is not None:
                 kwargs["tone_glare_target"] = tone_glare_target
+            if use_p2n3 is not None:
+                kwargs["use_p2n3"] = use_p2n3
             if use_p2n3_illum is not None:
                 kwargs["use_p2n3_illum"] = use_p2n3_illum
             if use_p2n3_edge is not None:
@@ -178,6 +181,8 @@ def build_yolo_model(
             kwargs["tone_pivot"] = tone_pivot
         if tone_glare_target is not None:
             kwargs["tone_glare_target"] = tone_glare_target
+        if use_p2n3 is not None:
+            kwargs["use_p2n3"] = use_p2n3
         if use_p2n3_illum is not None:
             kwargs["use_p2n3_illum"] = use_p2n3_illum
         if use_p2n3_edge is not None:

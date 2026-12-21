@@ -114,6 +114,7 @@ def build_eval_model(
         "tone_stem_hidden",
         "tone_pivot",
         "tone_glare_target",
+        "use_p2n3",
         "use_p2n3_illum",
         "use_p2n3_edge",
         "use_p2n3_pan_fusion",
@@ -138,6 +139,23 @@ def build_eval_model(
         if isinstance(sd, dict):
             keys = [k[7:] if isinstance(k, str) and k.startswith("module.") else k for k in sd]
             extra_kwargs["use_input_isp"] = any(isinstance(k, str) and k.startswith("input_adapter.") for k in keys)
+            has_p2n3 = any(
+                isinstance(k, str) and k.startswith(("model.17.p2_down.", "model.17.igscga.", "neck.attn_p3."))
+                for k in keys
+            )
+            extra_kwargs["use_p2n3"] = has_p2n3
+            extra_kwargs["use_p2n3_illum"] = any(
+                isinstance(k, str) and ("illum_enc." in k or "illum_scale." in k) for k in keys
+            )
+            extra_kwargs["use_p2n3_edge"] = any(
+                isinstance(k, str) and ("edge_enc." in k or "edge_proj." in k) for k in keys
+            )
+            extra_kwargs["use_p2n3_pan_fusion"] = any(
+                isinstance(k, str) and "pan_physics_fusion." in k for k in keys
+            )
+            extra_kwargs["use_p2n3_phys_c2psa"] = any(
+                isinstance(k, str) and "phys_c2psa." in k for k in keys
+            )
     model = build_yolo_model(
         model_name=model_name,
         num_classes=num_classes,
