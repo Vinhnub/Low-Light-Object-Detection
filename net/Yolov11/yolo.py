@@ -839,6 +839,8 @@ class DetectionModel(BaseModel):
         use_input_isp: bool = True,
         hdr_stem_hidden: int = 12,
         v3_hdr_stem: bool = True,
+        hdr_alpha_init: float = 0.15,
+        hdr_proj_init_std: float = 0.02,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -906,6 +908,8 @@ class DetectionModel(BaseModel):
                 in_channels=ch,
                 hidden_ch=hdr_stem_hidden,
                 hdr_norm=v3_hdr_stem,
+                hdr_alpha_init=hdr_alpha_init,
+                proj_init_std=hdr_proj_init_std,
             )
             if (use_input_isp and ch == 3)
             else None
@@ -1327,6 +1331,8 @@ class YOLOv11(nn.Module):
         use_input_isp: bool = True,
         hdr_stem_hidden: int = 12,
         v3_hdr_stem: bool = True,
+        hdr_alpha_init: float = 0.15,
+        hdr_proj_init_std: float = 0.02,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -1362,6 +1368,8 @@ class YOLOv11(nn.Module):
                 in_channels=in_channels,
                 hidden_ch=hdr_stem_hidden,
                 hdr_norm=v3_hdr_stem,
+                hdr_alpha_init=hdr_alpha_init,
+                proj_init_std=hdr_proj_init_std,
             )
             if (use_input_isp and in_channels == 3)
             else None

@@ -168,7 +168,7 @@ def train(epoch, backbone_frozen: bool = False):
     device = torch.device("cuda" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
-    aux_reg_acc = torch.zeros(3, device=device)  # [bn_align, tv, edge]
+    aux_reg_acc = torch.zeros(4, device=device)  # [bn_align, tv, edge, noise]
     pic_cnt = 0
     pic_last_10 = 0
     raw_model = de_parallel(model)
@@ -197,6 +197,7 @@ def train(epoch, backbone_frozen: bool = False):
         bn_align_loss = torch.zeros((), device=device, dtype=torch.float32)
         tv_loss = torch.zeros((), device=device, dtype=torch.float32)
         edge_loss = torch.zeros((), device=device, dtype=torch.float32)
+        noise_loss = torch.zeros((), device=device, dtype=torch.float32)
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
@@ -223,6 +224,11 @@ def train(epoch, backbone_frozen: bool = False):
                         edge_loss = popped_edge
                         if opt.isp_edge_weight > 0:
                             loss = loss + opt.isp_edge_weight * edge_loss
+                    popped_noise = input_adapter.pop_noise_loss()
+                    if popped_noise is not None:
+                        noise_loss = popped_noise
+                        if opt.isp_noise_weight > 0:
+                            loss = loss + opt.isp_noise_weight * noise_loss
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
@@ -253,6 +259,11 @@ def train(epoch, backbone_frozen: bool = False):
                     edge_loss = popped_edge
                     if opt.isp_edge_weight > 0:
                         loss = loss + opt.isp_edge_weight * edge_loss
+                popped_noise = input_adapter.pop_noise_loss()
+                if popped_noise is not None:
+                    noise_loss = popped_noise
+                    if opt.isp_noise_weight > 0:
+                        loss = loss + opt.isp_noise_weight * noise_loss
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
@@ -267,6 +278,7 @@ def train(epoch, backbone_frozen: bool = False):
         aux_reg_acc[0] += bn_align_loss.detach()
         aux_reg_acc[1] += tv_loss.detach()
         aux_reg_acc[2] += edge_loss.detach()
+        aux_reg_acc[3] += noise_loss.detach()
         iter_cnt += 1
         pic_cnt += 1
         pic_last_10 += 1
@@ -281,26 +293,30 @@ def train(epoch, backbone_frozen: bool = False):
                 "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
             }
             if bn_align_tracker is not None or (
-                input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0)
+                input_adapter is not None
+                and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0 or opt.isp_noise_weight > 0)
             ):
-                bna_avg, tv_avg, edge_avg = (aux_reg_acc / pic_cnt).detach().cpu().tolist()
+                bna_avg, tv_avg, edge_avg, noise_avg = (aux_reg_acc / pic_cnt).detach().cpu().tolist()
                 if bn_align_tracker is not None:
                     postfix["BNal"] = f"{bna_avg:.3f}"
                 if input_adapter is not None and opt.isp_tv_weight > 0:
                     postfix["TV"] = f"{tv_avg:.4f}"
                 if input_adapter is not None and opt.isp_edge_weight > 0:
                     postfix["Edge"] = f"{edge_avg:.4f}"
+                if input_adapter is not None and opt.isp_noise_weight > 0:
+                    postfix["Noise"] = f"{noise_avg:.4f}"
             pbar.set_postfix(postfix)
 
         if iter_cnt == train_len:
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
-            bna_avg, tv_avg, edge_avg = (aux_reg_acc / max(1, pic_cnt)).detach().cpu().tolist()
+            bna_avg, tv_avg, edge_avg, noise_avg = (aux_reg_acc / max(1, pic_cnt)).detach().cpu().tolist()
             last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
             aux_str = ""
             if bn_align_tracker is not None or (
-                input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0)
+                input_adapter is not None
+                and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0 or opt.isp_noise_weight > 0)
             ):
-                aux_str = f" | BNalign: {bna_avg:.4f} | TV: {tv_avg:.5f} | Edge: {edge_avg:.4f}"
+                aux_str = f" | BNalign: {bna_avg:.4f} | TV: {tv_avg:.5f} | Edge: {edge_avg:.4f} | Noise: {noise_avg:.4f}"
             print(
                 "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
@@ -484,6 +500,8 @@ def build_model(num_classes: int):
         use_input_isp=opt.use_input_isp,
         hdr_stem_hidden=opt.hdr_stem_hidden,
         v3_hdr_stem=opt.v3_hdr_stem,
+        hdr_alpha_init=opt.hdr_alpha_init,
+        hdr_proj_init_std=opt.hdr_proj_init_std,
         use_p2n3_illum=opt.use_p2n3_illum,
         use_p2n3_edge=opt.use_p2n3_edge,
         use_p2n3_pan_fusion=opt.use_p2n3_pan_fusion,
@@ -786,12 +804,15 @@ if __name__ == "__main__":
     raw_input_adapter = getattr(de_parallel(model), "input_adapter", None)
     if raw_input_adapter is not None:
         raw_input_adapter.compute_edge_loss = bool(opt.isp_edge_weight > 0)
+        raw_input_adapter.compute_noise_loss = bool(opt.isp_noise_weight > 0)
         isp_params = sum(p.numel() for p in raw_input_adapter.parameters())
         hooks_cnt = bn_align_tracker.num_hooks if bn_align_tracker is not None else 0
         print(
             f"===> [HDR Stem] AdaptiveDualRangeYCbCrStem active (params={isp_params:,}, "
-            f"hidden={opt.hdr_stem_hidden}, hdr_norm={opt.v3_hdr_stem}, lr_mult={opt.isp_lr_mult}, "
-            f"tv_w={opt.isp_tv_weight}, edge_w={opt.isp_edge_weight}, "
+            f"hidden={opt.hdr_stem_hidden}, hdr_norm={opt.v3_hdr_stem}, "
+            f"alpha_init={opt.hdr_alpha_init}, proj_std={opt.hdr_proj_init_std}, "
+            f"lr_mult={opt.isp_lr_mult}, tv_w={opt.isp_tv_weight}, "
+            f"edge_w={opt.isp_edge_weight}, noise_w={opt.isp_noise_weight}, "
             f"bn_align_w={opt.bn_align_weight}, bn_hooks={hooks_cnt} "
             f"across L0..L{max(0, opt.bn_align_layers - 1)})"
         )
@@ -863,8 +884,10 @@ if __name__ == "__main__":
         )
         f.write(
             f"input_isp: use={opt.use_input_isp} (hidden={opt.hdr_stem_hidden}, hdr_norm={opt.v3_hdr_stem}, "
+            f"alpha_init={opt.hdr_alpha_init}, proj_std={opt.hdr_proj_init_std}, "
             f"lr_mult={opt.isp_lr_mult}, bn_align_w={opt.bn_align_weight}, "
-            f"layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight}, edge_w={opt.isp_edge_weight})\n"
+            f"layers={opt.bn_align_layers}, tv_w={opt.isp_tv_weight}, edge_w={opt.isp_edge_weight}, "
+            f"noise_w={opt.isp_noise_weight})\n"
         )
         f.write(
             f"p2n3_physics: illum={opt.use_p2n3_illum} | edge={opt.use_p2n3_edge} | "

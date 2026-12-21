@@ -118,6 +118,8 @@ def build_yolo_model(
     use_input_isp: Optional[bool] = None,
     hdr_stem_hidden: Optional[int] = None,
     v3_hdr_stem: Optional[bool] = None,
+    hdr_alpha_init: Optional[float] = None,
+    hdr_proj_init_std: Optional[float] = None,
     use_p2n3_illum: Optional[bool] = None,
     use_p2n3_edge: Optional[bool] = None,
     use_p2n3_pan_fusion: Optional[bool] = None,
@@ -144,6 +146,10 @@ def build_yolo_model(
                 kwargs["hdr_stem_hidden"] = hdr_stem_hidden
             if v3_hdr_stem is not None:
                 kwargs["v3_hdr_stem"] = v3_hdr_stem
+            if hdr_alpha_init is not None:
+                kwargs["hdr_alpha_init"] = hdr_alpha_init
+            if hdr_proj_init_std is not None:
+                kwargs["hdr_proj_init_std"] = hdr_proj_init_std
             if use_p2n3_illum is not None:
                 kwargs["use_p2n3_illum"] = use_p2n3_illum
             if use_p2n3_edge is not None:
@@ -173,6 +179,10 @@ def build_yolo_model(
             kwargs["hdr_stem_hidden"] = hdr_stem_hidden
         if v3_hdr_stem is not None:
             kwargs["v3_hdr_stem"] = v3_hdr_stem
+        if hdr_alpha_init is not None:
+            kwargs["hdr_alpha_init"] = hdr_alpha_init
+        if hdr_proj_init_std is not None:
+            kwargs["hdr_proj_init_std"] = hdr_proj_init_std
         if use_p2n3_illum is not None:
             kwargs["use_p2n3_illum"] = use_p2n3_illum
         if use_p2n3_edge is not None:

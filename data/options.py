@@ -200,8 +200,8 @@ def option():
     parser.add_argument(
         "--unfreeze_isp_lr_mult",
         type=float,
-        default=0.0,
-        help="Optional LR multiplier override applied to AdaptiveDualRangeYCbCrStem once backbone unfreezes (e.g. 1.0 to gently stabilize stem after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult)",
+        default=1.5,
+        help="Optional LR multiplier override applied to AdaptiveDualRangeYCbCrStem once backbone unfreezes (e.g. 1.5 to gently stabilize stem after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult; default: 1.5)",
     )
     parser.add_argument(
         "--use_input_isp",
@@ -222,10 +222,22 @@ def option():
         help="Enable analytic soft-knee highlight roll-off + local shadow lift (hdr_alpha) in AdaptiveDualRangeYCbCrStem (default: True)",
     )
     parser.add_argument(
+        "--hdr_alpha_init",
+        type=float,
+        default=0.15,
+        help="Initial value for AdaptiveDualRangeYCbCrStem.hdr_alpha (0.0 restores zero-init; default: 0.15)",
+    )
+    parser.add_argument(
+        "--hdr_proj_init_std",
+        type=float,
+        default=0.02,
+        help="Gaussian std for AdaptiveDualRangeYCbCrStem.proj.weight to break zero-init saddle point (0.0 restores zero-init; bias stays 0.0; default: 0.02)",
+    )
+    parser.add_argument(
         "--bn_align_weight",
         type=float,
-        default=0.0,
-        help="Weight for FrozenBNAlignmentTracker loss aligning early backbone stats to COCO running stats (0 disables; default: 0.0)",
+        default=0.02,
+        help="Weight for FrozenBNAlignmentTracker loss aligning early backbone stats to COCO running stats (0 disables; default: 0.02)",
     )
     parser.add_argument(
         "--bn_align_layers",
@@ -236,20 +248,26 @@ def option():
     parser.add_argument(
         "--isp_tv_weight",
         type=float,
-        default=0.0,
-        help="Spatial Total Variation smoothness regularization weight for AdaptiveDualRangeYCbCrStem 1/4-res delta map (0 disables; default: 0.0)",
+        default=0.01,
+        help="Spatial Total Variation smoothness regularization weight for AdaptiveDualRangeYCbCrStem 1/4-res delta map (0 disables; default: 0.01)",
     )
     parser.add_argument(
         "--isp_lr_mult",
         type=float,
-        default=1.0,
-        help="Learning rate multiplier for AdaptiveDualRangeYCbCrStem parameter group (default: 1.0)",
+        default=6.0,
+        help="Learning rate multiplier for AdaptiveDualRangeYCbCrStem parameter group (default: 6.0)",
     )
     parser.add_argument(
         "--isp_edge_weight",
         type=float,
-        default=0.0,
-        help="Edge orientation & sharpness preservation regularization weight for AdaptiveDualRangeYCbCrStem (0 disables; default: 0.0)",
+        default=0.02,
+        help="Edge orientation & sharpness preservation regularization weight for AdaptiveDualRangeYCbCrStem (0 disables; default: 0.02)",
+    )
+    parser.add_argument(
+        "--isp_noise_weight",
+        type=float,
+        default=0.02,
+        help="One-sided dark flat background noise amplification regularization weight for AdaptiveDualRangeYCbCrStem (0 disables; default: 0.02)",
     )
     parser.add_argument(
         "--use_p2n3_illum",

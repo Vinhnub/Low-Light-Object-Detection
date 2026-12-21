@@ -2004,13 +2004,19 @@ class GlareAwareC2PSAAdapter(nn.Module):
 
 class AdaptiveDualRangeYCbCrStem(nn.Module):
     """
-    BN-free, zero-initialized FP32 Dual-Range YCbCr Illumination & Chroma Stem Adapter
-    (ported from A1 `v3_hdr_stem`, upgraded with GroupNorm, replicate padding, and letterbox masking).
+    BN-free FP32 Dual-Range YCbCr Illumination & Chroma Stem Adapter
+    (ported from A1 `v3_hdr_stem`, upgraded with GroupNorm, replicate padding, letterbox masking,
+    saddle-point-breaking near-identity initialization, and illumination-gated base-detail dark
+    noise suppression).
     Computes BT.601 Y/Cb/Cr and dual-range (deep shadow log boost + Reinhard glare suppression)
-    cues at 1/4 spatial resolution, predicting per-channel affine gain + bias at exact zero-init
-    residual identity.
+    cues at 1/4 spatial resolution, predicting per-channel affine gain + bias initialized gently
+    near identity (`proj_init_std=0.02`, zero bias) so gradients flow into `body` from step 0.
     When `hdr_norm=True` (V3), adds an analytic Soft-Knee Highlight Roll-Off + Local Weber Shadow
-    Lift path gated by zero-init `hdr_alpha` (direct 1st-order gradient from step 0).
+    Lift path gated by `hdr_alpha` (`hdr_alpha_init=0.15` by default; pass `0.0` with
+    `proj_init_std=0.0` for exact identity). Base-detail decomposition prevents shadow lifting
+    from amplifying flat dark ISO/shot noise, and an optional one-sided dark-flat noise
+    regularization loss (`compute_noise_loss` / `pop_noise_loss()`) penalizes residual high-
+    frequency noise amplification in smooth dark background regions.
     """
 
     def __init__(
@@ -2018,6 +2024,8 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
         in_channels: int = 3,
         hidden_ch: int = 12,
         hdr_norm: bool = True,
+        hdr_alpha_init: float = 0.15,
+        proj_init_std: float = 0.02,
     ):
         super().__init__()
         self.is_new_module = True
@@ -2025,11 +2033,12 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
         self.hidden_ch = int(hidden_ch)
         self.hdr_norm = bool(hdr_norm)
         self.compute_edge_loss: bool = False
+        self.compute_noise_loss: bool = False
 
         self.raw_k_dark = nn.Parameter(torch.tensor(8.0))
         self.raw_k_glare = nn.Parameter(torch.tensor(-0.18))
         self.hdr_alpha: Optional[nn.Parameter] = (
-            nn.Parameter(torch.tensor(0.0)) if self.hdr_norm else None
+            nn.Parameter(torch.tensor(float(hdr_alpha_init))) if self.hdr_norm else None
         )
 
         gn = 4 if self.hidden_ch % 4 == 0 else 1
@@ -2059,7 +2068,10 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.proj = nn.Conv2d(self.hidden_ch, 6, kernel_size=1, bias=True)
-        nn.init.zeros_(self.proj.weight)
+        if float(proj_init_std) > 0.0:
+            nn.init.normal_(self.proj.weight, mean=0.0, std=float(proj_init_std))
+        else:
+            nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
         self.register_buffer(
@@ -2083,10 +2095,20 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
             ).view(1, 1, 3, 3),
             persistent=False,
         )
+        self.register_buffer(
+            "_gauss3",
+            torch.tensor(
+                [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
+                dtype=torch.float32,
+            ).view(1, 1, 3, 3)
+            / 16.0,
+            persistent=False,
+        )
 
         self._last_delta_map: Optional[torch.Tensor] = None
         self._last_valid_mask_low: Optional[torch.Tensor] = None
         self._last_edge_loss: Optional[torch.Tensor] = None
+        self._last_noise_loss: Optional[torch.Tensor] = None
         self.last_valid_mask: Optional[torch.Tensor] = None
 
     @staticmethod
@@ -2159,11 +2181,45 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
         w_edge = valid_int * mag_in.detach()
         loss_dir = ((1.0 - cos_sim) * w_edge).sum() / w_edge.sum().clamp(min=1e-4)
 
-        w_sharp = w_edge * (y_in.detach() < 0.85).float()
+        w_sharp = w_edge * ((y_in.detach() < 0.85) & (mag_in.detach() > 0.02)).float()
         loss_sharp = (
             F.relu(1.0 - mag_out / (mag_in.detach() + 1e-3)) * w_sharp
         ).sum() / w_sharp.sum().clamp(min=1e-4)
         return loss_dir + loss_sharp
+
+    def _compute_dark_noise_loss(
+        self, x_in: torch.Tensor, x_out: torch.Tensor, valid_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """One-sided penalty preventing high-frequency noise amplification in flat dark regions."""
+        _, _, h, w = x_in.shape
+        if min(h, w) >= 5:
+            valid_int = -F.max_pool2d(-valid_mask, kernel_size=5, stride=1, padding=2)
+            if valid_int.sum() < 16.0:
+                valid_int = valid_mask
+        else:
+            valid_int = valid_mask
+
+        y_in = (x_in * self._rgb_to_y).sum(dim=1, keepdim=True)
+        y_out = (x_out * self._rgb_to_y).sum(dim=1, keepdim=True)
+
+        y_in_p = F.pad(y_in, (1, 1, 1, 1), mode="replicate")
+        gx_in = F.conv2d(y_in_p, self._sobel_x)
+        gy_in = F.conv2d(y_in_p, self._sobel_y)
+        mag_in = torch.sqrt(gx_in.pow(2) + gy_in.pow(2) + 1e-6)
+
+        w_dark = (1.0 - y_in.detach() / 0.25).clamp(0.0, 1.0).pow(2)
+        edge_ref = mag_in.detach().mean(dim=(2, 3), keepdim=True).clamp(min=0.02)
+        w_flat = torch.exp(-(mag_in.detach() / (0.5 * edge_ref)).pow(2))
+        w_dark_flat = valid_int * w_dark * w_flat
+
+        y_in_s = F.conv2d(F.pad(y_in, (1, 1, 1, 1), mode="replicate"), self._gauss3)
+        y_out_s = F.conv2d(F.pad(y_out, (1, 1, 1, 1), mode="replicate"), self._gauss3)
+        hp_in = torch.sqrt((y_in - y_in_s).pow(2) + 1e-8).detach()
+        hp_out = torch.sqrt((y_out - y_out_s).pow(2) + 1e-8)
+        excess = F.relu(hp_out - hp_in)
+        return (
+            (excess / (hp_in + 2e-3)) * w_dark_flat
+        ).sum() / w_dark_flat.sum().clamp(min=1e-4)
 
     def pop_tv_loss(self) -> Optional[torch.Tensor]:
         """Return and clear spatial Total Variation smoothness loss on valid 1/4-res delta map pixels."""
@@ -2201,6 +2257,12 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
         self._last_edge_loss = None
         self.last_valid_mask = None
         return edge_loss
+
+    def pop_noise_loss(self) -> Optional[torch.Tensor]:
+        """Return and clear one-sided dark flat background noise amplification loss."""
+        noise_loss = self._last_noise_loss
+        self._last_noise_loss = None
+        return noise_loss
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
@@ -2260,31 +2322,68 @@ class AdaptiveDualRangeYCbCrStem(nn.Module):
             else:
                 delta = delta_low
 
-            x_base = xf
+            gauss_w = self._gauss3.expand(xf.shape[1], 1, 3, 3)
+            xf_smooth = F.conv2d(
+                F.pad(xf, (1, 1, 1, 1), mode="replicate"),
+                gauss_w,
+                groups=xf.shape[1],
+            )
+            xf_detail = xf - xf_smooth
+
+            l_full = F.interpolate(l_loc, size=(h_in, w_in), mode="bilinear", align_corners=False)
+            dark_w = (1.0 - l_full).clamp(0.0, 1.0).pow(2)
+            detail_luma = (xf_detail.abs() * self._rgb_to_y).sum(dim=1, keepdim=True)
+            noise_tau = 0.018 * dark_w
+            edge_conf = detail_luma / (detail_luma + noise_tau + 1e-5)
+            edge_conf2 = edge_conf.pow(2)
+
             if self.hdr_norm and self.hdr_alpha is not None:
-                l_full = F.interpolate(l_loc, size=(h_in, w_in), mode="bilinear", align_corners=False)
+                y_s = (xf_smooth * self._rgb_to_y).sum(dim=1, keepdim=True).clamp(0.0, 1.0)
                 # Soft-knee highlight roll-off above tau=0.60 (suppresses LED billboard saturation)
                 tau = 0.60
                 y_comp = torch.where(
-                    y > tau,
-                    tau + (1.0 - tau) * 0.60 * torch.tanh((y - tau) / (1.0 - tau + 1e-4)),
-                    y,
+                    y_s > tau,
+                    tau + (1.0 - tau) * 0.60 * torch.tanh((y_s - tau) / (1.0 - tau + 1e-4)),
+                    y_s,
                 )
                 # Local shadow lift using smooth 1/4-res illumination field
-                gamma_loc = 1.0 - 0.48 * (1.0 - l_full).clamp(0.0, 1.0).pow(2)
+                gamma_loc = 1.0 - 0.48 * dark_w
                 y_hdr = y_comp.clamp(1e-5, 1.0).pow(gamma_loc)
-                scale = (y_hdr / (y + 1e-3)).clamp(0.45, 2.60)
-                x_hdr = (xf * scale).clamp(0.0, 1.0)
-                x_base = xf + torch.tanh(self.hdr_alpha) * (x_hdr - xf)
+                scale = (y_hdr / (y_s + 1e-3)).clamp(0.45, 2.60)
+                alpha_h = torch.tanh(self.hdr_alpha)
+                base_s = 1.0 + alpha_h * (scale - 1.0)
+                hdr_detail_scale = torch.where(
+                    scale > 1.0,
+                    1.0 + (scale - 1.0) * edge_conf2,
+                    scale,
+                )
+                base_d = 1.0 + alpha_h * (hdr_detail_scale - 1.0)
+            else:
+                base_s = 1.0
+                base_d = 1.0
 
             gain = 1.0 + 0.6 * torch.tanh(delta[:, :3])
+            gain_detail = torch.where(gain > 1.0, 1.0 + (gain - 1.0) * edge_conf2, gain)
             bias = 0.25 * torch.tanh(delta[:, 3:6])
-            out = (x_base * gain + bias).clamp(0.0, 1.0)
+            eff_lift = (base_s * gain.mean(dim=1, keepdim=True) - 1.0).clamp(min=0.0)
+            noise_damp = (
+                1.0 - 0.80 * dark_w * (1.0 - edge_conf) * eff_lift.clamp(max=1.0)
+            ).clamp(min=0.35)
+            out = (
+                xf_smooth * (base_s * gain)
+                + xf_detail * (base_d * gain_detail * noise_damp)
+                + bias
+            ).clamp(0.0, 1.0)
             out = torch.where(valid_mask > 0.5, out, xf)
 
             self._last_edge_loss = (
                 self._compute_edge_loss(xf, out, valid_mask)
                 if (self.training and self.compute_edge_loss)
+                else None
+            )
+            self._last_noise_loss = (
+                self._compute_dark_noise_loss(xf, out, valid_mask)
+                if (self.training and self.compute_noise_loss)
                 else None
             )
         return out.to(x.dtype)
