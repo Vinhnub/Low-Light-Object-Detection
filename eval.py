@@ -109,6 +109,23 @@ def build_eval_model(
     num_classes = num_classes or 12
 
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
+    if cfg_path is None and isinstance(ckpt_meta, dict):
+        saved_cfg = ckpt_meta.get("cfg", "")
+        if isinstance(saved_cfg, str) and saved_cfg:
+            if os.path.exists(saved_cfg):
+                cfg_path = saved_cfg
+            else:
+                alt_cfg = Path(__file__).parent / "net" / "Yolov11" / "configs" / Path(saved_cfg).name
+                if alt_cfg.exists():
+                    cfg_path = str(alt_cfg)
+        if cfg_path is None and model_name in {"yolov11s", "yolo11s"}:
+            sd = ckpt_meta.get("state_dict")
+            if isinstance(sd, dict) and any(k.startswith("model.23.cv2.") for k in sd) and not any(
+                k.startswith("model.24.") for k in sd
+            ):
+                base_cfg = Path(__file__).parent / "net" / "Yolov11" / "configs" / "yolov11s_base.yaml"
+                if base_cfg.exists():
+                    cfg_path = str(base_cfg)
     _valid_p2n3_keys = {
         "use_input_isp",
         "isp_num_curves",

@@ -419,10 +419,12 @@ def checkpoint(epoch: int, lr=None, tag=None):
     raw_m = get_model_module(model)
     eval_m = ema.ema if (ema is not None) else raw_m
     p2n3_cfg = getattr(raw_m, "p2n3_cfg", None)
+    cfg_rel = opt.cfg if opt.cfg else ""
     if tag is not None:
         checkpoint_dict = {
             "epoch": epoch,
             "model_name": opt.model,
+            "cfg": cfg_rel,
             "num_classes": len(class_names),
             "p2n3_cfg": p2n3_cfg,
             "state_dict": eval_m.state_dict(),
@@ -432,6 +434,7 @@ def checkpoint(epoch: int, lr=None, tag=None):
         checkpoint_dict = {
             "epoch": epoch,
             "model_name": opt.model,
+            "cfg": cfg_rel,
             "num_classes": len(class_names),
             "p2n3_cfg": p2n3_cfg,
             "state_dict": eval_m.state_dict(),
@@ -982,7 +985,8 @@ if __name__ == "__main__":
         init_lr = resume_lr if resume_lr is not None else opt.lr
         with open(metrics_md_path, "w", encoding="utf-8") as f:
             f.write(f"dataset: {opt.dataset}\n")
-            f.write(f"model: {opt.model} (modular={opt.modular}, world_size={get_world_size()})\n")
+            cfg_note = f", cfg={os.path.basename(opt.cfg)}" if opt.cfg else ""
+            f.write(f"model: {opt.model} (modular={opt.modular}{cfg_note}, world_size={get_world_size()})\n")
             f.write(f"num_classes: {len(class_names)}\n")
             f.write(f"optimizer: {opt.optimizer}\n")
             f.write(f"lr: {init_lr}\n")

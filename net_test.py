@@ -37,6 +37,7 @@ def _str2bool(v):
 def benchmark_model(
     model_name: str = "yolov5n",
     num_classes: int = 12,
+    cfg: str = "",
     modular: bool = False,
     img_size: int = 640,
     warmup: int = 50,
@@ -49,10 +50,12 @@ def benchmark_model(
     p2n3_alpha_init: float = 0.1,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg_path = cfg if cfg else None
     model = build_yolo_model(
         model_name=model_name,
         num_classes=num_classes,
         in_channels=3,
+        cfg=cfg_path,
         modular=modular,
         use_input_isp=use_input_isp,
         use_p2n3_illum=use_p2n3_illum,
@@ -107,6 +110,7 @@ if __name__ == "__main__":
         help="Model to benchmark ('all' tests yolov5n, yolov11n, yolov26n)",
     )
     parser.add_argument("--num_classes", type=int, default=12)
+    parser.add_argument("--cfg", type=str, default="", help="Optional custom model YAML path (e.g. net/Yolov11/configs/yolov11s_base.yaml)")
     parser.add_argument("--modular", action="store_true")
     parser.add_argument("--imgSize", type=int, default=640)
     parser.add_argument("--warmup", type=int, default=30)
@@ -126,6 +130,7 @@ if __name__ == "__main__":
         benchmark_model(
             model_name=m_name,
             num_classes=args.num_classes,
+            cfg=args.cfg,
             modular=args.modular,
             img_size=args.imgSize,
             warmup=args.warmup,
