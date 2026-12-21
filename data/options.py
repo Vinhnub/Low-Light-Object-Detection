@@ -201,37 +201,31 @@ def option():
         "--unfreeze_isp_lr_mult",
         type=float,
         default=1.5,
-        help="Optional LR multiplier override applied to AdaptiveDualRangeYCbCrStem once backbone unfreezes (e.g. 1.5 to gently stabilize stem after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult; default: 1.5)",
+        help="Optional LR multiplier override applied to DynamicRangeToneStem once backbone unfreezes (e.g. 1.5 to gently stabilize stem after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult; default: 1.5)",
     )
     parser.add_argument(
         "--use_input_isp",
         type=_str2bool,
         default=True,
-        help="Enable BN-free AdaptiveDualRangeYCbCrStem before YOLOv11 backbone (default: True)",
+        help="Enable BN-free DynamicRangeToneStem before YOLOv11 backbone (default: True)",
     )
     parser.add_argument(
-        "--hdr_stem_hidden",
+        "--tone_stem_hidden",
         type=int,
-        default=12,
-        help="Hidden channel width of AdaptiveDualRangeYCbCrStem 1/4-res conv body (default: 12)",
+        default=8,
+        help="Hidden channel width of DynamicRangeToneStem 1/8-res predictor (default: 8)",
     )
     parser.add_argument(
-        "--v3_hdr_stem",
-        type=_str2bool,
-        default=True,
-        help="Enable analytic soft-knee highlight roll-off + local shadow lift (hdr_alpha) in AdaptiveDualRangeYCbCrStem (default: True)",
-    )
-    parser.add_argument(
-        "--hdr_alpha_init",
+        "--tone_pivot",
         type=float,
-        default=0.15,
-        help="Initial value for AdaptiveDualRangeYCbCrStem.hdr_alpha (0.0 restores zero-init; default: 0.15)",
+        default=0.45,
+        help="Initial learnable neutral luminance pivot L0 in [0.30, 0.55] for DynamicRangeToneStem (default: 0.45)",
     )
     parser.add_argument(
-        "--hdr_proj_init_std",
+        "--tone_glare_target",
         type=float,
-        default=0.02,
-        help="Gaussian std for AdaptiveDualRangeYCbCrStem.proj.weight to break zero-init saddle point (0.0 restores zero-init; bias stays 0.0; default: 0.02)",
+        default=0.70,
+        help="Highlight ceiling target for relative glare compression loss on dark scenes in DynamicRangeToneStem (default: 0.70)",
     )
     parser.add_argument(
         "--bn_align_weight",
@@ -249,25 +243,19 @@ def option():
         "--isp_tv_weight",
         type=float,
         default=0.01,
-        help="Spatial Total Variation smoothness regularization weight for AdaptiveDualRangeYCbCrStem 1/4-res delta map (0 disables; default: 0.01)",
+        help="Spatial Total Variation smoothness regularization weight for DynamicRangeToneStem 1/8-res alpha map (0 disables; default: 0.01)",
     )
     parser.add_argument(
         "--isp_lr_mult",
         type=float,
         default=6.0,
-        help="Learning rate multiplier for AdaptiveDualRangeYCbCrStem parameter group (default: 6.0)",
+        help="Learning rate multiplier for DynamicRangeToneStem parameter group (default: 6.0)",
     )
     parser.add_argument(
-        "--isp_edge_weight",
+        "--isp_glare_weight",
         type=float,
-        default=0.02,
-        help="Edge orientation & sharpness preservation regularization weight for AdaptiveDualRangeYCbCrStem (0 disables; default: 0.02)",
-    )
-    parser.add_argument(
-        "--isp_noise_weight",
-        type=float,
-        default=0.02,
-        help="One-sided dark flat background noise amplification regularization weight for AdaptiveDualRangeYCbCrStem (0 disables; default: 0.02)",
+        default=0.05,
+        help="Relative glare compression regularization weight for over-bright regions in dark scenes (0 disables; default: 0.05)",
     )
     parser.add_argument(
         "--use_p2n3_illum",

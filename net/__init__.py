@@ -116,10 +116,9 @@ def build_yolo_model(
     modular: bool = False,
     end2end: Optional[bool] = None,
     use_input_isp: Optional[bool] = None,
-    hdr_stem_hidden: Optional[int] = None,
-    v3_hdr_stem: Optional[bool] = None,
-    hdr_alpha_init: Optional[float] = None,
-    hdr_proj_init_std: Optional[float] = None,
+    tone_stem_hidden: Optional[int] = None,
+    tone_pivot: Optional[float] = None,
+    tone_glare_target: Optional[float] = None,
     use_p2n3_illum: Optional[bool] = None,
     use_p2n3_edge: Optional[bool] = None,
     use_p2n3_pan_fusion: Optional[bool] = None,
@@ -142,14 +141,12 @@ def build_yolo_model(
             kwargs = {"cfg": cfg, "ch": in_channels, "nc": num_classes}
             if use_input_isp is not None:
                 kwargs["use_input_isp"] = use_input_isp
-            if hdr_stem_hidden is not None:
-                kwargs["hdr_stem_hidden"] = hdr_stem_hidden
-            if v3_hdr_stem is not None:
-                kwargs["v3_hdr_stem"] = v3_hdr_stem
-            if hdr_alpha_init is not None:
-                kwargs["hdr_alpha_init"] = hdr_alpha_init
-            if hdr_proj_init_std is not None:
-                kwargs["hdr_proj_init_std"] = hdr_proj_init_std
+            if tone_stem_hidden is not None:
+                kwargs["tone_stem_hidden"] = tone_stem_hidden
+            if tone_pivot is not None:
+                kwargs["tone_pivot"] = tone_pivot
+            if tone_glare_target is not None:
+                kwargs["tone_glare_target"] = tone_glare_target
             if use_p2n3_illum is not None:
                 kwargs["use_p2n3_illum"] = use_p2n3_illum
             if use_p2n3_edge is not None:
@@ -175,14 +172,12 @@ def build_yolo_model(
     if family == "yolov11":
         if use_input_isp is not None:
             kwargs["use_input_isp"] = use_input_isp
-        if hdr_stem_hidden is not None:
-            kwargs["hdr_stem_hidden"] = hdr_stem_hidden
-        if v3_hdr_stem is not None:
-            kwargs["v3_hdr_stem"] = v3_hdr_stem
-        if hdr_alpha_init is not None:
-            kwargs["hdr_alpha_init"] = hdr_alpha_init
-        if hdr_proj_init_std is not None:
-            kwargs["hdr_proj_init_std"] = hdr_proj_init_std
+        if tone_stem_hidden is not None:
+            kwargs["tone_stem_hidden"] = tone_stem_hidden
+        if tone_pivot is not None:
+            kwargs["tone_pivot"] = tone_pivot
+        if tone_glare_target is not None:
+            kwargs["tone_glare_target"] = tone_glare_target
         if use_p2n3_illum is not None:
             kwargs["use_p2n3_illum"] = use_p2n3_illum
         if use_p2n3_edge is not None:

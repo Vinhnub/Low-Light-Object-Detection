@@ -111,8 +111,9 @@ def build_eval_model(
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     _valid_p2n3_keys = {
         "use_input_isp",
-        "hdr_stem_hidden",
-        "v3_hdr_stem",
+        "tone_stem_hidden",
+        "tone_pivot",
+        "tone_glare_target",
         "use_p2n3_illum",
         "use_p2n3_edge",
         "use_p2n3_pan_fusion",
@@ -137,7 +138,6 @@ def build_eval_model(
         if isinstance(sd, dict):
             keys = [k[7:] if isinstance(k, str) and k.startswith("module.") else k for k in sd]
             extra_kwargs["use_input_isp"] = any(isinstance(k, str) and k.startswith("input_adapter.") for k in keys)
-            extra_kwargs["v3_hdr_stem"] = any(isinstance(k, str) and "hdr_alpha" in k for k in keys)
     model = build_yolo_model(
         model_name=model_name,
         num_classes=num_classes,

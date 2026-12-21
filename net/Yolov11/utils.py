@@ -89,7 +89,7 @@ def smart_optimizer(
     and weight decay (`wd` on Conv/Linear weights, `no_wd` on Norm weights, biases,
     and standalone `nn.Parameter` attributes such as `SAB.temperature` / `gamma`).
     Newly added SAB/Edge modules inside the backbone stay in `neck_head`,
-    `AdaptiveDualRangeYCbCrStem` parameters get their own `input_isp` tier scaled by `isp_lr_mult`,
+    `DynamicRangeToneStem` parameters get their own `input_isp` tier scaled by `isp_lr_mult`,
     and pretrained `backbone` parameters are scaled by `backbone_lr_mult` for gentle Stage-2 unfreezing.
     """
     raw_model = de_parallel(model)
@@ -101,7 +101,7 @@ def smart_optimizer(
     isp_param_ids = set()
     new_param_ids = set()
     for mod in raw_model.modules():
-        if type(mod).__name__ == "AdaptiveDualRangeYCbCrStem":
+        if type(mod).__name__ == "DynamicRangeToneStem":
             for p in mod.parameters():
                 isp_param_ids.add(id(p))
         if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
@@ -110,7 +110,7 @@ def smart_optimizer(
             "EdgeExtractor",
             "IGSCGA",
             "LateralP2N3IGSCGA",
-            "AdaptiveDualRangeYCbCrStem",
+            "DynamicRangeToneStem",
         }:
             for p in mod.parameters():
                 new_param_ids.add(id(p))
@@ -254,7 +254,7 @@ def _register_ultralytics_unpickle_aliases() -> None:
         "SAB",
         "IGSCGA",
         "LateralP2N3IGSCGA",
-        "AdaptiveDualRangeYCbCrStem",
+        "DynamicRangeToneStem",
         "LayerNorm2d",
         "DFL",
         "EdgeSAB",
@@ -895,7 +895,7 @@ class FrozenBNAlignmentTracker:
                     "EdgeExtractor",
                     "IGSCGA",
                     "LateralP2N3IGSCGA",
-                    "AdaptiveDualRangeYCbCrStem",
+                    "DynamicRangeToneStem",
                 }:
                     for sub in mod.modules():
                         if isinstance(sub, nn.modules.batchnorm._BatchNorm):

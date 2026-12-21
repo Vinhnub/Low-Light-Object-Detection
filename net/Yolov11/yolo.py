@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from .common import (
-    AdaptiveDualRangeYCbCrStem,
+    DynamicRangeToneStem,
     C1,
     C2,
     C2PSA,
@@ -653,7 +653,7 @@ def parse_model(
         "EdgeSAB": EdgeSAB,
         "IGSCGA": IGSCGA,
         "LateralP2N3IGSCGA": LateralP2N3IGSCGA,
-        "AdaptiveDualRangeYCbCrStem": AdaptiveDualRangeYCbCrStem,
+        "DynamicRangeToneStem": DynamicRangeToneStem,
         "LayerNorm2d": LayerNorm2d,
         "Concat": Concat,
         "Proto": Proto,
@@ -837,10 +837,9 @@ class DetectionModel(BaseModel):
         ch: int = 3,
         nc: Optional[int] = None,
         use_input_isp: bool = True,
-        hdr_stem_hidden: int = 12,
-        v3_hdr_stem: bool = True,
-        hdr_alpha_init: float = 0.15,
-        hdr_proj_init_std: float = 0.02,
+        tone_stem_hidden: int = 8,
+        tone_pivot: float = 0.45,
+        tone_glare_target: float = 0.70,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -888,8 +887,9 @@ class DetectionModel(BaseModel):
 
         self.p2n3_cfg: Dict[str, Any] = {
             "use_input_isp": bool(use_input_isp),
-            "hdr_stem_hidden": int(hdr_stem_hidden),
-            "v3_hdr_stem": bool(v3_hdr_stem),
+            "tone_stem_hidden": int(tone_stem_hidden),
+            "tone_pivot": float(tone_pivot),
+            "tone_glare_target": float(tone_glare_target),
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
@@ -904,12 +904,11 @@ class DetectionModel(BaseModel):
         }
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch, p2n3_kwargs=p2n3_kwargs)
         self.input_adapter = (
-            AdaptiveDualRangeYCbCrStem(
+            DynamicRangeToneStem(
                 in_channels=ch,
-                hidden_ch=hdr_stem_hidden,
-                hdr_norm=v3_hdr_stem,
-                hdr_alpha_init=hdr_alpha_init,
-                proj_init_std=hdr_proj_init_std,
+                hidden_ch=tone_stem_hidden,
+                pivot=tone_pivot,
+                glare_target=tone_glare_target,
             )
             if (use_input_isp and ch == 3)
             else None
@@ -1329,10 +1328,9 @@ class YOLOv11(nn.Module):
         end2end: bool = False,
         inplace: bool = True,
         use_input_isp: bool = True,
-        hdr_stem_hidden: int = 12,
-        v3_hdr_stem: bool = True,
-        hdr_alpha_init: float = 0.15,
-        hdr_proj_init_std: float = 0.02,
+        tone_stem_hidden: int = 8,
+        tone_pivot: float = 0.45,
+        tone_glare_target: float = 0.70,
         use_p2n3_illum: bool = False,
         use_p2n3_edge: bool = False,
         use_p2n3_pan_fusion: bool = False,
@@ -1354,8 +1352,9 @@ class YOLOv11(nn.Module):
         self.inplace = inplace
         self.p2n3_cfg: Dict[str, Any] = {
             "use_input_isp": bool(use_input_isp),
-            "hdr_stem_hidden": int(hdr_stem_hidden),
-            "v3_hdr_stem": bool(v3_hdr_stem),
+            "tone_stem_hidden": int(tone_stem_hidden),
+            "tone_pivot": float(tone_pivot),
+            "tone_glare_target": float(tone_glare_target),
             "use_p2n3_illum": bool(use_p2n3_illum),
             "use_p2n3_edge": bool(use_p2n3_edge),
             "use_p2n3_pan_fusion": bool(use_p2n3_pan_fusion),
@@ -1364,12 +1363,11 @@ class YOLOv11(nn.Module):
         }
 
         self.input_adapter = (
-            AdaptiveDualRangeYCbCrStem(
+            DynamicRangeToneStem(
                 in_channels=in_channels,
-                hidden_ch=hdr_stem_hidden,
-                hdr_norm=v3_hdr_stem,
-                hdr_alpha_init=hdr_alpha_init,
-                proj_init_std=hdr_proj_init_std,
+                hidden_ch=tone_stem_hidden,
+                pivot=tone_pivot,
+                glare_target=tone_glare_target,
             )
             if (use_input_isp and in_channels == 3)
             else None
