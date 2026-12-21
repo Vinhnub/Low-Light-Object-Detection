@@ -523,4 +523,39 @@ def option():
         help="Maximum detections per image",
     )
 
+    # 7. Experiment foundation & compact LLOD-V1 options
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic seed (<0 for random)")
+    parser.add_argument(
+        "--coco_head_init",
+        type=_str2bool,
+        default=False,
+        help="Transfer matching COCO-80 Detect cv3 class head rows for overlapping ExDark-12 classes",
+    )
+    parser.add_argument("--llod_stem", type=_str2bool, default=False, help="Enable HDRDualRangeYCbCrStem")
+    parser.add_argument("--llod_hdr_norm", type=_str2bool, default=True, help="Enable soft-knee HDR path inside stem")
+    parser.add_argument("--llod_p2_bridge", type=_str2bool, default=False, help="Enable LosslessP2ToP3EdgeBridge")
+    parser.add_argument("--llod_contrast_gate", type=_str2bool, default=False, help="Enable DarkContrastGate at N3/N4/N5")
+    parser.add_argument("--new_lr_mult", type=float, default=1.0, help="LR multiplier for is_new_module tier")
+    parser.add_argument("--l2sp_weight", type=float, default=0.0, help="Decoupled L2-SP anchor weight toward COCO init")
+    parser.add_argument("--ema_decay", type=float, default=0.9999, help="ModelEMA target decay")
+    parser.add_argument("--ema_tau", type=float, default=2000.0, help="ModelEMA ramp-up tau")
+    parser.add_argument("--multi_scale", type=_str2bool, default=False, help="Enable DDP-synchronized multi-scale training")
+    parser.add_argument("--ms_min", type=int, default=480, help="Multi-scale minimum resolution")
+    parser.add_argument("--ms_max", type=int, default=768, help="Multi-scale maximum resolution")
+    parser.add_argument("--close_mosaic_epochs", type=int, default=15, help="Disable mosaic/multi-scale for last N epochs")
+    parser.add_argument(
+        "--per_image_gamma",
+        type=_str2bool,
+        default=True,
+        help="Apply per-image gamma on GPU only (disables CPU random_gamma to prevent double-gamma)",
+    )
+    parser.add_argument(
+        "--lowlight_noise",
+        type=float,
+        default=0.0,
+        help="Max heteroscedastic shot+read noise sigma applied on GPU with p=0.5 (0 disables)",
+    )
+    parser.add_argument("--eval_epoch0", type=_str2bool, default=False, help="Run Val eval at epoch 0 before training")
+    parser.add_argument("--save_all_snapshots", type=_str2bool, default=False, help="Save epoch_N.pth every snapshot")
+
     return parser

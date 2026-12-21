@@ -53,6 +53,7 @@ DEFAULT_AUG_HYP: Dict[str, Any] = {
     "fliplr": 0.5,
     "flipud": 0.0,
     "gamma": False,
+    "per_image_gamma": False,
     "start_gamma": 60,
     "end_gamma": 120,
     "cache_images": False,
@@ -494,8 +495,8 @@ class YOLODataset(Dataset):
             )
 
         if self.augment:
-            # Random Gamma curve for low-light illumination generalization
-            if hyp.get("gamma", False):
+            # Random Gamma curve for low-light illumination generalization (skip if GPU per-image gamma is active)
+            if hyp.get("gamma", False) and not hyp.get("per_image_gamma", False):
                 img = random_gamma(
                     img,
                     start_gamma=int(hyp.get("start_gamma", 60)),

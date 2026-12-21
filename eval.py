@@ -106,6 +106,7 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    llod_cfg = ckpt_meta.get("llod_cfg", None) if isinstance(ckpt_meta, dict) else None
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +114,7 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        llod_cfg=llod_cfg,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)

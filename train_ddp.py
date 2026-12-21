@@ -49,6 +49,9 @@ if opt.box_weight is None:
     _family = get_model_family(opt.cfg if opt.cfg else opt.model)
     opt.box_weight = 7.5 if _family in {"yolov11", "yolov26"} else 0.05
 
+EXDARK_COCO_INDICES = [1, 8, 39, 5, 2, 15, 56, 41, 16, 3, 0, 60]
+l2sp_anchors = {}
+
 
 def is_master() -> bool:
     """Kiểm tra xem process hiện tại có phải là rank 0 (master) không."""
@@ -71,15 +74,18 @@ def get_model_module(m: torch.nn.Module) -> torch.nn.Module:
 
 
 def seed_torch():
-    # Thêm rank vào seed để mỗi GPU có chuỗi ngẫu nhiên riêng cho augmentation nhưng có thể tái lập
-    seed = random.randint(1, 1000000) if is_master() else 0
-    if dist.is_initialized():
-        device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
-        seed_tensor = torch.tensor([seed], dtype=torch.long, device=device)
-        dist.broadcast(seed_tensor, src=0)
-        seed = int(seed_tensor.item()) + get_rank()
+    # Deterministic seed across ranks when opt.seed >= 0; random broadcast otherwise
+    if opt.seed >= 0:
+        seed = int(opt.seed) + get_rank()
     else:
-        seed = 42 + get_rank()
+        seed = random.randint(1, 1000000) if is_master() else 0
+        if dist.is_initialized():
+            device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+            seed_tensor = torch.tensor([seed], dtype=torch.long, device=device)
+            dist.broadcast(seed_tensor, src=0)
+            seed = int(seed_tensor.item()) + get_rank()
+        else:
+            seed = 42 + get_rank()
 
     random.seed(seed)
     np.random.seed(seed)
@@ -292,7 +298,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     model.train()
     keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
-        if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
+        if epoch > max(1, opt.nEpochs - opt.close_mosaic_epochs) and training_data_loader.dataset.mosaic:
             if is_master():
                 print(f"===> [Epoch {epoch}] Closing Mosaic augmentation for final fine-tuning.")
             training_data_loader.dataset.mosaic = False
@@ -302,6 +308,11 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     loss_items_last10 = torch.zeros(3, device=device)
     pic_cnt = 0
     pic_last_10 = 0
+    ms_choices = (
+        list(range(opt.ms_min, opt.ms_max + 1, 32))
+        if (opt.multi_scale and epoch <= max(1, opt.nEpochs - opt.close_mosaic_epochs))
+        else []
+    )
 
     train_len = len(training_data_loader)
     iter_cnt = 0
@@ -334,13 +345,39 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
 
-        # Random gamma illumination curve
+        # DDP-synchronized multi-scale resize
+        if ms_choices:
+            sz = random.choice(ms_choices) if is_master() else opt.imgSize
+            if dist.is_initialized():
+                sz_t = torch.tensor([sz], dtype=torch.long, device=device)
+                dist.broadcast(sz_t, src=0)
+                sz = int(sz_t.item())
+            if sz != imgs.shape[-1]:
+                imgs = torch.nn.functional.interpolate(
+                    imgs, size=(sz, sz), mode="bilinear", align_corners=False
+                )
+
+        # Gamma illumination curve (per-image on GPU prevents double-gamma & adds batch diversity)
         if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
+            if opt.per_image_gamma:
+                g = torch.empty((imgs.shape[0], 1, 1, 1), device=imgs.device).uniform_(
+                    opt.start_gamma / 100.0, opt.end_gamma / 100.0
+                )
+                imgs = imgs.clamp(1e-6, 1.0).pow(g)
+            else:
+                gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
+                imgs = imgs.clamp(1e-6, 1.0) ** gamma
+
+        # Heteroscedastic shot + read low-light noise augmentation
+        if opt.lowlight_noise > 0.0:
+            apply_mask = (torch.rand((imgs.shape[0], 1, 1, 1), device=imgs.device) < 0.5).to(imgs.dtype)
+            sigma = torch.empty((imgs.shape[0], 1, 1, 1), device=imgs.device).uniform_(0.0, opt.lowlight_noise)
+            noise = torch.randn_like(imgs) * sigma * (0.5 + 0.5 * torch.sqrt(imgs.clamp(1e-4, 1.0)))
+            imgs = (imgs + noise * apply_mask).clamp(0.0, 1.0)
 
         optimizer.zero_grad(set_to_none=True)
 
+        step_taken = True
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
@@ -351,8 +388,10 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
+            prev_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
+            step_taken = scaler.get_scale() >= prev_scale
         else:
             preds = model(imgs)
             loss, loss_items = criterion(preds, targets)
@@ -361,6 +400,18 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
             optimizer.step()
+
+        # Decoupled L2-SP update toward COCO-pretrained weights
+        if step_taken and l2sp_anchors and opt.l2sp_weight > 0.0:
+            with torch.no_grad():
+                for pg in optimizer.param_groups:
+                    if pg.get("tier") in {"backbone", "neck_head"}:
+                        alpha = pg["lr"] * opt.l2sp_weight
+                        if alpha > 0.0:
+                            for p in pg["params"]:
+                                anc = l2sp_anchors.get(id(p))
+                                if anc is not None and p.requires_grad:
+                                    p.add_(anc - p, alpha=alpha)
 
         if ema is not None:
             ema.update(model)
@@ -438,6 +489,7 @@ def checkpoint(epoch: int, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "llod_cfg": getattr(raw_m, "llod_cfg", None),
         "state_dict": eval_m.state_dict(),
         "model_state_dict": raw_m.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -582,9 +634,18 @@ def load_datasets():
 
 
 def build_model(local_rank: int, num_classes: int):
+    global l2sp_anchors
+    llod_cfg = None
+    if opt.llod_stem or opt.llod_p2_bridge or opt.llod_contrast_gate:
+        llod_cfg = {
+            "stem": bool(opt.llod_stem),
+            "hdr_norm": bool(opt.llod_hdr_norm),
+            "p2_bridge": bool(opt.llod_p2_bridge),
+            "contrast_gate": bool(opt.llod_contrast_gate),
+        }
     if is_master():
         print(
-            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})"
+            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, llod_cfg={llod_cfg})"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -594,6 +655,7 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        llod_cfg=llod_cfg,
     )
 
     if opt.gpu_mode:
@@ -621,13 +683,37 @@ def build_model(local_rank: int, num_classes: int):
         # Ensure rank 0 downloads first if auto-downloading
         if dist.is_initialized() and not is_master():
             dist.barrier()
+        coco_idx = (
+            EXDARK_COCO_INDICES
+            if (opt.coco_head_init and opt.dataset == "exdark" and not is_resume)
+            else None
+        )
         loaded_ckpt = load_yolo_checkpoint(
-            net, ckpt_path, model_name=opt.model, verbose=is_master()
+            net,
+            ckpt_path,
+            model_name=opt.model,
+            verbose=is_master(),
+            coco_class_indices=coco_idx,
         )
         if dist.is_initialized() and is_master():
             dist.barrier()
         if is_resume:
             checkpoint_data = loaded_ckpt
+
+    l2sp_anchors = {}
+    if opt.l2sp_weight > 0.0 and ckpt_path and not is_resume:
+        new_param_ids = set()
+        for mod in net.modules():
+            if getattr(mod, "is_new_module", False):
+                for p in mod.parameters():
+                    new_param_ids.add(id(p))
+        for p in net.parameters():
+            if p.ndim >= 2 and id(p) not in new_param_ids:
+                l2sp_anchors[id(p)] = p.detach().clone()
+        if is_master():
+            print(
+                f"===> [L2-SP] Anchored {len(l2sp_anchors)} pretrained weight tensors (weight={opt.l2sp_weight})"
+            )
 
     # Đồng bộ BatchNorm và bọc model bằng DistributedDataParallel khi chạy đa GPU
     if dist.is_initialized():
@@ -671,6 +757,7 @@ def make_scheduler(lr=None):
         momentum=opt.momentum,
         decay=opt.weight_decay,
         backbone_lr_mult=opt.backbone_lr_mult,
+        new_lr_mult=opt.new_lr_mult,
         verbose=is_master(),
     )
 
@@ -800,7 +887,7 @@ if __name__ == "__main__":
 
     criterion = init_loss()
     scaler = torch.amp.GradScaler("cuda", enabled=(opt.amp and opt.gpu_mode))
-    ema = ModelEMA(model) if opt.ema else None
+    ema = ModelEMA(model, decay=opt.ema_decay, tau=opt.ema_tau) if opt.ema else None
     if (
         ema is not None
         and checkpoint_data is not None
@@ -823,7 +910,9 @@ if __name__ == "__main__":
     best_map50 = 0.0
     best_map75 = 0.0
     best_map50_95 = 0.0
+    best_fitness = 0.0
     best_model_path = None
+    best_fitness_path = None
     last_model_path = None
 
     start_epoch = opt.start_epoch if opt.start_epoch > 0 else 0
@@ -872,7 +961,24 @@ if __name__ == "__main__":
                 f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
                 f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
             )
-            f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
+            f.write(
+                f"seed: {opt.seed} | coco_head_init: {opt.coco_head_init} | l2sp_weight: {opt.l2sp_weight} | "
+                f"new_lr_mult: {opt.new_lr_mult} | weight_decay: {opt.weight_decay}\n"
+            )
+            f.write(
+                f"llod: stem={opt.llod_stem} (hdr_norm={opt.llod_hdr_norm}) | "
+                f"p2_bridge={opt.llod_p2_bridge} | contrast_gate={opt.llod_contrast_gate}\n"
+            )
+            f.write(
+                f"ema: enabled={opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau}) | "
+                f"multi_scale={opt.multi_scale} ({opt.ms_min}..{opt.ms_max}) | "
+                f"close_mosaic={opt.close_mosaic_epochs}\n"
+            )
+            f.write(
+                f"mosaic: {opt.mosaic} | mixup: {opt.mixup} | gamma: {opt.gamma} "
+                f"(per_img={opt.per_image_gamma}, {opt.start_gamma}..{opt.end_gamma}) | "
+                f"lowlight_noise: {opt.lowlight_noise}\n\n"
+            )
             f.write(
                 f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
             )
@@ -918,6 +1024,63 @@ if __name__ == "__main__":
                 f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
             )
 
+    def run_val_eval(eval_net, desc_prefix: str = "Evaluating Validation Set"):
+        output_folder = f"{opt.dataset}_preds/"
+        pred_save_dir = os.path.join(opt.val_folder, output_folder)
+        if dist.is_initialized() and get_world_size() > 1:
+            for buf in eval_net.buffers():
+                dist.broadcast(buf, src=0)
+        local_preds = eval(
+            model=eval_net,
+            testing_data_loader=testing_data_loader,
+            model_path=None,
+            output_folder=pred_save_dir,
+            class_names=class_names,
+            device=eval_device,
+            conf_thres=opt.conf_thres,
+            iou_thres=opt.iou_thres,
+            max_det=opt.max_det,
+            half=(opt.amp and opt.gpu_mode),
+            save_txt=False,
+            return_preds=True,
+            verbose=is_master(),
+            desc=f"{desc_prefix} (DDP x{get_world_size()})",
+        )
+        if dist.is_initialized() and get_world_size() > 1:
+            gathered_preds = [None for _ in range(get_world_size())]
+            dist.all_gather_object(gathered_preds, local_preds)
+            merged_preds = {}
+            if is_master():
+                for part in gathered_preds:
+                    if part:
+                        merged_preds.update(part)
+        else:
+            merged_preds = local_preds
+        if is_master():
+            return metrics(
+                pred_dir=pred_save_dir,
+                label_dir=val_label_dir,
+                class_names=class_names,
+                dataset_type=opt.dataset,
+                conf_thres=opt.conf_thres,
+                in_memory_preds=merged_preds,
+            )
+        return None
+
+    if opt.eval_epoch0 and start_epoch == 0:
+        eval_net0 = ema.ema if (ema is not None) else get_model_module(model)
+        res0 = run_val_eval(eval_net0, desc_prefix="Evaluating Epoch 0 (Zero-Shot Init)")
+        if is_master() and res0 is not None:
+            with open(metrics_md_path, "a", encoding="utf-8") as f:
+                f.write(
+                    f"| 0 | - | - | - | - | "
+                    f"{res0['mean_precision']:.4f} | {res0['mean_recall']:.4f} | "
+                    f"{res0['mAP50']:.4f} | {res0['mAP75']:.4f} | {res0['mAP50_95']:.4f} | "
+                    f"{opt.lr:.8f} | Epoch 0 (Zero-Shot Init) |\n"
+                )
+        if dist.is_initialized():
+            dist.barrier()
+
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > opt.freeze_epochs:
             sync_backbone_freeze_state(True, local_rank)
@@ -958,65 +1121,21 @@ if __name__ == "__main__":
             criterion.update()
 
         if epoch % opt.snapshots == 0 or epoch == opt.nEpochs:
-            model_out_path = checkpoint(epoch, lr=current_lr)
-            last_model_path = model_out_path
+            if opt.save_all_snapshots:
+                checkpoint(epoch, lr=current_lr)
+            last_model_path = checkpoint(epoch, lr=current_lr, tag="last")
 
-            output_folder = f"{opt.dataset}_preds/"
-            pred_save_dir = os.path.join(opt.val_folder, output_folder)
             eval_net = ema.ema if (ema is not None) else get_model_module(model)
-
-            # Đồng bộ buffers (running_mean, running_var) từ Rank 0 sang các GPU trước khi chạy Eval song song
-            if dist.is_initialized() and get_world_size() > 1:
-                for buf in eval_net.buffers():
-                    dist.broadcast(buf, src=0)
-
-            # 1. Chạy suy luận song song trên TẤT CẢ các GPU với FP16 (autocast) và lưu kết quả trong RAM
-            local_preds = eval(
-                model=eval_net,
-                testing_data_loader=testing_data_loader,
-                model_path=None,
-                output_folder=pred_save_dir,
-                class_names=class_names,
-                device=eval_device,
-                conf_thres=opt.conf_thres,
-                iou_thres=opt.iou_thres,
-                max_det=opt.max_det,
-                half=(opt.amp and opt.gpu_mode),
-                save_txt=False,
-                return_preds=True,
-                verbose=is_master(),
-                desc=(
-                    f"Evaluating Validation Set (EMA, DDP x{get_world_size()})"
-                    if (ema is not None)
-                    else f"Evaluating Validation Set (DDP x{get_world_size()})"
-                ),
+            results = run_val_eval(
+                eval_net,
+                desc_prefix="Evaluating Validation Set (EMA)" if (ema is not None) else "Evaluating Validation Set",
             )
 
-            if dist.is_initialized() and get_world_size() > 1:
-                gathered_preds = [None for _ in range(get_world_size())]
-                dist.all_gather_object(gathered_preds, local_preds)
-                merged_preds = {}
-                if is_master():
-                    for part in gathered_preds:
-                        if part:
-                            merged_preds.update(part)
-            else:
-                merged_preds = local_preds
-
-            # 2. Rank 0 tính toán và hiển thị các chỉ số đánh giá trực tiếp từ RAM qua measure.py
-            if is_master():
-                results = metrics(
-                    pred_dir=pred_save_dir,
-                    label_dir=val_label_dir,
-                    class_names=class_names,
-                    dataset_type=opt.dataset,
-                    conf_thres=opt.conf_thres,
-                    in_memory_preds=merged_preds,
-                )
-
+            if is_master() and results is not None:
                 cur_map50 = results["mAP50"]
                 cur_map75 = results["mAP75"]
                 cur_map50_95 = results["mAP50_95"]
+                cur_fitness = 0.25 * cur_map50 + 0.25 * cur_map75 + 0.50 * cur_map50_95
                 cur_p = results["mean_precision"]
                 cur_r = results["mean_recall"]
 
@@ -1045,6 +1164,10 @@ if __name__ == "__main__":
                     best_map50_95 = cur_map50_95
                     checkpoint(epoch, lr=current_lr, tag="best_mAP50_95")
                     note_list.append("Best mAP@50:95")
+                if cur_fitness > best_fitness:
+                    best_fitness = cur_fitness
+                    best_fitness_path = checkpoint(epoch, lr=current_lr, tag="best_fitness")
+                    note_list.append("Best Fitness")
                 note_str = ", ".join(note_list) if note_list else "-"
 
                 with open(metrics_md_path, "a", encoding="utf-8") as f:
@@ -1063,9 +1186,13 @@ if __name__ == "__main__":
     # Tự động đánh giá tập TEST bằng checkpoint tốt nhất trên rank 0 sau khi kết thúc huấn luyện
     if is_master():
         final_ckpt = (
-            best_model_path
-            if (best_model_path and os.path.exists(best_model_path))
-            else last_model_path
+            best_fitness_path
+            if (best_fitness_path and os.path.exists(best_fitness_path))
+            else (
+                best_model_path
+                if (best_model_path and os.path.exists(best_model_path))
+                else last_model_path
+            )
         )
         if final_ckpt and os.path.exists(final_ckpt):
             print("\n" + "=" * 95)

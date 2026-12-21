@@ -44,12 +44,15 @@ from .common import (
     Conv,
     Conv2,
     ConvTranspose,
+    DarkContrastGate,
     DWConv,
     DWConvTranspose2d,
     Focus,
     GhostBottleneck,
     GhostConv,
+    HDRDualRangeYCbCrStem,
     LightConv,
+    LosslessP2ToP3EdgeBridge,
     Proto,
     PSABlock,
     SCDown,
@@ -715,7 +718,11 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        if getattr(self, "llod_stem_adapter", None) is not None:
+            x = self.llod_stem_adapter(x)
         y = []
+        p2_bridge = getattr(self, "llod_p2_bridge", None)
+        contrast_gates = getattr(self, "llod_contrast_gates", None)
         for m in self.model:
             if m.f != -1:
                 x = (
@@ -724,6 +731,10 @@ class BaseModel(nn.Module):
                     else [x if j == -1 else y[j] for j in m.f]
                 )
             x = m(x)
+            if m.i == 16 and p2_bridge is not None and len(y) > 2 and y[2] is not None:
+                x = p2_bridge(x, y[2])
+            if contrast_gates is not None and str(m.i) in contrast_gates:
+                x = contrast_gates[str(m.i)](x)
             y.append(x if m.i in self.save else None)
         return x
 
@@ -776,6 +787,7 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        llod_cfg: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -820,8 +832,49 @@ class DetectionModel(BaseModel):
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
+        self.llod_cfg: Optional[Dict[str, Any]] = copy.deepcopy(llod_cfg) if llod_cfg else None
+        self.llod_stem_adapter: Optional[nn.Module] = None
+        self.llod_p2_bridge: Optional[nn.Module] = None
+        self.llod_contrast_gates: Optional[nn.ModuleDict] = None
+
         # Build strides
         m = self.model[-1]
+        if (
+            self.llod_cfg
+            and ch == 3
+            and len(self.model) >= 24
+            and isinstance(m, Detect)
+            and len(m.cv2) == 3
+        ):
+            c_n3 = int(m.cv2[0][0].conv.in_channels)
+            c_n4 = int(m.cv2[1][0].conv.in_channels)
+            c_n5 = int(m.cv2[2][0].conv.in_channels)
+            if self.llod_cfg.get("stem", False):
+                self.llod_stem_adapter = HDRDualRangeYCbCrStem(
+                    hidden_ch=int(self.llod_cfg.get("stem_hidden", 12)),
+                    hdr_norm=bool(self.llod_cfg.get("hdr_norm", True)),
+                )
+            if self.llod_cfg.get("p2_bridge", False):
+                self.save = sorted(set(self.save) | {2})
+                p2_mod = self.model[2]
+                c_p2 = (
+                    int(p2_mod.cv2.conv.out_channels)
+                    if hasattr(p2_mod, "cv2") and hasattr(p2_mod.cv2, "conv")
+                    else c_n3
+                )
+                self.llod_p2_bridge = LosslessP2ToP3EdgeBridge(
+                    c_p2=c_p2,
+                    c_n3=c_n3,
+                    mid_ratio=float(self.llod_cfg.get("p2_mid_ratio", 0.25)),
+                )
+            if self.llod_cfg.get("contrast_gate", False):
+                self.llod_contrast_gates = nn.ModuleDict(
+                    {
+                        "16": DarkContrastGate(c_n3),
+                        "19": DarkContrastGate(c_n4),
+                        "22": DarkContrastGate(c_n5),
+                    }
+                )
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
@@ -1217,6 +1270,7 @@ def yolov11n(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Nano (~2.6M params)."""
     if modular:
+        kwargs.pop("llod_cfg", None)
         return YOLOv11(num_classes=num_classes, variant="n", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11n", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1229,6 +1283,7 @@ def yolov11s(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Small (~9.5M params)."""
     if modular:
+        kwargs.pop("llod_cfg", None)
         return YOLOv11(num_classes=num_classes, variant="s", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11s", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1241,6 +1296,7 @@ def yolov11m(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Medium (~20.1M params)."""
     if modular:
+        kwargs.pop("llod_cfg", None)
         return YOLOv11(num_classes=num_classes, variant="m", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11m", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1253,6 +1309,7 @@ def yolov11l(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-Large (~25.4M params)."""
     if modular:
+        kwargs.pop("llod_cfg", None)
         return YOLOv11(num_classes=num_classes, variant="l", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11l", ch=in_channels, nc=num_classes, **kwargs)
 
@@ -1265,6 +1322,7 @@ def yolov11x(
 ) -> Union[DetectionModel, YOLOv11]:
     """Build YOLOv11-XLarge (~57.0M params)."""
     if modular:
+        kwargs.pop("llod_cfg", None)
         return YOLOv11(num_classes=num_classes, variant="x", in_channels=in_channels, **kwargs)
     return DetectionModel(cfg="yolov11x", ch=in_channels, nc=num_classes, **kwargs)
 

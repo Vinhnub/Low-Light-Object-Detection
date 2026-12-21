@@ -82,16 +82,13 @@ def smart_optimizer(
     decay: float = 5e-5,
     isp_lr_mult: float = 1.0,
     backbone_lr_mult: float = 1.0,
+    new_lr_mult: float = 1.0,
     verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """
-    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `input_isp`, `backbone`)
+    Ultralytics smart optimizer splitting parameters by tier (`neck_head`, `input_isp`, `new_llod`, `backbone`)
     and weight decay (`wd` on Conv/Linear weights, `no_wd` on Norm weights, biases,
     and standalone `nn.Parameter` attributes).
-    Newly added modules (`is_new_module=True`) inside the backbone stay in `neck_head`,
-    `AdaptiveISPInputAdapter` parameters (if present) get their own `input_isp` tier scaled by
-    `isp_lr_mult`, and pretrained `backbone` parameters are scaled by `backbone_lr_mult`
-    for gentle Stage-2 unfreezing.
     """
     raw_model = de_parallel(model)
 
@@ -129,7 +126,7 @@ def smart_optimizer(
         if id(param) in isp_param_ids:
             return "input_isp"
         if id(param) in new_param_ids:
-            return "neck_head"
+            return "new_llod"
         if param_name.startswith("backbone."):
             return "backbone"
         if param_name.startswith("model."):
@@ -150,6 +147,8 @@ def smart_optimizer(
         ("neck_head", True),
         ("input_isp", False),
         ("input_isp", True),
+        ("new_llod", False),
+        ("new_llod", True),
         ("backbone", False),
         ("backbone", True),
     ]
@@ -161,6 +160,8 @@ def smart_optimizer(
         tier, apply_wd = key
         if tier == "input_isp":
             mult = float(isp_lr_mult)
+        elif tier == "new_llod":
+            mult = float(new_lr_mult)
         elif tier == "backbone":
             mult = float(backbone_lr_mult)
         else:
@@ -302,6 +303,7 @@ def load_yolov11_checkpoint(
     ckpt_path: str,
     model_name: str = "yolov11s",
     verbose: bool = True,
+    coco_class_indices: Optional[List[int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Load either an official Ultralytics YOLOv11 COCO pretrained `.pt` file
@@ -379,6 +381,7 @@ def load_yolov11_checkpoint(
     target_model = de_parallel(model)
     model_dict = target_model.state_dict()
     filtered_state_dict = {}
+    transferred_cls = 0
     for k, v in raw_state_dict.items():
         name = k[7:] if k.startswith("module.") else k
         if isinstance(v, torch.Tensor) and v.is_floating_point():
@@ -399,13 +402,27 @@ def load_yolov11_checkpoint(
                         if cand in model_dict:
                             name = cand
                             break
-        if name in model_dict and model_dict[name].shape == v.shape:
-            filtered_state_dict[name] = v
+        if name in model_dict:
+            if model_dict[name].shape == v.shape:
+                filtered_state_dict[name] = v
+            elif (
+                coco_class_indices is not None
+                and isinstance(v, torch.Tensor)
+                and v.ndim >= 1
+                and v.shape[0] == 80
+                and model_dict[name].shape[0] == len(coco_class_indices)
+                and v.shape[1:] == model_dict[name].shape[1:]
+                and ".cv3." in name
+                and (name.endswith(".2.weight") or name.endswith(".2.bias"))
+            ):
+                filtered_state_dict[name] = v[coco_class_indices].clone()
+                transferred_cls += 1
 
     target_model.load_state_dict(filtered_state_dict, strict=False)
     if verbose:
+        extra = f" (incl. {transferred_cls} COCO class-head slices)" if transferred_cls > 0 else ""
         print(
-            f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}'"
+            f"===> Loaded {len(filtered_state_dict)}/{len(model_dict)} weight tensors from '{ckpt_path}'{extra}"
         )
     return checkpoint_data if isinstance(checkpoint_data, dict) else None
 
