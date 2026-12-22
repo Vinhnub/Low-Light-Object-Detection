@@ -587,4 +587,13 @@ def option():
     parser.add_argument("--eval_epoch0", type=_str2bool, default=False, help="Run Val eval at epoch 0 before training")
     parser.add_argument("--save_all_snapshots", type=_str2bool, default=False, help="Save epoch_N.pth every snapshot")
 
+    # 8. Gradient accumulation & 3-pillar Knowledge Distillation (Teacher -> Student)
+    parser.add_argument("--grad_accum", type=int, default=1, help="Gradient accumulation micro-batches per optimizer step")
+    parser.add_argument("--kd_teacher", type=str, default="", help="Path to frozen teacher checkpoint (.pth) for KD")
+    parser.add_argument("--kd_cwd_weight", type=float, default=0.0, help="CWD channel-wise feature distillation weight")
+    parser.add_argument("--kd_cls_weight", type=float, default=0.0, help="BCKD binary logit distillation weight")
+    parser.add_argument("--kd_dfl_weight", type=float, default=0.0, help="LD DFL box distribution distillation weight")
+    parser.add_argument("--kd_cwd_temp", type=float, default=4.0, help="Temperature for CWD spatial softmax")
+    parser.add_argument("--kd_dfl_temp", type=float, default=10.0, help="Temperature for LD DFL softmax")
+
     return parser

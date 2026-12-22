@@ -9,6 +9,7 @@ os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 import warnings
 warnings.filterwarnings("ignore", message=".*Grad strides do not match bucket view strides.*")
 
+import contextlib
 import random
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +33,8 @@ from data.data import *
 from data.options import option
 from data.scheduler import *
 from data.util import DARKFACE_CLASSES, EXDARK_CLASSES, xywhn2xyxy
-from eval import eval
+from eval import build_eval_model, eval
+from loss.distill import DetectionKDLoss
 from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
@@ -51,6 +53,9 @@ if opt.box_weight is None:
 
 EXDARK_COCO_INDICES = [1, 8, 39, 5, 2, 15, 56, 41, 16, 3, 0, 60]
 l2sp_anchors = {}
+kd_teacher = None
+kd_loss = None
+kd_adapters_ddp = None
 
 
 def is_master() -> bool:
@@ -306,8 +311,11 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     device = torch.device(f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
+    kd_items_acc = torch.zeros(3, device=device)
     pic_cnt = 0
     pic_last_10 = 0
+    grad_accum = max(1, int(opt.grad_accum))
+    use_kd = kd_teacher is not None and kd_loss is not None
     ms_choices = (
         list(range(opt.ms_min, opt.ms_max + 1, max(32, opt.ms_step)))
         if (opt.multi_scale and epoch <= max(1, opt.nEpochs - opt.close_mosaic_epochs))
@@ -336,6 +344,8 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
         if is_master()
         else training_data_loader
     )
+
+    optimizer.zero_grad(set_to_none=True)
 
     for batch in data_iterator:
         imgs, targets, paths, shapes = batch[0], batch[1], batch[2], batch[3]
@@ -375,76 +385,136 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             noise = torch.randn_like(imgs) * sigma * (0.5 + 0.5 * torch.sqrt(imgs.clamp(1e-4, 1.0)))
             imgs = (imgs + noise * apply_mask).clamp(0.0, 1.0)
 
-        optimizer.zero_grad(set_to_none=True)
+        iter_cnt += 1
+        do_step = (iter_cnt % grad_accum == 0) or (iter_cnt == train_len)
+        group_start = ((iter_cnt - 1) // grad_accum) * grad_accum
+        accum_div = min(grad_accum, train_len - group_start)
+        loss_scale = get_world_size() / float(accum_div)
 
-        step_taken = True
-        if opt.amp and opt.gpu_mode:
-            with torch.amp.autocast("cuda"):
+        sync_m = (
+            model.no_sync()
+            if (dist.is_initialized() and not do_step and hasattr(model, "no_sync"))
+            else contextlib.nullcontext()
+        )
+        sync_kd = (
+            kd_adapters_ddp.no_sync()
+            if (
+                dist.is_initialized()
+                and not do_step
+                and kd_adapters_ddp is not None
+                and hasattr(kd_adapters_ddp, "no_sync")
+            )
+            else contextlib.nullcontext()
+        )
+
+        kd_items = None
+        with sync_m, sync_kd:
+            if opt.amp and opt.gpu_mode:
+                with torch.amp.autocast("cuda"):
+                    preds = model(imgs)
+                    loss, loss_items = criterion(preds, targets, images=imgs)
+                    if use_kd:
+                        with torch.no_grad():
+                            _, preds_t = kd_teacher(imgs)
+                        kd_l, kd_items = kd_loss(
+                            preds,
+                            preds_t,
+                            assign_info=getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
+                            adapters_module=kd_adapters_ddp,
+                        )
+                        loss = loss + kd_l
+                    loss = loss * loss_scale
+                scaler.scale(loss).backward()
+            else:
                 preds = model(imgs)
                 loss, loss_items = criterion(preds, targets, images=imgs)
-                # Nhân với world_size để bù lại việc DDP lấy trung bình gradient giữa các GPU
-                loss = loss * get_world_size()
-            scaler.scale(loss).backward()
-            if opt.grad_clip:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
-            prev_scale = scaler.get_scale()
-            scaler.step(optimizer)
-            scaler.update()
-            step_taken = scaler.get_scale() >= prev_scale
-        else:
-            preds = model(imgs)
-            loss, loss_items = criterion(preds, targets, images=imgs)
-            loss = loss * get_world_size()
-            loss.backward()
-            if opt.grad_clip:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
-            optimizer.step()
+                if use_kd:
+                    with torch.no_grad():
+                        _, preds_t = kd_teacher(imgs)
+                    kd_l, kd_items = kd_loss(
+                        preds,
+                        preds_t,
+                        assign_info=getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
+                        adapters_module=kd_adapters_ddp,
+                    )
+                    loss = loss + kd_l
+                loss = loss * loss_scale
+                loss.backward()
 
-        # Decoupled L2-SP update toward COCO-pretrained weights
-        if step_taken and l2sp_anchors and opt.l2sp_weight > 0.0:
-            with torch.no_grad():
-                for pg in optimizer.param_groups:
-                    if pg.get("tier") in {"backbone", "neck_head"}:
-                        alpha = pg["lr"] * opt.l2sp_weight
-                        if alpha > 0.0:
-                            for p in pg["params"]:
-                                anc = l2sp_anchors.get(id(p))
-                                if anc is not None and p.requires_grad:
-                                    p.add_(anc - p, alpha=alpha)
+        if do_step:
+            step_taken = True
+            if opt.amp and opt.gpu_mode:
+                if opt.grad_clip:
+                    scaler.unscale_(optimizer)
+                    clip_params = list(model.parameters())
+                    if kd_loss is not None and kd_loss.adapters is not None:
+                        clip_params.extend(kd_loss.adapters.parameters())
+                    torch.nn.utils.clip_grad_norm_(clip_params, max_norm=10.0, norm_type=2)
+                prev_scale = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                step_taken = scaler.get_scale() >= prev_scale
+            else:
+                if opt.grad_clip:
+                    clip_params = list(model.parameters())
+                    if kd_loss is not None and kd_loss.adapters is not None:
+                        clip_params.extend(kd_loss.adapters.parameters())
+                    torch.nn.utils.clip_grad_norm_(clip_params, max_norm=10.0, norm_type=2)
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
 
-        if ema is not None:
-            ema.update(model)
+            # Decoupled L2-SP update toward COCO-pretrained weights
+            if step_taken and l2sp_anchors and opt.l2sp_weight > 0.0:
+                with torch.no_grad():
+                    for pg in optimizer.param_groups:
+                        if pg.get("tier") in {"backbone", "neck_head"}:
+                            alpha = pg["lr"] * opt.l2sp_weight
+                            if alpha > 0.0:
+                                for p in pg["params"]:
+                                    anc = l2sp_anchors.get(id(p))
+                                    if anc is not None and p.requires_grad:
+                                        p.add_(anc - p, alpha=alpha)
+
+            if ema is not None:
+                ema.update(model)
 
         loss_items_acc += loss_items
         loss_items_last10 += loss_items
-        iter_cnt += 1
+        if kd_items is not None:
+            kd_items_acc += kd_items
         pic_cnt += 1
         pic_last_10 += 1
 
         if is_master() and hasattr(data_iterator, "set_postfix") and (iter_cnt % 10 == 0 or iter_cnt == train_len):
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / pic_cnt).detach().cpu().tolist()
-            data_iterator.set_postfix(
-                {
-                    "Total": f"{lbox_avg + lobj_avg + lcls_avg:.4f}",
-                    "Box": f"{lbox_avg:.4f}",
-                    aux_label: f"{lobj_avg:.4f}",
-                    "Cls": f"{lcls_avg:.4f}",
-                    "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
-                }
-            )
+            pf = {
+                "Total": f"{lbox_avg + lobj_avg + lcls_avg:.4f}",
+                "Box": f"{lbox_avg:.4f}",
+                aux_label: f"{lobj_avg:.4f}",
+                "Cls": f"{lcls_avg:.4f}",
+                "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
+            }
+            if use_kd:
+                kc, kcl, kd_b = (kd_items_acc / pic_cnt).detach().cpu().tolist()
+                pf["KD"] = f"{kc + kcl + kd_b:.3f}"
+            data_iterator.set_postfix(pf)
 
         if iter_cnt == train_len and is_master():
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
             last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
+            kd_msg = ""
+            if use_kd:
+                kc, kcl, kd_b = (kd_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
+                kd_msg = f" | KD: {kc + kcl + kd_b:.4f} (cwd={kc:.3f}, cls={kcl:.3f}, dfl={kd_b:.3f})"
             print(
-                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f} || lr={:.8f}.".format(
+                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
                     last10_avg,
                     lbox_avg,
                     aux_label,
                     lobj_avg,
                     lcls_avg,
+                    kd_msg,
                     optimizer.param_groups[0]["lr"],
                 )
             )
@@ -768,7 +838,47 @@ def _apply_unfreeze_isp_lr_mult(optimizer, scheduler, new_mult: float) -> None:
                     after_sched.base_lrs[idx] = after_sched.base_lrs[idx] * ratio
 
 
-def make_scheduler(lr=None):
+def build_kd(local_rank: int, raw_student: torch.nn.Module):
+    if not opt.kd_teacher:
+        return None, None, None
+    if opt.kd_cwd_weight <= 0.0 and opt.kd_cls_weight <= 0.0 and opt.kd_dfl_weight <= 0.0:
+        return None, None, None
+    if not os.path.exists(opt.kd_teacher):
+        raise FileNotFoundError(f"KD teacher checkpoint not found: {opt.kd_teacher}")
+    dev = f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu"
+    teacher, t_name, t_nc = build_eval_model(opt.kd_teacher, device=dev, fuse=True)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    s_head = raw_student.model[-1]
+    t_head = teacher.model[-1]
+    s_chs = [int(s_head.cv2[i][0].conv.in_channels) for i in range(s_head.nl)]
+    t_chs = [int(t_head.cv2[i][0].conv.in_channels) for i in range(t_head.nl)]
+    kdl = DetectionKDLoss(
+        student_channels=s_chs,
+        teacher_channels=t_chs,
+        reg_max=int(s_head.reg_max),
+        cwd_weight=opt.kd_cwd_weight,
+        cls_weight=opt.kd_cls_weight,
+        dfl_weight=opt.kd_dfl_weight,
+        cwd_temp=opt.kd_cwd_temp,
+        dfl_temp=opt.kd_dfl_temp,
+    ).to(dev)
+    adp_ddp = (
+        wrap_ddp(kdl.adapters, local_rank)
+        if (kdl.adapters is not None and dist.is_initialized())
+        else kdl.adapters
+    )
+    if is_master():
+        print(
+            f"===> [KD] Loaded frozen teacher {t_name} (nc={t_nc}) from '{opt.kd_teacher}' | "
+            f"s_chs={s_chs}, t_chs={t_chs} | cwd={opt.kd_cwd_weight} (T={opt.kd_cwd_temp}), "
+            f"cls={opt.kd_cls_weight}, dfl={opt.kd_dfl_weight} (T={opt.kd_dfl_temp})"
+        )
+    return teacher, kdl, adp_ddp
+
+
+def make_scheduler(lr=None, extra_param_groups=None):
     train_lr = lr if lr is not None else opt.lr
     optimizer = smart_optimizer(
         model,
@@ -781,6 +891,9 @@ def make_scheduler(lr=None):
         pretrained_wd=(0.0 if opt.l2sp_weight > 0.0 else None),
         verbose=is_master(),
     )
+    if extra_param_groups:
+        for pg in extra_param_groups:
+            optimizer.add_param_group(pg)
 
     if opt.cos_restart_cyclic:
         if opt.start_warmup and opt.warmup_epochs > 0 and opt.start_epoch == 0:
@@ -874,7 +987,22 @@ if __name__ == "__main__":
         if is_master():
             print(f"===> Khởi đầu huấn luyện từ epoch 1 với lr: {opt.lr}")
 
-    optimizer, scheduler = make_scheduler(lr=resume_lr)
+    kd_teacher, kd_loss, kd_adapters_ddp = build_kd(local_rank, get_model_module(model))
+    extra_pgs = None
+    if kd_loss is not None and kd_loss.adapters is not None:
+        adp_params = list(kd_loss.adapters.parameters())
+        if adp_params:
+            init_base_lr = resume_lr if resume_lr is not None else opt.lr
+            extra_pgs = [
+                {
+                    "params": adp_params,
+                    "lr": init_base_lr * opt.new_lr_mult,
+                    "lr_mult": opt.new_lr_mult,
+                    "weight_decay": opt.weight_decay,
+                    "tier": "kd_adapter",
+                }
+            ]
+    optimizer, scheduler = make_scheduler(lr=resume_lr, extra_param_groups=extra_pgs)
 
     if (
         checkpoint_data is not None
@@ -966,7 +1094,7 @@ if __name__ == "__main__":
             f.write(f"num_classes: {len(class_names)}\n")
             f.write(f"optimizer: {opt.optimizer}\n")
             f.write(f"lr: {init_lr}\n")
-            f.write(f"batch size (per GPU): {opt.batchSize}\n")
+            f.write(f"batch size (per GPU): {opt.batchSize} | grad_accum: {opt.grad_accum}\n")
             f.write(f"img size: {opt.imgSize}\n")
             f.write(f"iou_type: {opt.iou_type}\n")
             f.write(f"box_weight: {opt.box_weight}\n")
@@ -1001,6 +1129,11 @@ if __name__ == "__main__":
                 f"glare_neg_weight={opt.glare_neg_weight} | iou_head_weight={opt.iou_head_weight} | "
                 f"nwd_weight={opt.nwd_weight} | small_box_boost={opt.small_box_boost}\n"
             )
+            if opt.kd_teacher:
+                f.write(
+                    f"kd: teacher={os.path.basename(opt.kd_teacher)} | cwd={opt.kd_cwd_weight} (T={opt.kd_cwd_temp}) | "
+                    f"cls={opt.kd_cls_weight} | dfl={opt.kd_dfl_weight} (T={opt.kd_dfl_temp})\n"
+                )
             f.write(
                 f"ema: enabled={opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau}) | "
                 f"multi_scale={opt.multi_scale} ({opt.ms_min}..{opt.ms_max}, step={opt.ms_step}) | "

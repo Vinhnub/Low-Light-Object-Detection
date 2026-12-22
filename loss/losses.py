@@ -880,6 +880,7 @@ class YOLOv11DetectionLoss(nn.Module):
         ).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
         self.updates = 0
+        self.last_assign = None
 
     def update(self) -> None:
         """Advance epoch counter once per epoch for warmup-gated negative blur."""
@@ -976,6 +977,11 @@ class YOLOv11DetectionLoss(nn.Module):
         )
 
         target_scores_sum = max(target_scores.sum(), 1)
+        self.last_assign = (
+            fg_mask.detach(),
+            target_scores.detach(),
+            target_scores_sum.detach() if torch.is_tensor(target_scores_sum) else float(target_scores_sum),
+        )
         loss = torch.zeros(3, device=device)
 
         # Optional per-anchor glare peak mask `[B, A, 1]` for background FP penalty
