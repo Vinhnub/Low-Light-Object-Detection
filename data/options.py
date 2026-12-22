@@ -156,6 +156,18 @@ def option():
         default=True,
         help="Use Model Exponential Moving Average (EMA)",
     )
+    parser.add_argument(
+        "--ema_decay",
+        type=float,
+        default=0.9999,
+        help="Target maximum EMA decay rate (default: 0.9999)",
+    )
+    parser.add_argument(
+        "--ema_tau",
+        type=float,
+        default=2000.0,
+        help="EMA warmup time constant in optimizer steps (default: 2000.0; 1000.0 recommended for 50-epoch ExDark ~4,700 steps)",
+    )
 
     # 2. Scheduler & Warmup settings
     parser.add_argument("--cos_restart_cyclic", type=_str2bool, default=False)
@@ -202,6 +214,18 @@ def option():
         type=float,
         default=0.0,
         help="Optional LR multiplier override applied to AdaptiveISPInputAdapter once backbone unfreezes (e.g. 1.0 to gently stabilize ISP after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult)",
+    )
+    parser.add_argument(
+        "--unfreeze_from_layer",
+        type=int,
+        default=0,
+        help="First backbone layer index (0..10) to unfreeze after --freeze_epochs (default: 0 unfreezes all L0-L10; e.g. 7 keeps L0-L6 COCO permanently frozen and unfreezes only L7-L10)",
+    )
+    parser.add_argument(
+        "--l2sp_weight",
+        type=float,
+        default=0.0,
+        help="Decoupled L2-SP (AdamW-SP) proximal decay anchoring unfrozen pretrained backbone Conv/Linear weights to initial COCO weights: w <- w - (bb_lr * l2sp_weight) * (w - w_coco) (0.0 disables, 20.0 recommended for 50-epoch ExDark with bb_lr_mult=0.15)",
     )
     parser.add_argument(
         "--use_input_isp",
@@ -535,6 +559,12 @@ def option():
         help="Mosaic-4 augmentation probability (0.0 to 1.0)",
     )
     parser.add_argument(
+        "--close_mosaic",
+        type=int,
+        default=15,
+        help="Number of final epochs to disable Mosaic (and dark-noise aug) via shared-memory worker sync (default: 15, 0 disables)",
+    )
+    parser.add_argument(
         "--mixup",
         type=float,
         default=0.0,
@@ -604,6 +634,24 @@ def option():
     )
     parser.add_argument("--start_gamma", type=int, default=60)
     parser.add_argument("--end_gamma", type=int, default=120)
+    parser.add_argument(
+        "--per_image_gamma",
+        type=_str2bool,
+        default=False,
+        help="Sample an independent random gamma curve per image in the batch instead of one scalar per batch (default: False)",
+    )
+    parser.add_argument(
+        "--dark_noise_prob",
+        type=float,
+        default=0.0,
+        help="Per-image probability of adding physically scaled low-light sensor noise in dark regions during training (0.0 disables, 0.30 recommended)",
+    )
+    parser.add_argument(
+        "--dark_noise_sigma",
+        type=float,
+        default=0.025,
+        help="Maximum std of dark-region heteroscedastic sensor noise augmentation when --dark_noise_prob > 0 (default: 0.025)",
+    )
 
     # 6. Gradient & Evaluation / NMS settings
     parser.add_argument(

@@ -97,7 +97,8 @@ class YOLODataset(Dataset):
         self.img_size = img_size
         self.augment = augment
         self.hyp = _extract_aug_hyp(hyp)
-        self.mosaic = self.augment and (self.hyp.get("mosaic", 1.0) > 0)
+        init_mosaic = bool(self.augment and (self.hyp.get("mosaic", 1.0) > 0))
+        self._mosaic_shared = torch.tensor(1 if init_mosaic else 0, dtype=torch.uint8).share_memory_()
         self.mosaic_border = [-img_size // 2, -img_size // 2]
         self.stride = stride
         self.pad = pad
@@ -137,6 +138,15 @@ class YOLODataset(Dataset):
         # Optionally cache resized images in RAM (enabled on Linux/Kaggle or when requested)
         if self.cache_images and os.name != "nt":
             self._cache_images_to_ram(path)
+
+    @property
+    def mosaic(self) -> bool:
+        """Process-safe Mosaic toggle shared across DataLoader persistent_workers."""
+        return bool(self._mosaic_shared.item())
+
+    @mosaic.setter
+    def mosaic(self, value: bool) -> None:
+        self._mosaic_shared.fill_(1 if bool(value) else 0)
 
     def _load_or_create_label_cache(
         self, path: Union[str, Path, List[str]]

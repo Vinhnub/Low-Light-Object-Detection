@@ -10,6 +10,7 @@ os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 import random
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -158,17 +159,25 @@ def save_training_visual_sample(img_tensor, targets_tensor, preds_raw, class_nam
 
 def train(epoch, backbone_frozen: bool = False):
     model.train()
-    keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
-    # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
+    keep_frozen_backbone_bn_eval(
+        model,
+        backbone_frozen=backbone_frozen,
+        freeze_bb_bn=opt.freeze_backbone_bn,
+        unfreeze_from_layer=opt.unfreeze_from_layer,
+    )
+    mosaic_closed = (opt.close_mosaic > 0) and (epoch > max(1, opt.nEpochs - opt.close_mosaic))
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
-        if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
-            print(f"===> [Epoch {epoch}] Closing Mosaic augmentation for final fine-tuning.")
+        if mosaic_closed and training_data_loader.dataset.mosaic:
+            print(
+                f"===> [Epoch {epoch}] Closing Mosaic (and dark-noise aug) across persistent workers "
+                f"for final {opt.close_mosaic} fine-tuning epochs."
+            )
             training_data_loader.dataset.mosaic = False
 
     device = torch.device("cuda" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
-    aux_reg_acc = torch.zeros(3, device=device)  # [bn_align, tv, edge]
+    aux_reg_acc = torch.zeros(4, device=device)  # [bn_align, tv, edge, l2sp]
     pic_cnt = 0
     pic_last_10 = 0
     raw_model = de_parallel(model)
@@ -188,15 +197,45 @@ def train(epoch, backbone_frozen: bool = False):
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
 
-        # Optional random gamma illumination curve on tensor (matching IGMamba-EdgeLCA-LLIE)
+        # Random gamma illumination curve (per-image or per-batch)
         if opt.gamma:
-            gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
-            imgs = imgs.clamp(1e-6, 1.0) ** gamma
+            if opt.per_image_gamma:
+                g_low = float(opt.start_gamma) / 100.0
+                g_high = float(opt.end_gamma) / 100.0
+                gammas = torch.empty(
+                    (imgs.shape[0], 1, 1, 1), device=imgs.device, dtype=imgs.dtype
+                ).uniform_(g_low, g_high)
+                imgs = imgs.clamp(1e-6, 1.0).pow(gammas)
+            else:
+                gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
+                imgs = imgs.clamp(1e-6, 1.0) ** gamma
+
+        # Dark-region heteroscedastic sensor noise augmentation (active while Mosaic is open)
+        if (not mosaic_closed) and opt.dark_noise_prob > 0.0 and opt.dark_noise_sigma > 0.0:
+            bs_img = imgs.shape[0]
+            p_mask = (
+                torch.rand((bs_img, 1, 1, 1), device=imgs.device) < float(opt.dark_noise_prob)
+            ).to(imgs.dtype)
+            if p_mask.any():
+                luma = imgs.amax(dim=1, keepdim=True)
+                dark_w = (1.0 - luma).clamp(0.0, 1.0)
+                sigma = (
+                    torch.empty((bs_img, 1, 1, 1), device=imgs.device, dtype=imgs.dtype).uniform_(0.25, 1.0)
+                    * float(opt.dark_noise_sigma)
+                )
+                valid_m = (
+                    input_adapter._detect_valid_mask(imgs.float()).to(imgs.dtype)
+                    if input_adapter is not None and hasattr(input_adapter, "_detect_valid_mask")
+                    else 1.0
+                )
+                noise = torch.randn_like(imgs) * sigma * (0.25 + 0.75 * dark_w) * p_mask * valid_m
+                imgs = (imgs + noise).clamp(0.0, 1.0)
 
         optimizer.zero_grad(set_to_none=True)
         bn_align_loss = torch.zeros((), device=device, dtype=torch.float32)
         tv_loss = torch.zeros((), device=device, dtype=torch.float32)
         edge_loss = torch.zeros((), device=device, dtype=torch.float32)
+        l2sp_loss = torch.zeros((), device=device, dtype=torch.float32)
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
@@ -227,8 +266,12 @@ def train(epoch, backbone_frozen: bool = False):
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
+            prev_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
+            if (not backbone_frozen) and opt.l2sp_weight > 0.0 and l2sp_pairs and scaler.get_scale() >= prev_scale:
+                bb_lr = _get_backbone_lr(optimizer)
+                apply_decoupled_l2sp_step(l2sp_pairs, bb_lr, opt.l2sp_weight)
         else:
             if bn_align_tracker is not None:
                 bn_align_tracker.reset()
@@ -257,9 +300,15 @@ def train(epoch, backbone_frozen: bool = False):
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
             optimizer.step()
+            if (not backbone_frozen) and opt.l2sp_weight > 0.0 and l2sp_pairs:
+                bb_lr = _get_backbone_lr(optimizer)
+                apply_decoupled_l2sp_step(l2sp_pairs, bb_lr, opt.l2sp_weight)
 
         if ema is not None:
             ema.update(model)
+
+        if (not backbone_frozen) and opt.l2sp_weight > 0.0 and l2sp_pairs and ((iter_cnt + 1) % 10 == 0 or (iter_cnt + 1) == train_len):
+            l2sp_loss = compute_l2sp_distance(l2sp_pairs, device)
 
         # Accumulate loss tensors on GPU to avoid per-step CUDA-CPU sync stalls
         loss_items_acc += loss_items
@@ -267,6 +316,7 @@ def train(epoch, backbone_frozen: bool = False):
         aux_reg_acc[0] += bn_align_loss.detach()
         aux_reg_acc[1] += tv_loss.detach()
         aux_reg_acc[2] += edge_loss.detach()
+        aux_reg_acc[3] = l2sp_loss.detach()
         iter_cnt += 1
         pic_cnt += 1
         pic_last_10 += 1
@@ -280,27 +330,37 @@ def train(epoch, backbone_frozen: bool = False):
                 "Cls": f"{lcls_avg:.4f}",
                 "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
             }
-            if bn_align_tracker is not None or (
-                input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0)
+            if (
+                bn_align_tracker is not None
+                or (input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0))
+                or (opt.l2sp_weight > 0 and l2sp_pairs)
             ):
-                bna_avg, tv_avg, edge_avg = (aux_reg_acc / pic_cnt).detach().cpu().tolist()
+                bna_avg, tv_avg, edge_avg = (aux_reg_acc[:3] / pic_cnt).detach().cpu().tolist()
+                l2sp_cur = float(aux_reg_acc[3].item())
                 if bn_align_tracker is not None:
                     postfix["BNal"] = f"{bna_avg:.3f}"
                 if input_adapter is not None and opt.isp_tv_weight > 0:
                     postfix["TV"] = f"{tv_avg:.4f}"
                 if input_adapter is not None and opt.isp_edge_weight > 0:
                     postfix["Edge"] = f"{edge_avg:.4f}"
+                if opt.l2sp_weight > 0 and l2sp_pairs:
+                    postfix["L2SP"] = f"{l2sp_cur:.3f}"
             pbar.set_postfix(postfix)
 
         if iter_cnt == train_len:
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
-            bna_avg, tv_avg, edge_avg = (aux_reg_acc / max(1, pic_cnt)).detach().cpu().tolist()
+            bna_avg, tv_avg, edge_avg = (aux_reg_acc[:3] / max(1, pic_cnt)).detach().cpu().tolist()
+            l2sp_cur = float(aux_reg_acc[3].item())
             last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
             aux_str = ""
-            if bn_align_tracker is not None or (
-                input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0)
+            if (
+                bn_align_tracker is not None
+                or (input_adapter is not None and (opt.isp_tv_weight > 0 or opt.isp_edge_weight > 0))
+                or (opt.l2sp_weight > 0 and l2sp_pairs)
             ):
                 aux_str = f" | BNalign: {bna_avg:.4f} | TV: {tv_avg:.5f} | Edge: {edge_avg:.4f}"
+                if opt.l2sp_weight > 0 and l2sp_pairs:
+                    aux_str += f" | L2SP_dist: {l2sp_cur:.4f}"
             print(
                 "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
@@ -616,90 +676,168 @@ def make_scheduler(lr=None):
     return optimizer, scheduler
 
 
-def _get_backbone_target(raw_net: torch.nn.Module):
+def _get_backbone_layers(raw_net: torch.nn.Module):
+    """Return ordered list of pretrained backbone layer modules (L0..L10 for YOLOv11)."""
     if hasattr(raw_net, "backbone"):
-        return raw_net.backbone
+        bb = raw_net.backbone
+        layers = [getattr(bb, attr) for attr in ("stem", "stage1", "stage2", "stage3", "stage4") if hasattr(bb, attr)]
+        return layers if layers else [bb]
     if hasattr(raw_net, "model") and isinstance(raw_net.model, torch.nn.Sequential):
         n_backbone = (
             len(raw_net.yaml["backbone"])
             if hasattr(raw_net, "yaml") and isinstance(raw_net.yaml, dict) and "backbone" in raw_net.yaml
-            else 10
+            else 11
         )
-        return raw_net.model[:n_backbone]
-    return None
+        return list(raw_net.model[:n_backbone])
+    return []
 
 
-def set_backbone_trainable(net: torch.nn.Module, trainable: bool) -> None:
+def _is_new_custom_module(mod: torch.nn.Module) -> bool:
+    return bool(getattr(mod, "is_new_module", False)) or type(mod).__name__ in {
+        "EdgeSAB",
+        "SAB",
+        "EdgeExtractor",
+        "IGSCGA",
+        "LateralP2N3IGSCGA",
+        "AdaptiveISPInputAdapter",
+        "GlareAwareC2PSAAdapter",
+        "PANPhysicsGuidedFusion",
+    }
+
+
+def set_backbone_trainable(net: torch.nn.Module, trainable: bool, unfreeze_from_layer: int = 0) -> None:
     """
-    Freeze or unfreeze pretrained backbone parameters for staged fine-tuning.
-    Always keeps newly added edge/attention blocks (`EdgeSAB`, `SAB`, `EdgeExtractor`,
-    `is_new_module=True`) trainable so they can learn even while pretrained COCO backbone
-    layers are frozen.
+    Freeze or partially/fully unfreeze pretrained backbone parameters for staged fine-tuning.
+    - When `trainable=False`: freezes all pretrained backbone layers (L0..L10).
+    - When `trainable=True`: unfreezes backbone layers with index >= `unfreeze_from_layer`,
+      keeping earlier layers `L0..L(unfreeze_from_layer-1)` permanently frozen to protect COCO features.
+    - Always keeps newly added modules (`is_new_module=True`, `input_adapter`, `phys_c2psa`, etc.) trainable.
     """
     raw_net = de_parallel(net)
-    target = _get_backbone_target(raw_net)
-    if target is None:
+    layers = _get_backbone_layers(raw_net)
+    if not layers:
         return
-    for p in target.parameters():
-        p.requires_grad = trainable
+    start_idx = max(0, int(unfreeze_from_layer))
+    for idx, layer in enumerate(layers):
+        layer_trainable = bool(trainable) and (idx >= start_idx)
+        for p in layer.parameters():
+            p.requires_grad = layer_trainable
+        if not layer_trainable:
+            for mod in layer.modules():
+                if _is_new_custom_module(mod):
+                    for p in mod.parameters():
+                        p.requires_grad = True
 
-    if not trainable:
-        for mod in target.modules():
-            if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
-                "EdgeSAB",
-                "SAB",
-                "EdgeExtractor",
-                "IGSCGA",
-                "LateralP2N3IGSCGA",
-                "AdaptiveISPInputAdapter",
-            }:
-                for p in mod.parameters():
-                    p.requires_grad = True
-        if getattr(raw_net, "edge_extractor", None) is not None:
-            for p in raw_net.edge_extractor.parameters():
-                p.requires_grad = True
-        if getattr(raw_net, "input_adapter", None) is not None:
-            for p in raw_net.input_adapter.parameters():
+    for attr in ("edge_extractor", "input_adapter", "phys_c2psa", "pan_physics_fusion"):
+        sub = getattr(raw_net, attr, None)
+        if sub is not None:
+            for p in sub.parameters():
                 p.requires_grad = True
 
 
-def _iter_pretrained_backbone_bns(net: torch.nn.Module):
+def _iter_pretrained_backbone_bns(
+    net: torch.nn.Module,
+    min_layer: int = 0,
+    max_layer_exclusive: Optional[int] = None,
+):
     raw_net = de_parallel(net)
-    target = _get_backbone_target(raw_net)
-    if target is None:
+    layers = _get_backbone_layers(raw_net)
+    if not layers:
         return
-    new_bn_ids = set()
-    for mod in target.modules():
-        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
-            "EdgeSAB",
-            "SAB",
-            "EdgeExtractor",
-            "IGSCGA",
-            "LateralP2N3IGSCGA",
-            "AdaptiveISPInputAdapter",
-        }:
-            for sub in mod.modules():
-                if isinstance(sub, torch.nn.modules.batchnorm._BatchNorm):
-                    new_bn_ids.add(id(sub))
-    for mod in target.modules():
-        if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm) and id(mod) not in new_bn_ids:
-            yield mod
+    hi = len(layers) if max_layer_exclusive is None else min(len(layers), max(0, int(max_layer_exclusive)))
+    lo = max(0, int(min_layer))
+    for layer in layers[lo:hi]:
+        new_bn_ids = set()
+        for mod in layer.modules():
+            if _is_new_custom_module(mod):
+                for sub in mod.modules():
+                    if isinstance(sub, torch.nn.modules.batchnorm._BatchNorm):
+                        new_bn_ids.add(id(sub))
+        for mod in layer.modules():
+            if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm) and id(mod) not in new_bn_ids:
+                yield mod
 
 
-def keep_frozen_backbone_bn_eval(net: torch.nn.Module, freeze_bn: bool) -> None:
-    """Lock BatchNorm running stats inside the pretrained backbone during staged fine-tuning."""
-    if not freeze_bn:
-        return
-    for mod in _iter_pretrained_backbone_bns(net):
-        mod.eval()
+def keep_frozen_backbone_bn_eval(
+    net: torch.nn.Module,
+    backbone_frozen: bool = False,
+    freeze_bb_bn: bool = False,
+    unfreeze_from_layer: int = 0,
+) -> None:
+    """Lock BatchNorm running stats inside frozen pretrained backbone layers."""
+    if backbone_frozen or freeze_bb_bn:
+        for mod in _iter_pretrained_backbone_bns(net, min_layer=0, max_layer_exclusive=None):
+            mod.eval()
+    elif unfreeze_from_layer > 0:
+        for mod in _iter_pretrained_backbone_bns(net, min_layer=0, max_layer_exclusive=unfreeze_from_layer):
+            mod.eval()
 
 
-def set_backbone_bn_momentum(net: torch.nn.Module, momentum: float) -> None:
-    """Set running-stat momentum for pretrained backbone BatchNorm layers after unfreezing."""
+def set_backbone_bn_momentum(net: torch.nn.Module, momentum: float, unfreeze_from_layer: int = 0) -> None:
+    """Set running-stat momentum for unfrozen pretrained backbone BatchNorm layers."""
     if momentum <= 0.0:
         return
-    for mod in _iter_pretrained_backbone_bns(net):
+    for mod in _iter_pretrained_backbone_bns(net, min_layer=max(0, int(unfreeze_from_layer))):
         mod.momentum = float(momentum)
+
+
+def build_l2sp_anchors(net: torch.nn.Module, unfreeze_from_layer: int = 0):
+    """
+    Snapshot initial COCO pretrained Conv/Linear weight tensors for backbone layers
+    `>= unfreeze_from_layer` to compute L2-SP regularization `0.5 * sum((w - w0)^2)`.
+    """
+    raw_net = de_parallel(net)
+    layers = _get_backbone_layers(raw_net)
+    if not layers:
+        return []
+    start_idx = max(0, int(unfreeze_from_layer))
+    pairs = []
+    seen_ids = set()
+    for layer in layers[start_idx:]:
+        new_ids = set()
+        for mod in layer.modules():
+            if _is_new_custom_module(mod):
+                for p in mod.parameters():
+                    new_ids.add(id(p))
+        for mod in layer.modules():
+            if isinstance(mod, (torch.nn.Conv2d, torch.nn.Linear)):
+                w = getattr(mod, "weight", None)
+                if isinstance(w, torch.nn.Parameter) and id(w) not in new_ids and id(w) not in seen_ids:
+                    seen_ids.add(id(w))
+                    pairs.append((w, w.detach().clone().float()))
+    return pairs
+
+
+def _get_backbone_lr(optimizer) -> float:
+    for pg in optimizer.param_groups:
+        if pg.get("tier") == "backbone":
+            return float(pg["lr"])
+    return float(optimizer.param_groups[0]["lr"])
+
+
+@torch.no_grad()
+def apply_decoupled_l2sp_step(l2sp_pairs, bb_lr: float, l2sp_weight: float) -> None:
+    """
+    Decoupled L2-SP (AdamW-SP) proximal anchor step toward initial COCO weights:
+        w <- (1 - alpha) * w + alpha * w_coco,  where alpha = clamp(bb_lr * l2sp_weight, 0, 0.5).
+    Scale-invariant to detection loss magnitude, batch size, world_size, and AMP GradScaler.
+    """
+    alpha = min(0.5, max(0.0, float(bb_lr) * float(l2sp_weight)))
+    if alpha <= 0.0:
+        return
+    for p, p0 in l2sp_pairs:
+        if p.requires_grad:
+            p.data.lerp_(p0.to(device=p.device, dtype=p.dtype), alpha)
+
+
+@torch.no_grad()
+def compute_l2sp_distance(l2sp_pairs, device: torch.device) -> torch.Tensor:
+    """Compute current L2-SP anchor distance `0.5 * sum(||w - w_coco||^2)` for telemetry."""
+    acc = torch.zeros((), device=device, dtype=torch.float32)
+    for p, p0 in l2sp_pairs:
+        if p.requires_grad:
+            acc = acc + (p.detach().float() - p0.to(device=p.device)).pow(2).sum()
+    return 0.5 * acc
 
 
 def init_loss():
@@ -767,7 +905,7 @@ if __name__ == "__main__":
 
     criterion = init_loss()
     scaler = torch.amp.GradScaler("cuda", enabled=(opt.amp and opt.gpu_mode))
-    ema = ModelEMA(model) if opt.ema else None
+    ema = ModelEMA(model, decay=opt.ema_decay, tau=opt.ema_tau) if opt.ema else None
     if (
         ema is not None
         and checkpoint_data is not None
@@ -780,6 +918,23 @@ if __name__ == "__main__":
             model.load_state_dict(checkpoint_data["model_state_dict"], strict=False)
         ema.updates = int(checkpoint_data.get("ema_updates", 0))
         print(f"===> Đã khôi phục trạng thái ModelEMA (updates={ema.updates})")
+
+    has_pretrained = bool(
+        opt.resume
+        or opt.start_epoch > 0
+        or (opt.pretrained and str(opt.pretrained).lower() not in {"none", "false", "no"})
+    )
+    l2sp_pairs = (
+        build_l2sp_anchors(model, unfreeze_from_layer=opt.unfreeze_from_layer)
+        if (opt.l2sp_weight > 0.0 and has_pretrained)
+        else []
+    )
+    if l2sp_pairs:
+        n_l2sp = sum(p.numel() for p, _ in l2sp_pairs)
+        print(
+            f"===> [L2-SP] Anchored {len(l2sp_pairs)} backbone weight tensors ({n_l2sp:,} params, "
+            f"L{max(0, opt.unfreeze_from_layer)}..L10) to initial COCO weights (weight={opt.l2sp_weight})."
+        )
 
     bn_align_tracker = (
         FrozenBNAlignmentTracker(model, num_layers=opt.bn_align_layers)
@@ -859,8 +1014,9 @@ if __name__ == "__main__":
         )
         f.write(
             f"staged_finetune: freeze_epochs={opt.freeze_epochs} "
-            f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
-            f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
+            f"(unfreeze_from=L{max(0, opt.unfreeze_from_layer)}, freeze_bb_bn={opt.freeze_backbone_bn}, "
+            f"unfreeze_warmup={opt.unfreeze_warmup_epochs}, unfreeze_bn_mom={opt.unfreeze_bn_momentum}, "
+            f"bb_lr_mult={opt.backbone_lr_mult}, l2sp_w={opt.l2sp_weight}"
             f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''}"
             f"{', reset_lr=True' if opt.reset_lr else ''})\n"
         )
@@ -874,7 +1030,11 @@ if __name__ == "__main__":
             f"pan_fusion={opt.use_p2n3_pan_fusion} | phys_c2psa={opt.use_p2n3_phys_c2psa} | "
             f"alpha_init={opt.p2n3_alpha_init}\n"
         )
-        f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
+        f.write(
+            f"mosaic: {opt.mosaic} (close={opt.close_mosaic}) | gamma: {opt.gamma} "
+            f"(per_img={opt.per_image_gamma}) | dark_noise: p={opt.dark_noise_prob} "
+            f"(sigma={opt.dark_noise_sigma}) | ema: {opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau})\n\n"
+        )
         f.write(
             f"| Epochs | Total Loss | Box | {aux_header} | Cls | Precision | Recall | mAP@0.50 | mAP@0.75 | mAP@50:95 | lr | Note |\n"
         )
@@ -904,27 +1064,32 @@ if __name__ == "__main__":
 
     backbone_frozen = False
     if opt.freeze_epochs > 0 and start_epoch < opt.freeze_epochs:
-        set_backbone_trainable(model, False)
+        set_backbone_trainable(model, False, unfreeze_from_layer=opt.unfreeze_from_layer)
         backbone_frozen = True
         print(
             f"===> [Staged Fine-Tuning] Đóng băng Backbone (giữ BN eval) trong "
-            f"{opt.freeze_epochs} epochs đầu (đến epoch {opt.freeze_epochs})."
+            f"{opt.freeze_epochs} epochs đầu (đến epoch {opt.freeze_epochs}; "
+            f"Stage 2 sẽ mở từ L{max(0, opt.unfreeze_from_layer)}..L10)."
         )
-    elif not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
-        set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
+    else:
+        if opt.unfreeze_from_layer > 0:
+            set_backbone_trainable(model, True, unfreeze_from_layer=opt.unfreeze_from_layer)
+        if not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
+            set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum, unfreeze_from_layer=opt.unfreeze_from_layer)
         if opt.freeze_epochs > 0 and start_epoch >= opt.freeze_epochs:
             print(
-                f"===> [Stage 2 Unfreeze] Bắt đầu từ epoch {start_epoch + 1} với toàn bộ Backbone mở khóa "
-                f"(bb_lr_mult={opt.backbone_lr_mult}, freeze_bb_bn={opt.freeze_backbone_bn}, "
-                f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                f"===> [Stage 2 Unfreeze] Bắt đầu từ epoch {start_epoch + 1} mở khóa Backbone từ "
+                f"L{max(0, opt.unfreeze_from_layer)}..L10 (bb_lr_mult={opt.backbone_lr_mult}, "
+                f"freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_bn_mom={opt.unfreeze_bn_momentum}, "
+                f"warmup={opt.unfreeze_warmup_epochs} ep, l2sp={opt.l2sp_weight})."
             )
 
     for epoch in range(start_epoch + 1, opt.nEpochs + 1):
         if backbone_frozen and epoch > opt.freeze_epochs:
-            set_backbone_trainable(model, True)
+            set_backbone_trainable(model, True, unfreeze_from_layer=opt.unfreeze_from_layer)
             backbone_frozen = False
             if not opt.freeze_backbone_bn and opt.unfreeze_bn_momentum > 0:
-                set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum)
+                set_backbone_bn_momentum(model, opt.unfreeze_bn_momentum, unfreeze_from_layer=opt.unfreeze_from_layer)
             if opt.unfreeze_isp_lr_mult > 0:
                 _apply_unfreeze_isp_lr_mult(optimizer, scheduler, opt.unfreeze_isp_lr_mult)
             bb_lr_now = next(
@@ -932,10 +1097,11 @@ if __name__ == "__main__":
                 optimizer.param_groups[0]["lr"],
             )
             print(
-                f"===> [Epoch {epoch}] Mở khóa toàn bộ Backbone để fine-tune end-to-end "
+                f"===> [Epoch {epoch}] Mở khóa Backbone từ L{max(0, opt.unfreeze_from_layer)}..L10 "
                 f"(neck_lr={optimizer.param_groups[0]['lr']:.2e}, bb_lr={bb_lr_now:.2e}, "
                 f"bb_lr_mult={opt.backbone_lr_mult}, freeze_bb_bn={opt.freeze_backbone_bn}, "
-                f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep)."
+                f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, warmup={opt.unfreeze_warmup_epochs} ep, "
+                f"l2sp={opt.l2sp_weight})."
             )
 
         if (
