@@ -928,11 +928,12 @@ class DetectionModel(BaseModel):
                     semantic_gate=bool(self.llod_cfg.get("p2_semantic_gate", False)),
                 )
             if self.llod_cfg.get("neck_context", False):
+                ctx_v2 = bool(self.llod_cfg.get("neck_ctx_v2", False))
                 self.llod_neck_context = nn.ModuleDict(
                     {
-                        "16": NeckContextBlock(c_n3),
-                        "19": NeckContextBlock(c_n4),
-                        "22": NeckContextBlock(c_n5),
+                        "16": NeckContextBlock(c_n3, dilated5=ctx_v2, use_se=ctx_v2),
+                        "19": NeckContextBlock(c_n4, dilated5=ctx_v2, use_se=ctx_v2),
+                        "22": NeckContextBlock(c_n5, dilated5=ctx_v2, use_se=ctx_v2),
                     }
                 )
             if self.llod_cfg.get("contrast_gate", False):

@@ -645,6 +645,7 @@ def build_model(local_rank: int, num_classes: int):
         or opt.llod_dfl_conf
         or opt.llod_glare_knee
         or opt.llod_neck_context
+        or opt.llod_neck_ctx_v2
         or opt.llod_iou_head
     ):
         llod_cfg = {
@@ -657,6 +658,7 @@ def build_model(local_rank: int, num_classes: int):
             "glare_suppress": bool(opt.llod_glare_suppress),
             "glare_knee": bool(opt.llod_glare_knee),
             "neck_context": bool(opt.llod_neck_context),
+            "neck_ctx_v2": bool(opt.llod_neck_ctx_v2),
             "dfl_conf": bool(opt.llod_dfl_conf),
             "iou_head": bool(opt.llod_iou_head),
             "iou_calib_gain": float(opt.llod_iou_calib_gain),
@@ -988,13 +990,14 @@ if __name__ == "__main__":
                 f"llod: stem={opt.llod_stem} (hdr_norm={opt.llod_hdr_norm}) | "
                 f"p2_bridge={opt.llod_p2_bridge} (sem_gate={opt.llod_p2_semantic_gate}, mid={opt.llod_p2_mid_ratio}) | "
                 f"contrast_gate={opt.llod_contrast_gate} | glare_knee={opt.llod_glare_knee} | "
-                f"glare_suppress={opt.llod_glare_suppress} | neck_context={opt.llod_neck_context} | "
+                f"glare_suppress={opt.llod_glare_suppress} | neck_context={opt.llod_neck_context} (v2={opt.llod_neck_ctx_v2}) | "
                 f"dfl_conf={opt.llod_dfl_conf} | iou_head={opt.llod_iou_head} (gain={opt.llod_iou_calib_gain})\n"
             )
             f.write(
                 f"llod_loss: cls_loss_type={opt.cls_loss_type} "
                 f"(vfl_alpha={opt.vfl_alpha}, gamma={opt.vfl_gamma}, pos_pow={opt.vfl_pos_power}, neg_floor={opt.vfl_neg_floor}) | "
                 f"pos_conf_boost={opt.pos_conf_boost} | hard_neg_weight={opt.hard_neg_weight} | "
+                f"cls_confusion_weight={opt.cls_confusion_weight} | loc_fp_iou_thresh={opt.loc_fp_iou_thresh} | "
                 f"glare_neg_weight={opt.glare_neg_weight} | iou_head_weight={opt.iou_head_weight} | "
                 f"nwd_weight={opt.nwd_weight} | small_box_boost={opt.small_box_boost}\n"
             )

@@ -65,6 +65,8 @@ DEFAULT_V11_HYP: Dict[str, Any] = {
     "small_box_boost": 0.0,     # Extra box/DFL weight boost for small objects (0 disables)
     "pos_conf_boost": 0.0,      # Extra foreground BCE weight scaled by quality score (0 disables)
     "hard_neg_weight": 0.0,     # Extra background BCE penalty on high-prob false positives (0 disables)
+    "cls_confusion_weight": 0.0,# Extra foreground BCE weight on wrong-class channels (0 disables)
+    "loc_fp_iou_thresh": 0.0,   # Bypass neg_blur on bg anchors overlapping GT >= thresh (0 disables)
     "iou_head_weight": 0.0,     # Supervised IoUPredHead BCE loss weight (0 disables)
 }
 
@@ -107,6 +109,8 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         "small_box_boost",
         "pos_conf_boost",
         "hard_neg_weight",
+        "cls_confusion_weight",
+        "loc_fp_iou_thresh",
         "iou_head_weight",
     )
     if isinstance(hyp, dict):
@@ -841,6 +845,8 @@ class YOLOv11DetectionLoss(nn.Module):
         self.glare_neg_weight = float(self.hyp.get("glare_neg_weight", 0.0))
         self.pos_conf_boost = float(self.hyp.get("pos_conf_boost", 0.0))
         self.hard_neg_weight = float(self.hyp.get("hard_neg_weight", 0.0))
+        self.cls_confusion_weight = float(self.hyp.get("cls_confusion_weight", 0.0))
+        self.loc_fp_iou_thresh = float(self.hyp.get("loc_fp_iou_thresh", 0.0))
         self.iou_head_weight = float(self.hyp.get("iou_head_weight", 0.0))
         self.bce = BlurredAsymmetricBCELoss(
             neg_margin=self.hyp.get("neg_margin", 0.0),
@@ -1018,14 +1024,46 @@ class YOLOv11DetectionLoss(nn.Module):
             loss[1] = (bce_raw * cls_w).sum() / target_scores_sum
         else:
             cls_raw = self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask)
-            if glare_anchor is not None:
+            need_prob = (
+                self.pos_conf_boost > 0.0
+                or self.hard_neg_weight > 0.0
+                or self.cls_confusion_weight > 0.0
+                or self.loc_fp_iou_thresh > 0.0
+                or glare_anchor is not None
+            )
+            prob_det = pred_scores.detach().sigmoid() if need_prob else None
+
+            no_blur_bg = (bg_bool & (glare_anchor > 0.1)) if glare_anchor is not None else None
+            if self.loc_fp_iou_thresh > 0.0 and gt_bboxes.shape[1] > 0:
+                cand_thr = min(0.5, float(self.bce.neg_blur_tau))
+                cand_mask = (~fg_mask) & (prob_det.amax(dim=-1) >= cand_thr)
+                if cand_mask.any():
+                    b_idx, a_idx = cand_mask.nonzero(as_tuple=True)
+                    p_sel = (pred_bboxes.detach()[b_idx, a_idx] * stride_tensor[a_idx]).type(gt_bboxes.dtype)
+                    g_sel = gt_bboxes[b_idx]
+                    m_sel = mask_gt[b_idx].squeeze(-1).to(gt_bboxes.dtype)
+                    iou_km = bbox_iou(p_sel.unsqueeze(1), g_sel, xywh=False).squeeze(-1) * m_sel
+                    loc_fp_bg = torch.zeros_like(fg_mask)
+                    loc_fp_bg[b_idx, a_idx] = iou_km.amax(dim=1) >= self.loc_fp_iou_thresh
+                    loc_fp_bg = loc_fp_bg.unsqueeze(-1)
+                    no_blur_bg = loc_fp_bg if no_blur_bg is None else (no_blur_bg | loc_fp_bg)
+
+            if no_blur_bg is not None:
                 raw_bce_bg = F.binary_cross_entropy_with_logits(
                     pred_scores, torch.zeros_like(pred_scores), reduction="none"
                 )
-                cls_raw = torch.where(bg_bool & (glare_anchor > 0.1), raw_bce_bg, cls_raw)
-            if self.pos_conf_boost > 0.0 or self.hard_neg_weight > 0.0 or glare_anchor is not None:
-                prob_det = pred_scores.detach().sigmoid()
+                cls_raw = torch.where(no_blur_bg, raw_bce_bg, cls_raw)
+
+            if (
+                self.pos_conf_boost > 0.0
+                or self.hard_neg_weight > 0.0
+                or self.cls_confusion_weight > 0.0
+                or glare_anchor is not None
+            ):
                 w_fg = 1.0 + self.pos_conf_boost * cls_targets.to(dtype)
+                if self.cls_confusion_weight > 0.0:
+                    fg_wrong = (~bg_bool) & (target_scores <= 0)
+                    w_fg = torch.where(fg_wrong, 1.0 + self.cls_confusion_weight * prob_det.pow(2), w_fg)
                 w_bg = torch.ones_like(pred_scores)
                 if self.hard_neg_weight > 0.0:
                     w_bg = w_bg + self.hard_neg_weight * prob_det.pow(2)

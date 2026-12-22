@@ -1184,24 +1184,47 @@ class GlareSoftKneeInput(nn.Module):
 
 class NeckContextBlock(nn.Module):
     """
-    BN-free exact zero-init multi-scale depthwise context block (`DW 7x7 + dilated DW 3x3 d=2`)
-    for Neck N3/N4/N5 feature maps.
+    BN-free exact zero-init multi-scale depthwise context block for Neck N3/N4/N5 feature maps.
+    Defaults to `DW 7x7 + dilated DW 3x3 d=2` (Exp 5); when `dilated5=True` and `use_se=True`,
+    uses `DW 7x7 + dilated DW 5x5 d=2` (effective RF 9x9) with channel SE gating.
     """
 
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, dilated5: bool = False, use_se: bool = False):
         super().__init__()
         self.is_new_module = True
+        self.dilated5 = bool(dilated5)
+        self.use_se = bool(use_se)
         gn = _gn_groups(channels, preferred=8)
         self.dw7 = nn.Conv2d(channels, channels, kernel_size=7, stride=1, padding=3, groups=channels, bias=False)
-        self.dw3d = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=2, dilation=2, groups=channels, bias=False)
+        if self.dilated5:
+            self.dw3d = nn.Conv2d(
+                channels, channels, kernel_size=5, stride=1, padding=4, dilation=2, groups=channels, bias=False
+            )
+        else:
+            self.dw3d = nn.Conv2d(
+                channels, channels, kernel_size=3, stride=1, padding=2, dilation=2, groups=channels, bias=False
+            )
         self.norm = nn.GroupNorm(gn, channels)
         self.act = nn.SiLU(inplace=True)
+        if self.use_se:
+            mid = max(16, channels // 8)
+            self.se = nn.Sequential(
+                nn.Conv2d(channels, mid, kernel_size=1, bias=True),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(mid, channels, kernel_size=1, bias=True),
+                nn.Sigmoid(),
+            )
+        else:
+            self.se = None
         self.proj = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.proj(self.act(self.norm(self.dw7(x) + self.dw3d(x))))
+        h = self.act(self.norm(self.dw7(x) + self.dw3d(x)))
+        if self.se is not None:
+            h = h * self.se(h.mean(dim=(2, 3), keepdim=True))
+        return x + self.proj(h)
 
 
 class IoUPredHead(nn.Module):
