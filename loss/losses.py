@@ -63,6 +63,9 @@ DEFAULT_V11_HYP: Dict[str, Any] = {
     "glare_neg_weight": 0.0,    # Extra background penalty on glare anchors (0 disables)
     "nwd_weight": 0.0,          # NWD blend weight for small objects (0 disables)
     "small_box_boost": 0.0,     # Extra box/DFL weight boost for small objects (0 disables)
+    "pos_conf_boost": 0.0,      # Extra foreground BCE weight scaled by quality score (0 disables)
+    "hard_neg_weight": 0.0,     # Extra background BCE penalty on high-prob false positives (0 disables)
+    "iou_head_weight": 0.0,     # Supervised IoUPredHead BCE loss weight (0 disables)
 }
 
 
@@ -102,6 +105,9 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         "glare_neg_weight",
         "nwd_weight",
         "small_box_boost",
+        "pos_conf_boost",
+        "hard_neg_weight",
+        "iou_head_weight",
     )
     if isinstance(hyp, dict):
         for k in ("box", "cls", "dfl", *extra_keys):
@@ -833,6 +839,9 @@ class YOLOv11DetectionLoss(nn.Module):
         self.vfl_pos_power = float(self.hyp.get("vfl_pos_power", 0.5))
         self.vfl_neg_floor = float(self.hyp.get("vfl_neg_floor", 0.01))
         self.glare_neg_weight = float(self.hyp.get("glare_neg_weight", 0.0))
+        self.pos_conf_boost = float(self.hyp.get("pos_conf_boost", 0.0))
+        self.hard_neg_weight = float(self.hyp.get("hard_neg_weight", 0.0))
+        self.iou_head_weight = float(self.hyp.get("iou_head_weight", 0.0))
         self.bce = BlurredAsymmetricBCELoss(
             neg_margin=self.hyp.get("neg_margin", 0.0),
             neg_gamma=self.hyp.get("neg_gamma", 0.0),
@@ -1014,12 +1023,16 @@ class YOLOv11DetectionLoss(nn.Module):
                     pred_scores, torch.zeros_like(pred_scores), reduction="none"
                 )
                 cls_raw = torch.where(bg_bool & (glare_anchor > 0.1), raw_bce_bg, cls_raw)
-                bg_w = torch.where(
-                    bg_bool,
-                    1.0 + self.glare_neg_weight * glare_anchor,
-                    torch.ones_like(glare_anchor),
-                )
-                cls_raw = cls_raw * bg_w
+            if self.pos_conf_boost > 0.0 or self.hard_neg_weight > 0.0 or glare_anchor is not None:
+                prob_det = pred_scores.detach().sigmoid()
+                w_fg = 1.0 + self.pos_conf_boost * cls_targets.to(dtype)
+                w_bg = torch.ones_like(pred_scores)
+                if self.hard_neg_weight > 0.0:
+                    w_bg = w_bg + self.hard_neg_weight * prob_det.pow(2)
+                if glare_anchor is not None:
+                    w_bg = w_bg * (1.0 + self.glare_neg_weight * glare_anchor)
+                cls_w = torch.where(bg_bool, w_bg, w_fg)
+                cls_raw = cls_raw * cls_w
             loss[1] = cls_raw.sum() / target_scores_sum
 
         # Box & DFL/L1 loss
@@ -1039,6 +1052,30 @@ class YOLOv11DetectionLoss(nn.Module):
         loss[0] *= self.hyp["box"]
         loss[1] *= self.hyp["cls"]
         loss[2] *= self.hyp["dfl"]
+
+        # Optional supervised IoUPredHead BCE loss (positive true IoU + hard/glare background = 0)
+        if "iou" in preds and preds["iou"] is not None and self.iou_head_weight > 0.0:
+            pred_iou_logits = preds["iou"].permute(0, 2, 1).contiguous().float().squeeze(-1)
+            loss_ih = 0.0 * pred_iou_logits.sum()
+            if fg_mask.any():
+                true_iou = bbox_iou(
+                    pred_bboxes[fg_mask].detach(),
+                    (target_bboxes / stride_tensor)[fg_mask],
+                    xywh=False,
+                ).squeeze(-1).clamp(0.0, 1.0)
+                loss_ih = loss_ih + F.binary_cross_entropy_with_logits(
+                    pred_iou_logits[fg_mask], true_iou, reduction="mean"
+                )
+            hard_bg = (~fg_mask) & (pred_scores.detach().sigmoid().amax(dim=-1) > 0.15)
+            if glare_anchor is not None:
+                hard_bg = hard_bg | ((~fg_mask) & (glare_anchor.squeeze(-1) > 0.1))
+            if hard_bg.any():
+                loss_ih = loss_ih + 0.5 * F.binary_cross_entropy_with_logits(
+                    pred_iou_logits[hard_bg],
+                    torch.zeros_like(pred_iou_logits[hard_bg]),
+                    reduction="mean",
+                )
+            loss[1] = loss[1] + self.iou_head_weight * loss_ih
 
         # Return (box, dfl_or_l1, cls) ordering so train.py logs [box, aux, cls] uniformly
         return loss.sum() * batch_size, torch.stack((loss[0], loss[2], loss[1])).detach()

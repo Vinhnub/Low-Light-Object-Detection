@@ -1144,3 +1144,82 @@ class DFLConfidenceCalibrator(nn.Module):
             sharp = 1.0 + (p * (p + 1e-7).log()).sum(dim=2).mean(dim=1, keepdim=True) / self.log_rm
             feat = torch.cat([top1, top2_mean, sharp], dim=1) - 0.5
         return 2.0 * torch.tanh(self.fc2(self.act(self.fc1(feat.to(dtype=boxes.dtype)))))
+
+
+# ==================================================================================================
+# LLOD-V3 Modules: Glare Soft-Knee Input, Neck Multi-Scale Context & Supervised IoU Head
+# ==================================================================================================
+
+
+class GlareSoftKneeInput(nn.Module):
+    """
+    1-scalar learnable FP32 soft-knee highlight compressor for dark scenes (exact zero-init identity).
+    Strictly preserves all pixels with luminance Y <= 0.62 (zero dark noise amplification) while
+    compressing bright glare spikes before Backbone convolutions can spread halos.
+    """
+
+    def __init__(self, tau: float = 0.62):
+        super().__init__()
+        self.is_new_module = True
+        self.tau = float(tau)
+        self.knee_alpha = nn.Parameter(torch.tensor(0.0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=False):
+            xf = x.float()
+            r, g, b = xf[:, 0:1], xf[:, 1:2], xf[:, 2:3]
+            y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0)
+            dark_scene = torch.sigmoid((0.45 - y.mean(dim=(2, 3), keepdim=True)) * 8.0)
+
+            tau = self.tau
+            excess = F.relu(y - tau)
+            y_comp = tau + (1.0 - tau) * 0.55 * torch.tanh(excess / (1.0 - tau + 1e-4))
+            alpha = torch.tanh(self.knee_alpha)
+            y_new = y + (dark_scene * alpha) * (y_comp - y)
+            scale = ((y_new + 1e-4) / (y + 1e-4)).clamp(0.45, 1.05)
+            mask_hi = (y > tau).to(xf.dtype)
+            out = (xf * (1.0 + mask_hi * (scale - 1.0)) + 0.0 * alpha).clamp(0.0, 1.0)
+        return out.to(x.dtype)
+
+
+class NeckContextBlock(nn.Module):
+    """
+    BN-free exact zero-init multi-scale depthwise context block (`DW 7x7 + dilated DW 3x3 d=2`)
+    for Neck N3/N4/N5 feature maps.
+    """
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.is_new_module = True
+        gn = _gn_groups(channels, preferred=8)
+        self.dw7 = nn.Conv2d(channels, channels, kernel_size=7, stride=1, padding=3, groups=channels, bias=False)
+        self.dw3d = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=2, dilation=2, groups=channels, bias=False)
+        self.norm = nn.GroupNorm(gn, channels)
+        self.act = nn.SiLU(inplace=True)
+        self.proj = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.proj(self.act(self.norm(self.dw7(x) + self.dw3d(x))))
+
+
+class IoUPredHead(nn.Module):
+    """
+    BN-free exact zero-init IoU prediction branch attached to detached `cv2` penultimate box features.
+    At init `out == 0`, so `sigmoid(0) == 0.5` (exact multiplicative identity during inference).
+    """
+
+    def __init__(self, c_in: int, hidden: int = 32):
+        super().__init__()
+        self.is_new_module = True
+        gn = _gn_groups(hidden, preferred=8)
+        self.conv1 = nn.Conv2d(c_in, hidden, kernel_size=3, stride=1, padding=1, bias=False)
+        self.norm = nn.GroupNorm(gn, hidden)
+        self.act = nn.SiLU(inplace=True)
+        self.out = nn.Conv2d(hidden, 1, kernel_size=1, bias=True)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, box_feat: torch.Tensor) -> torch.Tensor:
+        return self.out(self.act(self.norm(self.conv1(box_feat))))

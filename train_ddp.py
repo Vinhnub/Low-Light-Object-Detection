@@ -643,15 +643,23 @@ def build_model(local_rank: int, num_classes: int):
         or opt.llod_glare_suppress
         or opt.llod_p2_semantic_gate
         or opt.llod_dfl_conf
+        or opt.llod_glare_knee
+        or opt.llod_neck_context
+        or opt.llod_iou_head
     ):
         llod_cfg = {
             "stem": bool(opt.llod_stem),
             "hdr_norm": bool(opt.llod_hdr_norm),
             "p2_bridge": bool(opt.llod_p2_bridge),
             "p2_semantic_gate": bool(opt.llod_p2_semantic_gate),
+            "p2_mid_ratio": float(opt.llod_p2_mid_ratio),
             "contrast_gate": bool(opt.llod_contrast_gate),
             "glare_suppress": bool(opt.llod_glare_suppress),
+            "glare_knee": bool(opt.llod_glare_knee),
+            "neck_context": bool(opt.llod_neck_context),
             "dfl_conf": bool(opt.llod_dfl_conf),
+            "iou_head": bool(opt.llod_iou_head),
+            "iou_calib_gain": float(opt.llod_iou_calib_gain),
         }
     if is_master():
         print(
@@ -978,14 +986,17 @@ if __name__ == "__main__":
             )
             f.write(
                 f"llod: stem={opt.llod_stem} (hdr_norm={opt.llod_hdr_norm}) | "
-                f"p2_bridge={opt.llod_p2_bridge} (sem_gate={opt.llod_p2_semantic_gate}) | "
-                f"contrast_gate={opt.llod_contrast_gate} | glare_suppress={opt.llod_glare_suppress} | "
-                f"dfl_conf={opt.llod_dfl_conf}\n"
+                f"p2_bridge={opt.llod_p2_bridge} (sem_gate={opt.llod_p2_semantic_gate}, mid={opt.llod_p2_mid_ratio}) | "
+                f"contrast_gate={opt.llod_contrast_gate} | glare_knee={opt.llod_glare_knee} | "
+                f"glare_suppress={opt.llod_glare_suppress} | neck_context={opt.llod_neck_context} | "
+                f"dfl_conf={opt.llod_dfl_conf} | iou_head={opt.llod_iou_head} (gain={opt.llod_iou_calib_gain})\n"
             )
             f.write(
                 f"llod_loss: cls_loss_type={opt.cls_loss_type} "
                 f"(vfl_alpha={opt.vfl_alpha}, gamma={opt.vfl_gamma}, pos_pow={opt.vfl_pos_power}, neg_floor={opt.vfl_neg_floor}) | "
-                f"glare_neg_weight={opt.glare_neg_weight} | nwd_weight={opt.nwd_weight} | small_box_boost={opt.small_box_boost}\n"
+                f"pos_conf_boost={opt.pos_conf_boost} | hard_neg_weight={opt.hard_neg_weight} | "
+                f"glare_neg_weight={opt.glare_neg_weight} | iou_head_weight={opt.iou_head_weight} | "
+                f"nwd_weight={opt.nwd_weight} | small_box_boost={opt.small_box_boost}\n"
             )
             f.write(
                 f"ema: enabled={opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau}) | "

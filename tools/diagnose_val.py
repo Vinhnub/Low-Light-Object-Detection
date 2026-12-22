@@ -138,6 +138,31 @@ def _collect_llod_diagnostics(model: torch.nn.Module) -> Dict:
             "fc2_w_l2": round(float(cal.fc2.weight.detach().float().norm().item()), 5),
             "fc2_b_l2": round(float(cal.fc2.bias.detach().float().norm().item()), 5),
         }
+
+    knee = getattr(model, "llod_glare_knee", None)
+    if knee is not None:
+        ka = float(knee.knee_alpha.detach().float().item())
+        diag["glare_knee"] = {
+            "knee_alpha": round(ka, 5),
+            "alpha_tanh": round(float(np.tanh(ka)), 5),
+        }
+
+    nctx = getattr(model, "llod_neck_context", None)
+    if nctx is not None:
+        diag["neck_context"] = {
+            k: round(float(blk.proj.weight.detach().float().norm().item()), 5)
+            for k, blk in nctx.items()
+        }
+
+    iheads = getattr(head, "iou_heads", None) if head is not None else None
+    if iheads is not None:
+        diag["iou_heads"] = [
+            {
+                "out_w_l2": round(float(h.out.weight.detach().float().norm().item()), 5),
+                "out_b_mean": round(float(h.out.bias.detach().float().mean().item()), 5),
+            }
+            for h in iheads
+        ]
     return diag
 
 

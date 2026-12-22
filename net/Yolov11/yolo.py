@@ -54,10 +54,13 @@ from .common import (
     GhostBottleneck,
     GhostConv,
     GlareKeyBias,
+    GlareSoftKneeInput,
     GlareSuppressGate,
     HDRDualRangeYCbCrStem,
+    IoUPredHead,
     LightConv,
     LosslessP2ToP3EdgeBridge,
+    NeckContextBlock,
     Proto,
     PSABlock,
     SCDown,
@@ -236,10 +239,23 @@ class Detect(nn.Module):
         if box_head is None or cls_head is None:
             return {}
         bs = x[0].shape[0]
-        boxes = torch.cat(
-            [box_head[i](x[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)],
-            dim=-1,
-        )
+        iou_heads = getattr(self, "iou_heads", None)
+        iou_logits = None
+        if iou_heads is not None:
+            b_feats = [box_head[i][:-1](x[i]) for i in range(self.nl)]
+            boxes = torch.cat(
+                [box_head[i][-1](b_feats[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)],
+                dim=-1,
+            )
+            iou_logits = torch.cat(
+                [iou_heads[i](b_feats[i].detach()).view(bs, 1, -1) for i in range(self.nl)],
+                dim=-1,
+            )
+        else:
+            boxes = torch.cat(
+                [box_head[i](x[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)],
+                dim=-1,
+            )
         scores = torch.cat(
             [cls_head[i](x[i]).view(bs, self.nc, -1) for i in range(self.nl)],
             dim=-1,
@@ -247,7 +263,10 @@ class Detect(nn.Module):
         cal = getattr(self, "dfl_conf_calibrator", None)
         if cal is not None and self.reg_max > 1:
             scores = scores + cal(boxes)
-        return {"boxes": boxes, "scores": scores, "feats": x}
+        out = {"boxes": boxes, "scores": scores, "feats": x}
+        if iou_logits is not None:
+            out["iou"] = iou_logits
+        return out
 
     def forward(
         self, x: List[torch.Tensor]
@@ -270,7 +289,12 @@ class Detect(nn.Module):
 
     def _inference(self, x: Dict[str, Any]) -> torch.Tensor:
         dbox = self._get_decode_boxes(x)
-        return torch.cat((dbox, x["scores"].sigmoid()), 1)
+        cls_prob = x["scores"].sigmoid()
+        if "iou" in x and x["iou"] is not None:
+            iou_prob = x["iou"].sigmoid()
+            gain = float(getattr(self, "iou_calib_gain", 0.70))
+            cls_prob = (cls_prob * (1.0 + gain * (iou_prob - 0.5))).clamp(0.0, 1.0)
+        return torch.cat((dbox, cls_prob), 1)
 
     def _get_decode_boxes(self, x: Dict[str, Any]) -> torch.Tensor:
         shape = x["feats"][0].shape
@@ -732,10 +756,13 @@ class BaseModel(nn.Module):
         glare_c2psa = bool(getattr(self, "llod_glare_c2psa", False))
         glare_prior = compute_glare_prior(x_raw) if (glare_gates is not None or glare_c2psa) else None
 
+        if getattr(self, "llod_glare_knee", None) is not None:
+            x = self.llod_glare_knee(x)
         if getattr(self, "llod_stem_adapter", None) is not None:
             x = self.llod_stem_adapter(x)
         y = []
         p2_bridge = getattr(self, "llod_p2_bridge", None)
+        neck_context = getattr(self, "llod_neck_context", None)
         contrast_gates = getattr(self, "llod_contrast_gates", None)
         for m in self.model:
             if m.f != -1:
@@ -755,6 +782,8 @@ class BaseModel(nn.Module):
                     y[2],
                     glare_p2=(glare_prior[:, 0:1] if glare_prior is not None else None),
                 )
+            if neck_context is not None and str(m.i) in neck_context:
+                x = neck_context[str(m.i)](x)
             if glare_gates is not None and str(m.i) in glare_gates:
                 x = glare_gates[str(m.i)](x, glare_prior)
             if contrast_gates is not None and str(m.i) in contrast_gates:
@@ -862,6 +891,8 @@ class DetectionModel(BaseModel):
         self.llod_contrast_gates: Optional[nn.ModuleDict] = None
         self.llod_glare_gates: Optional[nn.ModuleDict] = None
         self.llod_glare_c2psa: bool = False
+        self.llod_glare_knee: Optional[nn.Module] = None
+        self.llod_neck_context: Optional[nn.ModuleDict] = None
 
         # Build strides
         m = self.model[-1]
@@ -875,6 +906,8 @@ class DetectionModel(BaseModel):
             c_n3 = int(m.cv2[0][0].conv.in_channels)
             c_n4 = int(m.cv2[1][0].conv.in_channels)
             c_n5 = int(m.cv2[2][0].conv.in_channels)
+            if self.llod_cfg.get("glare_knee", False):
+                self.llod_glare_knee = GlareSoftKneeInput()
             if self.llod_cfg.get("stem", False):
                 self.llod_stem_adapter = HDRDualRangeYCbCrStem(
                     hidden_ch=int(self.llod_cfg.get("stem_hidden", 12)),
@@ -893,6 +926,14 @@ class DetectionModel(BaseModel):
                     c_n3=c_n3,
                     mid_ratio=float(self.llod_cfg.get("p2_mid_ratio", 0.25)),
                     semantic_gate=bool(self.llod_cfg.get("p2_semantic_gate", False)),
+                )
+            if self.llod_cfg.get("neck_context", False):
+                self.llod_neck_context = nn.ModuleDict(
+                    {
+                        "16": NeckContextBlock(c_n3),
+                        "19": NeckContextBlock(c_n4),
+                        "22": NeckContextBlock(c_n5),
+                    }
                 )
             if self.llod_cfg.get("contrast_gate", False):
                 self.llod_contrast_gates = nn.ModuleDict(
@@ -923,6 +964,10 @@ class DetectionModel(BaseModel):
                 self.llod_glare_c2psa = True
             if self.llod_cfg.get("dfl_conf", False) and m.reg_max > 1:
                 m.dfl_conf_calibrator = DFLConfidenceCalibrator(reg_max=m.reg_max, nc=m.nc)
+            if self.llod_cfg.get("iou_head", False):
+                c2_box = int(m.cv2[0][-1].in_channels)
+                m.iou_heads = nn.ModuleList(IoUPredHead(c2_box, hidden=32) for _ in range(m.nl))
+                m.iou_calib_gain = float(self.llod_cfg.get("iou_calib_gain", 0.70))
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
