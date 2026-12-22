@@ -23,6 +23,7 @@ from loss.loss_utils import (
     bbox_iou,
     smooth_BCE,
 )
+from net.Yolov11.common import compute_glare_prior
 from net.Yolov11.utils import bbox2dist, dist2bbox, make_anchors, xywh2xyxy
 
 
@@ -44,7 +45,7 @@ DEFAULT_HYP: Dict[str, float] = {
 }
 
 # Default YOLOv11 / YOLOv26 hyperparameters (Ultralytics default.yaml + asymmetric/blur cls extensions)
-DEFAULT_V11_HYP: Dict[str, float] = {
+DEFAULT_V11_HYP: Dict[str, Any] = {
     "box": 7.5,                 # box loss gain
     "cls": 0.5,                 # cls loss gain
     "dfl": 1.5,                 # dfl / l1 box regression loss gain
@@ -54,6 +55,14 @@ DEFAULT_V11_HYP: Dict[str, float] = {
     "neg_blur_tau": 1.0,        # High-confidence negative blur threshold (>=1.0 disables)
     "neg_blur_alpha": 0.10,     # High-confidence negative blur decay temperature
     "blur_warmup_epochs": 15.0, # Warmup epochs before activating high-conf negative blur
+    "cls_loss_type": "bce",     # 'bce' or 'vfl'
+    "vfl_alpha": 0.75,          # VFL negative weighting alpha
+    "vfl_gamma": 1.5,           # VFL negative focusing exponent
+    "vfl_pos_power": 0.5,       # VFL positive IoU-score weighting power
+    "vfl_neg_floor": 0.01,      # VFL minimum negative weight floor
+    "glare_neg_weight": 0.0,    # Extra background penalty on glare anchors (0 disables)
+    "nwd_weight": 0.0,          # NWD blend weight for small objects (0 disables)
+    "small_box_boost": 0.0,     # Extra box/DFL weight boost for small objects (0 disables)
 }
 
 
@@ -74,9 +83,9 @@ def _get_detect_head(model: nn.Module) -> nn.Module:
     )
 
 
-def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[str, float]:
-    """Extract YOLOv11/YOLOv26 loss gains and asymmetric/blur cls parameters from dict or Namespace."""
-    h = dict(DEFAULT_V11_HYP)
+def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[str, Any]:
+    """Extract YOLOv11/YOLOv26 loss gains and asymmetric/blur/VFL/NWD/glare parameters."""
+    h: Dict[str, Any] = dict(DEFAULT_V11_HYP)
     if hyp is None:
         return h
     extra_keys = (
@@ -86,11 +95,20 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         "neg_blur_tau",
         "neg_blur_alpha",
         "blur_warmup_epochs",
+        "vfl_alpha",
+        "vfl_gamma",
+        "vfl_pos_power",
+        "vfl_neg_floor",
+        "glare_neg_weight",
+        "nwd_weight",
+        "small_box_boost",
     )
     if isinstance(hyp, dict):
         for k in ("box", "cls", "dfl", *extra_keys):
             if hyp.get(k) is not None:
                 h[k] = float(hyp[k])
+        if hyp.get("cls_loss_type") is not None:
+            h["cls_loss_type"] = str(hyp["cls_loss_type"]).lower()
         return h
     if getattr(hyp, "box_weight", None) is not None:
         h["box"] = float(hyp.box_weight)
@@ -107,6 +125,8 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
     for k in extra_keys:
         if getattr(hyp, k, None) is not None:
             h[k] = float(getattr(hyp, k))
+    if getattr(hyp, "cls_loss_type", None) is not None:
+        h["cls_loss_type"] = str(getattr(hyp, "cls_loss_type")).lower()
     return h
 
 
@@ -314,6 +334,7 @@ class YOLOv5DetectionLoss(nn.Module):
         self,
         p: List[torch.Tensor],
         targets: torch.Tensor,
+        images: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if isinstance(p, tuple) and len(p) == 2 and isinstance(p[1], list):
             p = p[1]
@@ -684,12 +705,20 @@ class DFLoss(nn.Module):
 
 
 class BboxLoss(nn.Module):
-    """Bounding Box CIoU + DFL (YOLOv11) / normalized L1 (YOLOv26 `reg_max=1`) loss."""
+    """Bounding Box CIoU (optional NWD small-object blend) + DFL / normalized L1 loss."""
 
-    def __init__(self, reg_max: int = 16, iou_type: str = "ciou"):
+    def __init__(
+        self,
+        reg_max: int = 16,
+        iou_type: str = "ciou",
+        nwd_weight: float = 0.0,
+        small_box_boost: float = 0.0,
+    ):
         super().__init__()
         self.reg_max = reg_max
         self.iou_type = iou_type.lower()
+        self.nwd_weight = float(nwd_weight)
+        self.small_box_boost = float(small_box_boost)
         self.dfl_loss = DFLoss(reg_max) if reg_max > 1 else None
 
     def forward(
@@ -715,7 +744,32 @@ class BboxLoss(nn.Module):
             EIoU=(self.iou_type == "eiou"),
             SIoU=(self.iou_type == "siou"),
         )
-        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+        if self.nwd_weight > 0.0 or self.small_box_boost > 0.0:
+            stride_e = stride.view(1, -1, 1)
+            pred_px = (pred_bboxes * stride_e)[fg_mask]
+            gt_px = (target_bboxes * stride_e)[fg_mask]
+            gw = (gt_px[:, 2] - gt_px[:, 0]).clamp(min=1.0)
+            gh = (gt_px[:, 3] - gt_px[:, 1]).clamp(min=1.0)
+            gt_area = (gw * gh).unsqueeze(-1)
+            small_factor = ((64.0 - gt_area.sqrt()) / 48.0).clamp(0.0, 1.0)
+
+            if self.nwd_weight > 0.0:
+                pw = (pred_px[:, 2] - pred_px[:, 0]).clamp(min=1.0)
+                ph = (pred_px[:, 3] - pred_px[:, 1]).clamp(min=1.0)
+                cx1, cy1 = 0.5 * (pred_px[:, 0] + pred_px[:, 2]), 0.5 * (pred_px[:, 1] + pred_px[:, 3])
+                cx2, cy2 = 0.5 * (gt_px[:, 0] + gt_px[:, 2]), 0.5 * (gt_px[:, 1] + gt_px[:, 3])
+                w2_sq = (cx1 - cx2) ** 2 + (cy1 - cy2) ** 2 + 0.25 * ((pw - gw) ** 2 + (ph - gh) ** 2)
+                nwd = torch.exp(-torch.sqrt(w2_sq + 1e-7) / 12.8).unsqueeze(-1)
+                eff_nwd = self.nwd_weight * (0.25 + 0.75 * small_factor)
+                box_err = (1.0 - eff_nwd) * (1.0 - iou) + eff_nwd * (1.0 - nwd)
+            else:
+                box_err = 1.0 - iou
+
+            weight_box = weight * (1.0 + self.small_box_boost * small_factor)
+            loss_iou = (box_err * weight_box).sum() / target_scores_sum
+        else:
+            weight_box = weight
+            loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
 
         if self.dfl_loss is not None:
             target_ltrb = bbox2dist(anchor_points, target_bboxes, self.dfl_loss.reg_max - 1)
@@ -724,7 +778,7 @@ class BboxLoss(nn.Module):
                     pred_dist[fg_mask].view(-1, self.dfl_loss.reg_max),
                     target_ltrb[fg_mask],
                 )
-                * weight
+                * weight_box
             )
             loss_dfl = loss_dfl.sum() / target_scores_sum
         else:
@@ -739,7 +793,7 @@ class BboxLoss(nn.Module):
                 F.l1_loss(
                     pred_dist_norm[fg_mask], target_ltrb[fg_mask], reduction="none"
                 ).mean(-1, keepdim=True)
-                * weight
+                * weight_box
             )
             loss_dfl = loss_dfl.sum() / target_scores_sum
 
@@ -773,6 +827,12 @@ class YOLOv11DetectionLoss(nn.Module):
         self.hyp = _resolve_v11_hyp(hyp)
         self.label_smoothing = float(self.hyp.get("label_smoothing", 0.0))
         self.cp, self.cn = smooth_BCE(eps=self.label_smoothing)
+        self.cls_loss_type = str(self.hyp.get("cls_loss_type", "bce")).lower()
+        self.vfl_alpha = float(self.hyp.get("vfl_alpha", 0.75))
+        self.vfl_gamma = float(self.hyp.get("vfl_gamma", 1.5))
+        self.vfl_pos_power = float(self.hyp.get("vfl_pos_power", 0.5))
+        self.vfl_neg_floor = float(self.hyp.get("vfl_neg_floor", 0.01))
+        self.glare_neg_weight = float(self.hyp.get("glare_neg_weight", 0.0))
         self.bce = BlurredAsymmetricBCELoss(
             neg_margin=self.hyp.get("neg_margin", 0.0),
             neg_gamma=self.hyp.get("neg_gamma", 0.0),
@@ -797,7 +857,12 @@ class YOLOv11DetectionLoss(nn.Module):
             beta=6.0,
             topk2=tal_topk2,
         )
-        self.bbox_loss = BboxLoss(m.reg_max, iou_type=iou_type).to(device)
+        self.bbox_loss = BboxLoss(
+            m.reg_max,
+            iou_type=iou_type,
+            nwd_weight=float(self.hyp.get("nwd_weight", 0.0)),
+            small_box_boost=float(self.hyp.get("small_box_boost", 0.0)),
+        ).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
         self.updates = 0
 
@@ -864,6 +929,7 @@ class YOLOv11DetectionLoss(nn.Module):
         self,
         preds: Union[Dict[str, Any], Tuple[Any, Dict[str, Any]]],
         batch: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        images: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if isinstance(preds, tuple):
             preds = preds[1]
@@ -897,7 +963,20 @@ class YOLOv11DetectionLoss(nn.Module):
         target_scores_sum = max(target_scores.sum(), 1)
         loss = torch.zeros(3, device=device)
 
-        # Cls loss (with optional foreground label smoothing + BlurredAsymmetricBCELoss)
+        # Optional per-anchor glare peak mask `[B, A, 1]` for background FP penalty
+        glare_anchor = None
+        if images is not None and self.glare_neg_weight > 0.0:
+            g4_peak = compute_glare_prior(images)[:, 0:1]
+            glare_anchor = (
+                torch.cat(
+                    [F.adaptive_max_pool2d(g4_peak, f.shape[-2:]).flatten(2) for f in feats],
+                    dim=-1,
+                )
+                .permute(0, 2, 1)
+                .to(dtype)
+            )
+
+        # Cls loss (VFL or BCE / BlurredAsymmetricBCELoss with optional glare background penalty)
         if self.label_smoothing > 0.0:
             fg_quality = target_scores.sum(dim=-1, keepdim=True)
             if self.nc > 1:
@@ -907,10 +986,41 @@ class YOLOv11DetectionLoss(nn.Module):
         else:
             cls_targets = target_scores
 
-        loss[1] = (
-            self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask).sum()
-            / target_scores_sum
-        )
+        bg_bool = (~fg_mask).unsqueeze(-1)
+        if self.cls_loss_type == "vfl":
+            bce_raw = F.binary_cross_entropy_with_logits(
+                pred_scores, cls_targets.to(dtype), reduction="none"
+            )
+            prob = pred_scores.detach().sigmoid()
+            pos_mask = cls_targets > 0
+            w_pos = (
+                cls_targets.clamp(min=1e-4).pow(self.vfl_pos_power)
+                if self.vfl_pos_power > 0.0
+                else torch.ones_like(cls_targets, dtype=dtype)
+            )
+            w_neg = self.vfl_alpha * (prob.pow(self.vfl_gamma) + self.vfl_neg_floor)
+            if glare_anchor is not None:
+                w_neg = w_neg * torch.where(
+                    bg_bool,
+                    1.0 + self.glare_neg_weight * glare_anchor,
+                    torch.ones_like(glare_anchor),
+                )
+            cls_w = torch.where(pos_mask, w_pos.to(dtype), w_neg.to(dtype))
+            loss[1] = (bce_raw * cls_w).sum() / target_scores_sum
+        else:
+            cls_raw = self.bce(pred_scores, cls_targets.to(dtype), fg_mask=fg_mask)
+            if glare_anchor is not None:
+                raw_bce_bg = F.binary_cross_entropy_with_logits(
+                    pred_scores, torch.zeros_like(pred_scores), reduction="none"
+                )
+                cls_raw = torch.where(bg_bool & (glare_anchor > 0.1), raw_bce_bg, cls_raw)
+                bg_w = torch.where(
+                    bg_bool,
+                    1.0 + self.glare_neg_weight * glare_anchor,
+                    torch.ones_like(glare_anchor),
+                )
+                cls_raw = cls_raw * bg_w
+            loss[1] = cls_raw.sum() / target_scores_sum
 
         # Box & DFL/L1 loss
         if fg_mask.sum():
@@ -993,16 +1103,17 @@ class YOLOv26DetectionLoss(nn.Module):
         self,
         preds: Union[Dict[str, Any], Tuple[Any, Dict[str, Any]]],
         batch: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        images: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if isinstance(preds, tuple):
             preds = preds[1]
         if "one2many" in preds and "one2one" in preds:
-            loss_o2m, items_o2m = self.one2many(preds["one2many"], batch)
-            loss_o2o, items_o2o = self.one2one(preds["one2one"], batch)
+            loss_o2m, items_o2m = self.one2many(preds["one2many"], batch, images=images)
+            loss_o2o, items_o2o = self.one2one(preds["one2one"], batch, images=images)
             total_loss = self.o2m * loss_o2m + self.o2o * loss_o2o
             total_items = self.o2m * items_o2m + self.o2o * items_o2o
             return total_loss, total_items
-        return self.one2many(preds, batch)
+        return self.one2many(preds, batch, images=images)
 
 
 E2ELoss = YOLOv26DetectionLoss
@@ -1070,5 +1181,6 @@ class ComputeLoss(nn.Module):
         self,
         p: Any,
         targets: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        images: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.loss_fn(p, targets)
+        return self.loss_fn(p, targets, images=images)

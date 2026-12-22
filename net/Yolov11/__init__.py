@@ -35,9 +35,12 @@ from .common import (
     DWConv,
     DWConvTranspose2d,
     DarkContrastGate,
+    DFLConfidenceCalibrator,
     Focus,
     GhostBottleneck,
     GhostConv,
+    GlareKeyBias,
+    GlareSuppressGate,
     HDRDualRangeYCbCrStem,
     LightConv,
     LosslessP2ToP3EdgeBridge,
@@ -51,6 +54,7 @@ from .common import (
     TransformerBlock,
     TransformerLayer,
     autopad,
+    compute_glare_prior,
 )
 from .utils import (
     PRETRAINED_URLS,
@@ -148,6 +152,10 @@ __all__ = [
     "HDRDualRangeYCbCrStem",
     "LosslessP2ToP3EdgeBridge",
     "DarkContrastGate",
+    "compute_glare_prior",
+    "GlareKeyBias",
+    "GlareSuppressGate",
+    "DFLConfidenceCalibrator",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .common import (
     C1,
@@ -31,6 +32,7 @@ from .common import (
     PSA,
     SPP,
     SPPF,
+    Attention,
     Bottleneck,
     BottleneckCSP,
     C2f,
@@ -45,17 +47,21 @@ from .common import (
     Conv2,
     ConvTranspose,
     DarkContrastGate,
+    DFLConfidenceCalibrator,
     DWConv,
     DWConvTranspose2d,
     Focus,
     GhostBottleneck,
     GhostConv,
+    GlareKeyBias,
+    GlareSuppressGate,
     HDRDualRangeYCbCrStem,
     LightConv,
     LosslessP2ToP3EdgeBridge,
     Proto,
     PSABlock,
     SCDown,
+    compute_glare_prior,
 )
 from .utils import (
     dist2bbox,
@@ -238,6 +244,9 @@ class Detect(nn.Module):
             [cls_head[i](x[i]).view(bs, self.nc, -1) for i in range(self.nl)],
             dim=-1,
         )
+        cal = getattr(self, "dfl_conf_calibrator", None)
+        if cal is not None and self.reg_max > 1:
+            scores = scores + cal(boxes)
         return {"boxes": boxes, "scores": scores, "feats": x}
 
     def forward(
@@ -718,6 +727,11 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        x_raw = x
+        glare_gates = getattr(self, "llod_glare_gates", None)
+        glare_c2psa = bool(getattr(self, "llod_glare_c2psa", False))
+        glare_prior = compute_glare_prior(x_raw) if (glare_gates is not None or glare_c2psa) else None
+
         if getattr(self, "llod_stem_adapter", None) is not None:
             x = self.llod_stem_adapter(x)
         y = []
@@ -730,9 +744,19 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
-            x = m(x)
+            if m.i == 10 and glare_prior is not None and glare_c2psa:
+                g_p5 = F.adaptive_max_pool2d(glare_prior[:, 0:1], x.shape[-2:])
+                x = m(x, glare_map=g_p5)
+            else:
+                x = m(x)
             if m.i == 16 and p2_bridge is not None and len(y) > 2 and y[2] is not None:
-                x = p2_bridge(x, y[2])
+                x = p2_bridge(
+                    x,
+                    y[2],
+                    glare_p2=(glare_prior[:, 0:1] if glare_prior is not None else None),
+                )
+            if glare_gates is not None and str(m.i) in glare_gates:
+                x = glare_gates[str(m.i)](x, glare_prior)
             if contrast_gates is not None and str(m.i) in contrast_gates:
                 x = contrast_gates[str(m.i)](x)
             y.append(x if m.i in self.save else None)
@@ -836,6 +860,8 @@ class DetectionModel(BaseModel):
         self.llod_stem_adapter: Optional[nn.Module] = None
         self.llod_p2_bridge: Optional[nn.Module] = None
         self.llod_contrast_gates: Optional[nn.ModuleDict] = None
+        self.llod_glare_gates: Optional[nn.ModuleDict] = None
+        self.llod_glare_c2psa: bool = False
 
         # Build strides
         m = self.model[-1]
@@ -866,6 +892,7 @@ class DetectionModel(BaseModel):
                     c_p2=c_p2,
                     c_n3=c_n3,
                     mid_ratio=float(self.llod_cfg.get("p2_mid_ratio", 0.25)),
+                    semantic_gate=bool(self.llod_cfg.get("p2_semantic_gate", False)),
                 )
             if self.llod_cfg.get("contrast_gate", False):
                 self.llod_contrast_gates = nn.ModuleDict(
@@ -875,6 +902,27 @@ class DetectionModel(BaseModel):
                         "22": DarkContrastGate(c_n5),
                     }
                 )
+            if self.llod_cfg.get("glare_suppress", False):
+                b8_mod = self.model[8]
+                c_b8 = (
+                    int(b8_mod.cv2.conv.out_channels)
+                    if hasattr(b8_mod, "cv2") and hasattr(b8_mod.cv2, "conv")
+                    else c_n5
+                )
+                self.llod_glare_gates = nn.ModuleDict(
+                    {
+                        "8": GlareSuppressGate(c_b8),
+                        "16": GlareSuppressGate(c_n3),
+                        "19": GlareSuppressGate(c_n4),
+                        "22": GlareSuppressGate(c_n5),
+                    }
+                )
+                for sub in self.model[10].modules():
+                    if isinstance(sub, Attention):
+                        sub.glare_key_bias = GlareKeyBias(sub.num_heads)
+                self.llod_glare_c2psa = True
+            if self.llod_cfg.get("dfl_conf", False) and m.reg_max > 1:
+                m.dfl_conf_calibrator = DFLConfidenceCalibrator(reg_max=m.reg_max, nc=m.nc)
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace

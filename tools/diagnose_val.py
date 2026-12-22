@@ -104,6 +104,40 @@ def _collect_llod_diagnostics(model: torch.nn.Module) -> Dict:
                 "gamma_abs_max": round(float(rg.abs().max().item()), 5),
             }
         diag["contrast_gates"] = g_info
+
+    glare_gates = getattr(model, "llod_glare_gates", None)
+    if glare_gates is not None:
+        gg_info = {}
+        for k, g in glare_gates.items():
+            rg = g.res_gamma.detach().float()
+            gg_info[k] = {
+                "gamma_l2": round(float(rg.norm().item()), 5),
+                "gamma_mean": round(float(rg.mean().item()), 5),
+                "gamma_abs_max": round(float(rg.abs().max().item()), 5),
+            }
+        diag["glare_gates"] = gg_info
+
+    if getattr(model, "llod_glare_c2psa", False) and hasattr(model, "model") and len(model.model) > 10:
+        bias_list = []
+        for sub in model.model[10].modules():
+            gb = getattr(sub, "glare_key_bias", None)
+            if gb is not None:
+                ks = gb.key_scale.detach().float()
+                bias_list.append(
+                    {
+                        "key_scale": [round(float(v), 5) for v in ks.tolist()],
+                        "bias_3tanh": [round(float(3.0 * np.tanh(v)), 5) for v in ks.tolist()],
+                    }
+                )
+        diag["c2psa_glare_bias"] = bias_list
+
+    head = model.model[-1] if hasattr(model, "model") and len(model.model) else None
+    cal = getattr(head, "dfl_conf_calibrator", None) if head is not None else None
+    if cal is not None:
+        diag["dfl_conf"] = {
+            "fc2_w_l2": round(float(cal.fc2.weight.detach().float().norm().item()), 5),
+            "fc2_b_l2": round(float(cal.fc2.bias.detach().float().norm().item()), 5),
+        }
     return diag
 
 
@@ -156,10 +190,11 @@ def main():
         desc="Diagnosing Val (fused FP32, imgSize=640)",
     )
 
-    # Load GT boxes and compute image mean brightness + scale factor to 640 letterbox px
+    # Load GT boxes and compute image mean brightness, glare flag, and scale factor to 640 letterbox px
     img_ids: List[str] = []
     gt_map: Dict[str, List] = {}
     img_luma: Dict[str, float] = {}
+    img_glare: Dict[str, bool] = {}
     img_gain: Dict[str, float] = {}
     for p in dataset.im_files:
         stem = Path(p).stem
@@ -170,10 +205,13 @@ def main():
             img_gain[stem] = min(float(args.imgSize) / max(1, h0), float(args.imgSize) / max(1, w0))
             b, g, r = im[..., 0].astype(np.float32), im[..., 1].astype(np.float32), im[..., 2].astype(np.float32)
             y = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-            img_luma[stem] = float(y.mean())
+            y_mean = float(y.mean())
+            img_luma[stem] = y_mean
+            img_glare[stem] = bool((y > 0.85).mean() > 0.005 and y_mean < 0.45)
         else:
             img_gain[stem] = 1.0
             img_luma[stem] = 0.15
+            img_glare[stem] = False
 
         gt_path = os.path.join(args.gt_dir, f"{stem}.txt")
         if not os.path.exists(gt_path):
@@ -227,6 +265,94 @@ def main():
         info["num_gt"] = int(sum(d["targets"] for d in sres["per_class"].values()))
         by_scale[sname] = info
 
+    # 3b. Glare-stratified (dark images with >0.5% px Y>0.85 & mean(Y)<0.45)
+    by_glare = {}
+    for gname, ids in [
+        ("glare_dark", [i for i in img_ids if img_glare[i]]),
+        ("no_glare", [i for i in img_ids if not img_glare[i]]),
+    ]:
+        if ids:
+            gres = _evaluate_subset(ids, gt_map, preds, EXDARK_CLASSES, conf_thres=args.conf_thres)
+            info = _compact_metrics(gres)
+            info["num_images"] = len(ids)
+            by_glare[gname] = info
+
+    # 3c. Confidence calibration & low-conf FN stats at best_conf
+    best_conf = float(overall_res["best_conf_threshold"])
+    tp_confs, fp_confs, tp_ious = [], [], []
+    fn_total, fn_lowconf = 0, 0
+
+    def _iou_np(b1: np.ndarray, b2: np.ndarray) -> np.ndarray:
+        if len(b1) == 0 or len(b2) == 0:
+            return np.zeros((len(b1), len(b2)), dtype=np.float32)
+        x1 = np.maximum(b1[:, None, 0], b2[None, :, 0])
+        y1 = np.maximum(b1[:, None, 1], b2[None, :, 1])
+        x2 = np.minimum(b1[:, None, 2], b2[None, :, 2])
+        y2 = np.minimum(b1[:, None, 3], b2[None, :, 3])
+        inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+        a1 = np.maximum(0.0, b1[:, 2] - b1[:, 0]) * np.maximum(0.0, b1[:, 3] - b1[:, 1])
+        a2 = np.maximum(0.0, b2[:, 2] - b2[:, 0]) * np.maximum(0.0, b2[:, 3] - b2[:, 1])
+        return inter / (a1[:, None] + a2[None, :] - inter + 1e-7)
+
+    for stem in img_ids:
+        gt_raw = gt_map.get(stem, [])
+        gts = (
+            np.array(
+                [[EXDARK_CLASSES.index(cn), bx[0], bx[1], bx[2], bx[3]] for cn, bx in gt_raw if cn in EXDARK_CLASSES],
+                dtype=np.float32,
+            )
+            if gt_raw
+            else np.zeros((0, 5), dtype=np.float32)
+        )
+        p_raw = preds.get(stem, [])
+        pr = (
+            np.array([[int(cid), float(sc), bx[0], bx[1], bx[2], bx[3]] for cid, sc, bx in p_raw], dtype=np.float32)
+            if p_raw
+            else np.zeros((0, 6), dtype=np.float32)
+        )
+        if len(pr):
+            pr = pr[np.argsort(-pr[:, 1])]
+        pr_hi = pr[pr[:, 1] >= best_conf]
+        matched = np.zeros(len(gts), dtype=bool)
+        ious_hi = _iou_np(pr_hi[:, 2:6], gts[:, 1:5]) if (len(pr_hi) and len(gts)) else np.zeros((len(pr_hi), len(gts)))
+        for i in range(len(pr_hi)):
+            pc, pconf = int(pr_hi[i, 0]), float(pr_hi[i, 1])
+            same_c = np.where(gts[:, 0] == pc)[0] if len(gts) else np.array([], dtype=int)
+            if len(same_c):
+                bi = same_c[int(np.argmax(ious_hi[i, same_c]))]
+                biou = float(ious_hi[i, bi])
+                if biou >= 0.5 and not matched[bi]:
+                    matched[bi] = True
+                    tp_confs.append(pconf)
+                    tp_ious.append(biou)
+                else:
+                    fp_confs.append(pconf)
+            else:
+                fp_confs.append(pconf)
+        ious_all = _iou_np(pr[:, 2:6], gts[:, 1:5]) if (len(pr) and len(gts)) else np.zeros((len(pr), len(gts)))
+        for j in range(len(gts)):
+            if not matched[j]:
+                fn_total += 1
+                same_p = np.where(pr[:, 0] == gts[j, 0])[0] if len(pr) else np.array([], dtype=int)
+                if any((ious_all[k, j] >= 0.5 and 0.05 <= pr[k, 1] < best_conf) for k in same_p):
+                    fn_lowconf += 1
+
+    iou_conf_corr = (
+        float(np.corrcoef(tp_ious, tp_confs)[0, 1])
+        if (len(tp_ious) > 1 and np.std(tp_ious) > 1e-8 and np.std(tp_confs) > 1e-8)
+        else 0.0
+    )
+    confidence_stats = {
+        "best_conf": round(best_conf, 4),
+        "tp_conf_mean": round(float(np.mean(tp_confs)), 4) if tp_confs else 0.0,
+        "tp_conf_median": round(float(np.median(tp_confs)), 4) if tp_confs else 0.0,
+        "fp_conf_mean": round(float(np.mean(fp_confs)), 4) if fp_confs else 0.0,
+        "fp_conf_median": round(float(np.median(fp_confs)), 4) if fp_confs else 0.0,
+        "tp_iou_conf_corr": round(iou_conf_corr, 4),
+        "fn_total": int(fn_total),
+        "fn_lowconf_005_best": int(fn_lowconf),
+    }
+
     # 4. Prediction density
     counts = np.array([len(preds.get(i, [])) for i in img_ids], dtype=np.float32)
     density = {
@@ -247,6 +373,8 @@ def main():
         "per_class": per_class,
         "by_brightness": by_brightness,
         "by_scale": by_scale,
+        "by_glare": by_glare,
+        "confidence_stats": confidence_stats,
         "density": density,
         "llod_diagnostics": llod_diag,
     }
@@ -271,6 +399,10 @@ def main():
     print("[By Scale]")
     for k, v in by_scale.items():
         print(f"  {k:14s} ({v['num_gt']:4d} GTs):  {v['mAP50']:.4f} / {v['mAP75']:.4f} / {v['mAP50_95']:.4f}")
+    print("[By Glare]")
+    for k, v in by_glare.items():
+        print(f"  {k:14s} ({v['num_images']:4d} imgs): {v['mAP50']:.4f} / {v['mAP75']:.4f} / {v['mAP50_95']:.4f}")
+    print(f"[Confidence] {json.dumps(confidence_stats)}")
     print("[Per Class AP50 / AP75 / AP50:95]")
     for cname, d in per_class.items():
         print(f"  {cname:10s}: {d['ap50']:.4f} / {d['ap75']:.4f} / {d['ap50_95']:.4f} (P={d['precision']:.3f}, R={d['recall']:.3f})")

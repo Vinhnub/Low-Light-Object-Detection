@@ -644,7 +644,7 @@ class Attention(nn.Module):
         self.proj = Conv(dim, dim, 1, act=False)
         self.pe = Conv(dim, dim, 3, 1, g=dim, act=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, glare_map: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, C, H, W = x.shape
         N = H * W
         qkv = self.qkv(x)
@@ -652,13 +652,19 @@ class Attention(nn.Module):
             B, self.num_heads, self.key_dim * 2 + self.head_dim, N
         ).split([self.key_dim, self.key_dim, self.head_dim], dim=2)
 
-        if self.format == "coreml" and hasattr(F, "scaled_dot_product_attention"):
+        glare_bias = getattr(self, "glare_key_bias", None)
+        use_glare = glare_map is not None and glare_bias is not None
+        if self.format == "coreml" and hasattr(F, "scaled_dot_product_attention") and not use_glare:
             x = F.scaled_dot_product_attention(
                 q.transpose(-2, -1), k.transpose(-2, -1), v.transpose(-2, -1)
             )
             x = x.transpose(-2, -1).reshape(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
         else:
-            attn = ((q * self.scale).transpose(-2, -1) @ k).softmax(dim=-1)
+            logits = (q * self.scale).transpose(-2, -1) @ k
+            if use_glare:
+                g_key = glare_map.flatten(2).unsqueeze(1).to(dtype=logits.dtype)
+                logits = logits - glare_bias(g_key)
+            attn = logits.softmax(dim=-1)
             x = (v @ attn.transpose(-2, -1)).view(B, C, H, W) + self.pe(
                 v.reshape(B, C, H, W)
             )
@@ -681,8 +687,8 @@ class PSABlock(nn.Module):
         self.ffn = nn.Sequential(Conv(c, c * 2, 1), Conv(c * 2, c, 1, act=False))
         self.add = shortcut
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(x) if self.add else self.attn(x)
+    def forward(self, x: torch.Tensor, glare_map: Optional[torch.Tensor] = None) -> torch.Tensor:
+        x = x + self.attn(x, glare_map=glare_map) if self.add else self.attn(x, glare_map=glare_map)
         x = x + self.ffn(x) if self.add else self.ffn(x)
         return x
 
@@ -725,9 +731,13 @@ class C2PSA(nn.Module):
             )
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, glare_map: Optional[torch.Tensor] = None) -> torch.Tensor:
         a, b = self.cv1(x).split((self.c, self.c), dim=1)
-        b = self.m(b)
+        if glare_map is None:
+            b = self.m(b)
+        else:
+            for blk in self.m:
+                b = blk(b, glare_map=glare_map)
         return self.cv2(torch.cat((a, b), 1))
 
 
@@ -934,9 +944,10 @@ class LosslessP2ToP3EdgeBridge(nn.Module):
     """
     BN-free zero-initialized Lossless Space-to-Depth (SPD) + High-Pass Edge bridge
     from Backbone P2 (1/4 res) to Neck N3 (1/8 res).
+    Optionally suppresses glare peaks in high-pass edges and applies a semantic gate from N3.
     """
 
-    def __init__(self, c_p2: int, c_n3: int, mid_ratio: float = 0.25):
+    def __init__(self, c_p2: int, c_n3: int, mid_ratio: float = 0.25, semantic_gate: bool = False):
         super().__init__()
         self.is_new_module = True
         mid_p2 = max(16, int(round(c_p2 * mid_ratio)))
@@ -961,8 +972,18 @@ class LosslessP2ToP3EdgeBridge(nn.Module):
         self.proj = nn.Conv2d(c_n3, c_n3, kernel_size=1, bias=True)
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
+        self.sem_gate = (
+            nn.Sequential(nn.Conv2d(c_n3, 1, kernel_size=1, bias=True), nn.Sigmoid())
+            if semantic_gate
+            else None
+        )
 
-    def forward(self, feat_n3: torch.Tensor, feat_p2: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        feat_n3: torch.Tensor,
+        feat_p2: torch.Tensor,
+        glare_p2: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         th, tw = feat_n3.shape[-2:]
         p2 = self.pre_reduce(feat_p2)
         h2, w2 = p2.shape[-2:]
@@ -978,13 +999,20 @@ class LosslessP2ToP3EdgeBridge(nn.Module):
             ],
             dim=1,
         )
-        edge_hp = F.max_pool2d((p2 - F.avg_pool2d(p2, kernel_size=3, stride=1, padding=1)).abs(), 2, 2)
+        edge_raw = (p2 - F.avg_pool2d(p2, kernel_size=3, stride=1, padding=1)).abs()
+        if glare_p2 is not None:
+            gp = F.adaptive_max_pool2d(glare_p2, edge_raw.shape[-2:]).to(dtype=edge_raw.dtype)
+            edge_raw = edge_raw * (1.0 - gp).clamp(0.0, 1.0)
+        edge_hp = F.max_pool2d(edge_raw, 2, 2)
         if spd.shape[-2:] != (th, tw):
             spd = F.interpolate(spd, size=(th, tw), mode="bilinear", align_corners=False)
             edge_hp = F.interpolate(edge_hp, size=(th, tw), mode="bilinear", align_corners=False)
 
         x = self.fuse(torch.cat([spd, edge_hp], dim=1))
-        return feat_n3 + self.proj(x)
+        delta = self.proj(x)
+        if self.sem_gate is not None:
+            delta = delta * self.sem_gate(feat_n3)
+        return feat_n3 + delta
 
 
 class DarkContrastGate(nn.Module):
@@ -1013,3 +1041,106 @@ class DarkContrastGate(nn.Module):
         dev = (x - F.avg_pool2d(x, kernel_size=3, stride=1, padding=1)).abs().mean(dim=1, keepdim=True)
         sa = self.sp_conv(dev)
         return x + self.res_gamma * (x * ca * sa - x)
+
+
+# ==================================================================================================
+# LLOD-V2 Modules: Glare Attention Suppression & DFL Confidence Calibration (BN-free, Zero-Init)
+# ==================================================================================================
+
+
+def compute_glare_prior(x: torch.Tensor) -> torch.Tensor:
+    """
+    Compute a stateless FP32 stride-4 glare prior `[B, 2, H/4, W/4]` in `[0, 1]` from RGB `[0, 1]`.
+    Channel 0 (`g_peak`): absolute bright saturation in dark scenes.
+    Channel 1 (`g_contrast`): sharp bright outlier relative to local neighborhood in dark scenes.
+    Strictly 0 where `y4_max <= 0.55`.
+    """
+    with torch.amp.autocast("cuda", enabled=False):
+        xf = x.detach().float()
+        r, g, b = xf[:, 0:1], xf[:, 1:2], xf[:, 2:3]
+        y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0)
+        y_scene = y.mean(dim=(2, 3), keepdim=True)
+        dark_scene = torch.sigmoid((0.45 - y_scene) * 8.0)
+
+        y4_max = F.max_pool2d(y, kernel_size=4, stride=4, ceil_mode=True)
+        y4_avg = F.avg_pool2d(y, kernel_size=4, stride=4, ceil_mode=True)
+        y4_bg = F.avg_pool2d(y4_avg, kernel_size=9, stride=1, padding=4)
+
+        g_peak = dark_scene * ((y4_max - 0.72) / 0.28).clamp(0.0, 1.0)
+        g_contrast = (
+            dark_scene
+            * ((y4_max - y4_bg - 0.22) / 0.65).clamp(0.0, 1.0)
+            * ((y4_max - 0.55) / 0.25).clamp(0.0, 1.0)
+        )
+        return torch.cat([g_peak, g_contrast], dim=1)
+
+
+class GlareKeyBias(nn.Module):
+    """Per-head learnable negative attention logit bias on glare keys inside C2PSA (zero-init)."""
+
+    def __init__(self, num_heads: int):
+        super().__init__()
+        self.is_new_module = True
+        self.key_scale = nn.Parameter(torch.zeros(num_heads))
+
+    def forward(self, g_key: torch.Tensor) -> torch.Tensor:
+        return (3.0 * torch.tanh(self.key_scale.view(1, -1, 1, 1))) * g_key
+
+
+class GlareSuppressGate(nn.Module):
+    """
+    BN-free exact zero-init multiplicative glare suppression gate for Backbone/Neck features.
+    Strictly identity outside the local glare support region (`g_support == 0`).
+    """
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.is_new_module = True
+        mid = max(16, channels // 16)
+        self.sp_conv = nn.Conv2d(3, 1, kernel_size=3, stride=1, padding=1, bias=True)
+        self.ch_mlp = nn.Sequential(
+            nn.Conv2d(channels, mid, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.res_gamma = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x: torch.Tensor, glare_prior: torch.Tensor) -> torch.Tensor:
+        g = F.adaptive_max_pool2d(glare_prior, x.shape[-2:]).to(dtype=x.dtype)
+        g_support = F.max_pool2d((g[:, 0:1] + g[:, 1:2]).clamp(0.0, 1.0), kernel_size=3, stride=1, padding=1)
+        feat_e = x.detach().abs().mean(dim=1, keepdim=True)
+        feat_e = (feat_e / (feat_e.mean(dim=(2, 3), keepdim=True) + 1e-5)).clamp(0.0, 5.0) * 0.2
+        sp = torch.sigmoid(self.sp_conv(torch.cat([g, feat_e * g_support], dim=1))) * g_support
+        ch = self.ch_mlp(x.mean(dim=(2, 3), keepdim=True))
+        atten = 0.9 * torch.tanh(self.res_gamma.view(1, -1, 1, 1)) * sp * ch
+        return x * (1.0 - atten)
+
+
+class DFLConfidenceCalibrator(nn.Module):
+    """
+    BN-free exact zero-init box-sharpness to classification-logit residual calibrator.
+    Extracts 6 DFL distribution statistics (per-side top-1 prob, mean top-2 mass, normalized sharpness)
+    and outputs a bounded residual logit shift in `[-2, 2]`.
+    """
+
+    def __init__(self, reg_max: int, nc: int, hidden: int = 16):
+        super().__init__()
+        self.is_new_module = True
+        self.reg_max = int(reg_max)
+        self.log_rm = math.log(max(self.reg_max, 2))
+        self.fc1 = nn.Conv1d(6, hidden, kernel_size=1, bias=True)
+        self.act = nn.SiLU(inplace=True)
+        self.fc2 = nn.Conv1d(hidden, nc, kernel_size=1, bias=True)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, boxes: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=False):
+            bs, _, na = boxes.shape
+            p = boxes.detach().float().view(bs, 4, self.reg_max, na).softmax(dim=2)
+            top1 = p.max(dim=2).values
+            top2_mean = p.topk(min(2, self.reg_max), dim=2).values.sum(dim=2).mean(dim=1, keepdim=True)
+            sharp = 1.0 + (p * (p + 1e-7).log()).sum(dim=2).mean(dim=1, keepdim=True) / self.log_rm
+            feat = torch.cat([top1, top2_mean, sharp], dim=1) - 0.5
+        return 2.0 * torch.tanh(self.fc2(self.act(self.fc1(feat.to(dtype=boxes.dtype)))))

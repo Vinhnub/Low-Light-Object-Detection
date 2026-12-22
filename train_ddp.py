@@ -381,7 +381,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
-                loss, loss_items = criterion(preds, targets)
+                loss, loss_items = criterion(preds, targets, images=imgs)
                 # Nhân với world_size để bù lại việc DDP lấy trung bình gradient giữa các GPU
                 loss = loss * get_world_size()
             scaler.scale(loss).backward()
@@ -394,7 +394,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             step_taken = scaler.get_scale() >= prev_scale
         else:
             preds = model(imgs)
-            loss, loss_items = criterion(preds, targets)
+            loss, loss_items = criterion(preds, targets, images=imgs)
             loss = loss * get_world_size()
             loss.backward()
             if opt.grad_clip:
@@ -636,12 +636,22 @@ def load_datasets():
 def build_model(local_rank: int, num_classes: int):
     global l2sp_anchors
     llod_cfg = None
-    if opt.llod_stem or opt.llod_p2_bridge or opt.llod_contrast_gate:
+    if (
+        opt.llod_stem
+        or opt.llod_p2_bridge
+        or opt.llod_contrast_gate
+        or opt.llod_glare_suppress
+        or opt.llod_p2_semantic_gate
+        or opt.llod_dfl_conf
+    ):
         llod_cfg = {
             "stem": bool(opt.llod_stem),
             "hdr_norm": bool(opt.llod_hdr_norm),
             "p2_bridge": bool(opt.llod_p2_bridge),
+            "p2_semantic_gate": bool(opt.llod_p2_semantic_gate),
             "contrast_gate": bool(opt.llod_contrast_gate),
+            "glare_suppress": bool(opt.llod_glare_suppress),
+            "dfl_conf": bool(opt.llod_dfl_conf),
         }
     if is_master():
         print(
@@ -968,7 +978,14 @@ if __name__ == "__main__":
             )
             f.write(
                 f"llod: stem={opt.llod_stem} (hdr_norm={opt.llod_hdr_norm}) | "
-                f"p2_bridge={opt.llod_p2_bridge} | contrast_gate={opt.llod_contrast_gate}\n"
+                f"p2_bridge={opt.llod_p2_bridge} (sem_gate={opt.llod_p2_semantic_gate}) | "
+                f"contrast_gate={opt.llod_contrast_gate} | glare_suppress={opt.llod_glare_suppress} | "
+                f"dfl_conf={opt.llod_dfl_conf}\n"
+            )
+            f.write(
+                f"llod_loss: cls_loss_type={opt.cls_loss_type} "
+                f"(vfl_alpha={opt.vfl_alpha}, gamma={opt.vfl_gamma}, pos_pow={opt.vfl_pos_power}, neg_floor={opt.vfl_neg_floor}) | "
+                f"glare_neg_weight={opt.glare_neg_weight} | nwd_weight={opt.nwd_weight} | small_box_boost={opt.small_box_boost}\n"
             )
             f.write(
                 f"ema: enabled={opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau}) | "
