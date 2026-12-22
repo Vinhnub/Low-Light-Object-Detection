@@ -54,6 +54,12 @@ from .common import (
     PSABlock,
     SCDown,
 )
+from .shadow import (
+    DichromaticShadowCueExtractor,
+    ShadowGatedNeck,
+    ShadowSofteningStem,
+    ShadowSuppressC2PSA,
+)
 from .utils import (
     dist2bbox,
     fuse_conv_and_bn,
@@ -715,6 +721,18 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        shadow_extractor = getattr(self, "shadow_cue_extractor", None)
+        shadow_stem = getattr(self, "shadow_stem", None)
+        shadow_c2psa = getattr(self, "shadow_c2psa", None)
+        shadow_neck = getattr(self, "shadow_neck", None)
+        shadow_neck_idx = getattr(self, "_shadow_neck_idx", ())
+
+        cues_q = shadow_extractor(x) if shadow_extractor is not None else None
+        if shadow_stem is not None and cues_q is not None:
+            x = shadow_stem(x, cues_q)
+
+        p_sh_global = None
+        shadow_pyr = None
         y = []
         for m in self.model:
             if m.f != -1:
@@ -723,7 +741,19 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
-            x = m(x)
+            if isinstance(m, C2PSA) and shadow_c2psa is not None and cues_q is not None:
+                x, p_sh_global = shadow_c2psa(m, x, cues_q)
+            else:
+                x = m(x)
+
+            if shadow_neck is not None and cues_q is not None and m.i in shadow_neck_idx:
+                if shadow_pyr is None:
+                    shadow_pyr = shadow_neck.build_pyramid(cues_q, dtype=x.dtype)
+                s_idx = shadow_neck_idx.index(m.i)
+                x = shadow_neck.forward_scale(
+                    s_idx, x, shadow_pyr[s_idx], cues_q, p_sh_global=p_sh_global
+                )
+
             y.append(x if m.i in self.save else None)
         return x
 
@@ -776,6 +806,10 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_shadow_stem: bool = False,
+        use_shadow_c2psa: bool = False,
+        use_shadow_neck: bool = False,
+        shadow_alpha_init: float = 0.1,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -817,11 +851,59 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.shadow_cfg: Dict[str, Any] = {
+            "use_shadow_stem": bool(use_shadow_stem),
+            "use_shadow_c2psa": bool(use_shadow_c2psa),
+            "use_shadow_neck": bool(use_shadow_neck),
+            "shadow_alpha_init": float(shadow_alpha_init),
+        }
+        use_any_shadow = bool(use_shadow_stem or use_shadow_c2psa or use_shadow_neck)
+        self.shadow_cue_extractor: Optional[DichromaticShadowCueExtractor] = (
+            DichromaticShadowCueExtractor() if use_any_shadow else None
+        )
+        self.shadow_stem: Optional[ShadowSofteningStem] = (
+            ShadowSofteningStem(in_channels=ch)
+            if (use_shadow_stem and ch == 3)
+            else None
+        )
+
+        c2psa_mod = next((mod for mod in self.model if isinstance(mod, C2PSA)), None)
+        if use_shadow_c2psa and c2psa_mod is not None:
+            c2psa_ch = int(c2psa_mod.cv2.conv.out_channels)
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.shadow_c2psa: Optional[ShadowSuppressC2PSA] = ShadowSuppressC2PSA(
+                feat_ch=c2psa_ch,
+                num_heads=c2psa_heads,
+                alpha_init=float(shadow_alpha_init),
+            )
+        else:
+            self.shadow_c2psa = None
+
+        m = self.model[-1]
+        self._shadow_neck_idx: Tuple[int, ...] = ()
+        if (
+            use_shadow_neck
+            and isinstance(m, Detect)
+            and isinstance(m.f, (list, tuple))
+            and len(m.f) >= 3
+        ):
+            neck_channels = tuple(int(branch[0].conv.in_channels) for branch in m.cv2[:3])
+            self._shadow_neck_idx = (int(m.f[0]), int(m.f[1]), int(m.f[2]))
+            self.shadow_neck: Optional[ShadowGatedNeck] = ShadowGatedNeck(
+                neck_channels=neck_channels,
+                alpha_init=float(shadow_alpha_init),
+            )
+        else:
+            self.shadow_neck = None
+
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
         # Build strides
-        m = self.model[-1]
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
@@ -834,18 +916,22 @@ class DetectionModel(BaseModel):
                     out = out["one2many"]
                 return out["feats"]
 
-            self.model.eval()
+            self.eval()
             m.training = True
-            m.stride = torch.tensor(
-                [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
-            )
+            with torch.no_grad():
+                m.stride = torch.tensor(
+                    [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
+                )
             self.stride = m.stride
-            self.model.train()
+            self.train()
             m.bias_init()
         else:
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_shadow_priors"):
+                mod.reset_shadow_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1033,13 +1119,25 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        shadow_c2psa: Optional[ShadowSuppressC2PSA] = None,
+        cues_q: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)      # P1/2
         x = self.stage1(x)    # P2/4
         p3 = self.stage2(x)   # P3/8
         p4 = self.stage3(p3)  # P4/16
-        p5 = self.stage4(p4)  # P5/32
+        self._last_p_sh_global = None
+        if shadow_c2psa is None or cues_q is None:
+            p5 = self.stage4(p4)  # P5/32
+        else:
+            p5 = p4
+            for sub in self.stage4:
+                if isinstance(sub, C2PSA):
+                    p5, self._last_p_sh_global = shadow_c2psa(sub, p5, cues_q)
+                else:
+                    p5 = sub(p5)
         return p3, p4, p5
 
 
@@ -1113,6 +1211,10 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_shadow_stem: bool = False,
+        use_shadow_c2psa: bool = False,
+        use_shadow_neck: bool = False,
+        shadow_alpha_init: float = 0.1,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1127,6 +1229,21 @@ class YOLOv11(nn.Module):
         self.variant = variant
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
+        self.shadow_cfg: Dict[str, Any] = {
+            "use_shadow_stem": bool(use_shadow_stem),
+            "use_shadow_c2psa": bool(use_shadow_c2psa),
+            "use_shadow_neck": bool(use_shadow_neck),
+            "shadow_alpha_init": float(shadow_alpha_init),
+        }
+        use_any_shadow = bool(use_shadow_stem or use_shadow_c2psa or use_shadow_neck)
+        self.shadow_cue_extractor: Optional[DichromaticShadowCueExtractor] = (
+            DichromaticShadowCueExtractor() if use_any_shadow else None
+        )
+        self.shadow_stem: Optional[ShadowSofteningStem] = (
+            ShadowSofteningStem(in_channels=in_channels)
+            if (use_shadow_stem and in_channels == 3)
+            else None
+        )
 
         self.backbone = YOLOv11Backbone(
             in_channels=in_channels,
@@ -1135,12 +1252,34 @@ class YOLOv11(nn.Module):
             max_channels=max_channels,
             c3k_override=c3k_override,
         )
+        c2psa_mod = next((sub for sub in self.backbone.stage4 if isinstance(sub, C2PSA)), None)
+        if use_shadow_c2psa and c2psa_mod is not None:
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.shadow_c2psa: Optional[ShadowSuppressC2PSA] = ShadowSuppressC2PSA(
+                feat_ch=self.backbone.out_channels[2],
+                num_heads=c2psa_heads,
+                alpha_init=float(shadow_alpha_init),
+            )
+        else:
+            self.shadow_c2psa = None
         self.neck = YOLOv11Neck(
             in_channels=self.backbone.out_channels,
             depth_multiple=depth_multiple,
             width_multiple=width_multiple,
             max_channels=max_channels,
             c3k_override=c3k_override,
+        )
+        self.shadow_neck: Optional[ShadowGatedNeck] = (
+            ShadowGatedNeck(
+                neck_channels=self.neck.out_channels,
+                alpha_init=float(shadow_alpha_init),
+            )
+            if use_shadow_neck
+            else None
         )
         self.head = Detect(
             nc=num_classes,
@@ -1162,6 +1301,9 @@ class YOLOv11(nn.Module):
         self.train()
         self.head.bias_init()
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_shadow_priors"):
+                mod.reset_shadow_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1174,13 +1316,24 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
-        backbone_feats = self.backbone(x)
+        cues_q = self.shadow_cue_extractor(x) if self.shadow_cue_extractor is not None else None
+        if self.shadow_stem is not None and cues_q is not None:
+            x = self.shadow_stem(x, cues_q)
+        backbone_feats = self.backbone(x, shadow_c2psa=self.shadow_c2psa, cues_q=cues_q)
         neck_feats = self.neck(backbone_feats)
+        if self.shadow_neck is not None and cues_q is not None:
+            p_sh_global = getattr(self.backbone, "_last_p_sh_global", None)
+            shadow_pyr = self.shadow_neck.build_pyramid(cues_q, dtype=neck_feats[0].dtype)
+            neck_feats = [
+                self.shadow_neck.forward_scale(
+                    i, feat, shadow_pyr[i], cues_q, p_sh_global=p_sh_global
+                )
+                for i, feat in enumerate(neck_feats)
+            ]
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
-        neck_feats = self.neck((p3, p4, p5))
+        _, neck_feats = self.extract_features(x)
         return self.head(neck_feats)
 
     def fuse(self):

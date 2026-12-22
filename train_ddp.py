@@ -438,6 +438,7 @@ def checkpoint(epoch: int, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "shadow_cfg": getattr(raw_m, "shadow_cfg", None),
         "state_dict": eval_m.state_dict(),
         "model_state_dict": raw_m.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -584,7 +585,9 @@ def load_datasets():
 def build_model(local_rank: int, num_classes: int):
     if is_master():
         print(
-            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})"
+            f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
+            f"shadow_stem={opt.use_shadow_stem}, shadow_c2psa={opt.use_shadow_c2psa}, "
+            f"shadow_neck={opt.use_shadow_neck}, shadow_alpha={opt.shadow_alpha_init})"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -594,6 +597,10 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_shadow_stem=opt.use_shadow_stem,
+        use_shadow_c2psa=opt.use_shadow_c2psa,
+        use_shadow_neck=opt.use_shadow_neck,
+        shadow_alpha_init=opt.shadow_alpha_init,
     )
 
     if opt.gpu_mode:
@@ -871,6 +878,10 @@ if __name__ == "__main__":
                 f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
                 f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
                 f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
+            )
+            f.write(
+                f"shadow_guard: stem={opt.use_shadow_stem} | c2psa={opt.use_shadow_c2psa} | "
+                f"neck={opt.use_shadow_neck} | alpha_init={opt.shadow_alpha_init}\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(

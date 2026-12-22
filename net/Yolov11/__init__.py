@@ -49,6 +49,13 @@ from .common import (
     TransformerLayer,
     autopad,
 )
+from .shadow import (
+    DichromaticShadowCueExtractor,
+    ScaleShadowGate,
+    ShadowGatedNeck,
+    ShadowSofteningStem,
+    ShadowSuppressC2PSA,
+)
 from .utils import (
     PRETRAINED_URLS,
     ModelEMA,
@@ -142,6 +149,12 @@ __all__ = [
     "TransformerLayer",
     "TransformerBlock",
     "C3TR",
+    # Shadow suppression blocks
+    "DichromaticShadowCueExtractor",
+    "ShadowSofteningStem",
+    "ShadowSuppressC2PSA",
+    "ScaleShadowGate",
+    "ShadowGatedNeck",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

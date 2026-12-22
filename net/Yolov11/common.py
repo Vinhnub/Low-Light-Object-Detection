@@ -644,7 +644,9 @@ class Attention(nn.Module):
         self.proj = Conv(dim, dim, 1, act=False)
         self.pe = Conv(dim, dim, 3, 1, g=dim, act=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, attn_bias: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         B, C, H, W = x.shape
         N = H * W
         qkv = self.qkv(x)
@@ -652,13 +654,20 @@ class Attention(nn.Module):
             B, self.num_heads, self.key_dim * 2 + self.head_dim, N
         ).split([self.key_dim, self.key_dim, self.head_dim], dim=2)
 
-        if self.format == "coreml" and hasattr(F, "scaled_dot_product_attention"):
+        if (
+            self.format == "coreml"
+            and hasattr(F, "scaled_dot_product_attention")
+            and attn_bias is None
+        ):
             x = F.scaled_dot_product_attention(
                 q.transpose(-2, -1), k.transpose(-2, -1), v.transpose(-2, -1)
             )
             x = x.transpose(-2, -1).reshape(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
         else:
-            attn = ((q * self.scale).transpose(-2, -1) @ k).softmax(dim=-1)
+            logits = (q * self.scale).transpose(-2, -1) @ k
+            if attn_bias is not None:
+                logits = logits + attn_bias.to(dtype=logits.dtype)
+            attn = logits.softmax(dim=-1)
             x = (v @ attn.transpose(-2, -1)).view(B, C, H, W) + self.pe(
                 v.reshape(B, C, H, W)
             )
@@ -681,8 +690,10 @@ class PSABlock(nn.Module):
         self.ffn = nn.Sequential(Conv(c, c * 2, 1), Conv(c * 2, c, 1, act=False))
         self.add = shortcut
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(x) if self.add else self.attn(x)
+    def forward(
+        self, x: torch.Tensor, attn_bias: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        x = x + self.attn(x, attn_bias=attn_bias) if self.add else self.attn(x, attn_bias=attn_bias)
         x = x + self.ffn(x) if self.add else self.ffn(x)
         return x
 
@@ -725,9 +736,15 @@ class C2PSA(nn.Module):
             )
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, attn_bias: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         a, b = self.cv1(x).split((self.c, self.c), dim=1)
-        b = self.m(b)
+        if attn_bias is None:
+            b = self.m(b)
+        else:
+            for blk in self.m:
+                b = blk(b, attn_bias=attn_bias)
         return self.cv2(torch.cat((a, b), 1))
 
 

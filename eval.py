@@ -107,12 +107,31 @@ def build_eval_model(
     num_classes = num_classes or 12
 
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
+    _valid_shadow_keys = {
+        "use_shadow_stem",
+        "use_shadow_c2psa",
+        "use_shadow_neck",
+        "shadow_alpha_init",
+    }
+    extra_kwargs = {}
+    if isinstance(ckpt_meta, dict) and isinstance(ckpt_meta.get("shadow_cfg"), dict):
+        extra_kwargs = {
+            k: v for k, v in ckpt_meta["shadow_cfg"].items() if k in _valid_shadow_keys
+        }
+    elif isinstance(ckpt_meta, dict) and isinstance(ckpt_meta.get("state_dict"), dict):
+        sd_keys = ckpt_meta["state_dict"].keys()
+        extra_kwargs = {
+            "use_shadow_stem": any(k.startswith("shadow_stem.") for k in sd_keys),
+            "use_shadow_c2psa": any(k.startswith("shadow_c2psa.") for k in sd_keys),
+            "use_shadow_neck": any(k.startswith("shadow_neck.") for k in sd_keys),
+        }
     model = build_yolo_model(
         model_name=model_name,
         num_classes=num_classes,
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        **extra_kwargs,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)
