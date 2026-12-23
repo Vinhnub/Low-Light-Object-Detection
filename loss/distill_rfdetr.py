@@ -209,6 +209,7 @@ class RFDETRKDLoss(nn.Module):
         feat_level_weights: Sequence[float] = (1.2, 1.5, 1.0),
         teacher_channels: Sequence[int] = (384, 256, 384),
         max_queries: int = 40,
+        bg_cls_weight: float = 0.5,
     ):
         super().__init__()
         self.num_classes = int(num_classes)
@@ -221,6 +222,7 @@ class RFDETRKDLoss(nn.Module):
         self.fg_boost = float(fg_boost)
         self.feat_level_weights = [float(w) for w in feat_level_weights]
         self.max_queries = int(max_queries)
+        self.bg_cls_weight = float(bg_cls_weight)
 
         self.register_buffer("proj", torch.arange(self.reg_max, dtype=torch.float32), persistent=False)
         self.adapters: Optional[_DinoV2AdapterList] = (
@@ -445,7 +447,8 @@ class RFDETRKDLoss(nn.Module):
                 q_align = torch.zeros((bs, num_anchors, 1), dtype=torch.float32, device=device)
 
             if self.cls_weight > 0.0:
-                t_soft = torch.where(d_fg_mask.unsqueeze(-1), anc_q_probs * q_align, torch.zeros_like(s_logits))
+                q_sqrt = q_align.clamp(min=0.0).sqrt()
+                t_soft = torch.where(d_fg_mask.unsqueeze(-1), anc_q_probs * q_sqrt, torch.zeros_like(s_logits))
                 t_c = t_soft.clamp(1e-6, 1.0 - 1e-6)
                 ent_t = -(t_c * torch.log(t_c) + (1.0 - t_c) * torch.log(1.0 - t_c))
                 ent_t = torch.where(
@@ -456,8 +459,24 @@ class RFDETRKDLoss(nn.Module):
                 kl_bin = (
                     F.binary_cross_entropy_with_logits(s_logits, t_soft, reduction="none") - ent_t
                 ).clamp(min=0.0)
-                valid_anchor = ((~gt_fg_mask.bool()) | d_fg_mask.bool()).unsqueeze(-1)
-                w_imp = (t_soft - s_logits.detach().sigmoid()).abs() * valid_anchor.to(s_logits.dtype)
+                in_any_gt = torch.cat(
+                    [self._build_fg_map(targets, bs, f.shape[2], f.shape[3], device).flatten(1) for f in feats_s],
+                    dim=1,
+                )
+                gt_protected = gt_fg_mask.bool() | (in_any_gt > 0.5)
+                pos_a = d_fg_mask.bool()
+                bg_a = (~pos_a) & (~gt_protected)
+                q_sq_flat = q_sqrt.squeeze(-1)
+                anchor_w = torch.where(
+                    pos_a,
+                    torch.ones_like(q_sq_flat),
+                    torch.where(
+                        bg_a,
+                        torch.full_like(q_sq_flat, self.bg_cls_weight),
+                        torch.zeros_like(q_sq_flat),
+                    ),
+                ).unsqueeze(-1)
+                w_imp = (t_soft - s_logits.detach().sigmoid()).abs() * anchor_w
                 l_cls = ((kl_bin * w_imp).sum() / denom) * self.cls_weight
 
             if self.box_weight > 0.0:
