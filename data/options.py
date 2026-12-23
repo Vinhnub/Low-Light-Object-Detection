@@ -595,5 +595,12 @@ def option():
     parser.add_argument("--kd_dfl_weight", type=float, default=0.0, help="LD DFL box distribution distillation weight")
     parser.add_argument("--kd_cwd_temp", type=float, default=4.0, help="Temperature for CWD spatial softmax")
     parser.add_argument("--kd_dfl_temp", type=float, default=10.0, help="Temperature for LD DFL softmax")
+    parser.add_argument("--kd_cwd_norm", type=_str2bool, default=False, help="Per-channel spatial z-score before CWD softmax")
+    parser.add_argument("--kd_cwd_levels", type=str, default="", help="Optional comma-separated CWD level weights e.g. 1.5,1.0,0.75")
+    parser.add_argument("--kd_box_weight", type=float, default=0.0, help="GT-gated decoded-box CIoU distillation weight")
+    parser.add_argument("--kd_cls_fg_boost", type=float, default=0.0, help="Extra BCKD importance boost on foreground/confident anchors")
+    parser.add_argument("--kd_dfl_iou_gate", type=float, default=0.0, help="Min Teacher-GT IoU to distill FG DFL boxes (0 disables)")
+    parser.add_argument("--kd_dfl_conf_thr", type=float, default=0.25, help="Min Teacher prob for non-GT anchors in LD DFL")
+    parser.add_argument("--kd_bg_ignore_thr", type=float, default=0.0, help="Softly forgive hard-0 bg BCE where teacher p_t >= thr (0 disables)")
 
     return parser

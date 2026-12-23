@@ -311,7 +311,7 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     device = torch.device(f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
-    kd_items_acc = torch.zeros(3, device=device)
+    kd_items_acc = torch.zeros(4, device=device)
     pic_cnt = 0
     pic_last_10 = 0
     grad_accum = max(1, int(opt.grad_accum))
@@ -408,14 +408,22 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
         )
 
         kd_items = None
+        use_t_bg = use_kd and opt.kd_bg_ignore_thr > 0.0
         with sync_m, sync_kd:
             if opt.amp and opt.gpu_mode:
                 with torch.amp.autocast("cuda"):
-                    preds = model(imgs)
-                    loss, loss_items = criterion(preds, targets, images=imgs)
-                    if use_kd:
+                    preds_t = None
+                    t_probs = None
+                    if use_t_bg:
                         with torch.no_grad():
                             _, preds_t = kd_teacher(imgs)
+                        t_probs = preds_t["scores"].permute(0, 2, 1).detach().float().sigmoid()
+                    preds = model(imgs)
+                    loss, loss_items = criterion(preds, targets, images=imgs, teacher_probs=t_probs)
+                    if use_kd:
+                        if preds_t is None:
+                            with torch.no_grad():
+                                _, preds_t = kd_teacher(imgs)
                         kd_l, kd_items = kd_loss(
                             preds,
                             preds_t,
@@ -426,11 +434,18 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                     loss = loss * loss_scale
                 scaler.scale(loss).backward()
             else:
-                preds = model(imgs)
-                loss, loss_items = criterion(preds, targets, images=imgs)
-                if use_kd:
+                preds_t = None
+                t_probs = None
+                if use_t_bg:
                     with torch.no_grad():
                         _, preds_t = kd_teacher(imgs)
+                    t_probs = preds_t["scores"].permute(0, 2, 1).detach().float().sigmoid()
+                preds = model(imgs)
+                loss, loss_items = criterion(preds, targets, images=imgs, teacher_probs=t_probs)
+                if use_kd:
+                    if preds_t is None:
+                        with torch.no_grad():
+                            _, preds_t = kd_teacher(imgs)
                     kd_l, kd_items = kd_loss(
                         preds,
                         preds_t,
@@ -495,8 +510,8 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                 "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
             }
             if use_kd:
-                kc, kcl, kd_b = (kd_items_acc / pic_cnt).detach().cpu().tolist()
-                pf["KD"] = f"{kc + kcl + kd_b:.3f}"
+                kc, kcl, kd_b, kbx = (kd_items_acc / pic_cnt).detach().cpu().tolist()
+                pf["KD"] = f"{kc + kcl + kd_b + kbx:.3f}"
             data_iterator.set_postfix(pf)
 
         if iter_cnt == train_len and is_master():
@@ -504,8 +519,8 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
             kd_msg = ""
             if use_kd:
-                kc, kcl, kd_b = (kd_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
-                kd_msg = f" | KD: {kc + kcl + kd_b:.4f} (cwd={kc:.3f}, cls={kcl:.3f}, dfl={kd_b:.3f})"
+                kc, kcl, kd_b, kbx = (kd_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
+                kd_msg = f" | KD: {kc + kcl + kd_b + kbx:.4f} (cwd={kc:.3f}, cls={kcl:.3f}, dfl={kd_b:.3f}, box={kbx:.3f})"
             print(
                 "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
@@ -841,7 +856,12 @@ def _apply_unfreeze_isp_lr_mult(optimizer, scheduler, new_mult: float) -> None:
 def build_kd(local_rank: int, raw_student: torch.nn.Module):
     if not opt.kd_teacher:
         return None, None, None
-    if opt.kd_cwd_weight <= 0.0 and opt.kd_cls_weight <= 0.0 and opt.kd_dfl_weight <= 0.0:
+    if (
+        opt.kd_cwd_weight <= 0.0
+        and opt.kd_cls_weight <= 0.0
+        and opt.kd_dfl_weight <= 0.0
+        and opt.kd_box_weight <= 0.0
+    ):
         return None, None, None
     if not os.path.exists(opt.kd_teacher):
         raise FileNotFoundError(f"KD teacher checkpoint not found: {opt.kd_teacher}")
@@ -854,6 +874,11 @@ def build_kd(local_rank: int, raw_student: torch.nn.Module):
     t_head = teacher.model[-1]
     s_chs = [int(s_head.cv2[i][0].conv.in_channels) for i in range(s_head.nl)]
     t_chs = [int(t_head.cv2[i][0].conv.in_channels) for i in range(t_head.nl)]
+    cwd_lvls = (
+        [float(v.strip()) for v in opt.kd_cwd_levels.split(",") if v.strip()]
+        if getattr(opt, "kd_cwd_levels", "")
+        else None
+    )
     kdl = DetectionKDLoss(
         student_channels=s_chs,
         teacher_channels=t_chs,
@@ -863,6 +888,12 @@ def build_kd(local_rank: int, raw_student: torch.nn.Module):
         dfl_weight=opt.kd_dfl_weight,
         cwd_temp=opt.kd_cwd_temp,
         dfl_temp=opt.kd_dfl_temp,
+        cwd_norm=opt.kd_cwd_norm,
+        cwd_level_weights=cwd_lvls,
+        box_weight=opt.kd_box_weight,
+        cls_fg_boost=opt.kd_cls_fg_boost,
+        dfl_iou_gate=opt.kd_dfl_iou_gate,
+        dfl_conf_thr=opt.kd_dfl_conf_thr,
     ).to(dev)
     adp_ddp = (
         wrap_ddp(kdl.adapters, local_rank)
@@ -872,8 +903,10 @@ def build_kd(local_rank: int, raw_student: torch.nn.Module):
     if is_master():
         print(
             f"===> [KD] Loaded frozen teacher {t_name} (nc={t_nc}) from '{opt.kd_teacher}' | "
-            f"s_chs={s_chs}, t_chs={t_chs} | cwd={opt.kd_cwd_weight} (T={opt.kd_cwd_temp}), "
-            f"cls={opt.kd_cls_weight}, dfl={opt.kd_dfl_weight} (T={opt.kd_dfl_temp})"
+            f"s_chs={s_chs}, t_chs={t_chs} | cwd={opt.kd_cwd_weight} (T={opt.kd_cwd_temp}, norm={opt.kd_cwd_norm}, lvls={cwd_lvls}), "
+            f"cls={opt.kd_cls_weight} (fg_boost={opt.kd_cls_fg_boost}), "
+            f"dfl={opt.kd_dfl_weight} (T={opt.kd_dfl_temp}, iou_gate={opt.kd_dfl_iou_gate}, conf_thr={opt.kd_dfl_conf_thr}), "
+            f"box={opt.kd_box_weight}, bg_ignore={opt.kd_bg_ignore_thr}"
         )
     return teacher, kdl, adp_ddp
 
@@ -1131,8 +1164,11 @@ if __name__ == "__main__":
             )
             if opt.kd_teacher:
                 f.write(
-                    f"kd: teacher={os.path.basename(opt.kd_teacher)} | cwd={opt.kd_cwd_weight} (T={opt.kd_cwd_temp}) | "
-                    f"cls={opt.kd_cls_weight} | dfl={opt.kd_dfl_weight} (T={opt.kd_dfl_temp})\n"
+                    f"kd: teacher={os.path.basename(opt.kd_teacher)} | "
+                    f"cwd={opt.kd_cwd_weight} (T={opt.kd_cwd_temp}, norm={opt.kd_cwd_norm}, lvls={opt.kd_cwd_levels or 'eq'}) | "
+                    f"cls={opt.kd_cls_weight} (fg_boost={opt.kd_cls_fg_boost}) | "
+                    f"dfl={opt.kd_dfl_weight} (T={opt.kd_dfl_temp}, iou_gate={opt.kd_dfl_iou_gate}, conf_thr={opt.kd_dfl_conf_thr}) | "
+                    f"box={opt.kd_box_weight} | bg_ignore={opt.kd_bg_ignore_thr}\n"
                 )
             f.write(
                 f"ema: enabled={opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau}) | "

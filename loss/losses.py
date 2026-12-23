@@ -68,6 +68,7 @@ DEFAULT_V11_HYP: Dict[str, Any] = {
     "cls_confusion_weight": 0.0,# Extra foreground BCE weight on wrong-class channels (0 disables)
     "loc_fp_iou_thresh": 0.0,   # Bypass neg_blur on bg anchors overlapping GT >= thresh (0 disables)
     "iou_head_weight": 0.0,     # Supervised IoUPredHead BCE loss weight (0 disables)
+    "kd_bg_ignore_thr": 0.0,    # Softly forgive hard-0 bg BCE where teacher p_t >= thr (0 disables)
 }
 
 
@@ -112,6 +113,7 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         "cls_confusion_weight",
         "loc_fp_iou_thresh",
         "iou_head_weight",
+        "kd_bg_ignore_thr",
     )
     if isinstance(hyp, dict):
         for k in ("box", "cls", "dfl", *extra_keys):
@@ -848,6 +850,7 @@ class YOLOv11DetectionLoss(nn.Module):
         self.cls_confusion_weight = float(self.hyp.get("cls_confusion_weight", 0.0))
         self.loc_fp_iou_thresh = float(self.hyp.get("loc_fp_iou_thresh", 0.0))
         self.iou_head_weight = float(self.hyp.get("iou_head_weight", 0.0))
+        self.kd_bg_ignore_thr = float(self.hyp.get("kd_bg_ignore_thr", 0.0))
         self.bce = BlurredAsymmetricBCELoss(
             neg_margin=self.hyp.get("neg_margin", 0.0),
             neg_gamma=self.hyp.get("neg_gamma", 0.0),
@@ -946,6 +949,7 @@ class YOLOv11DetectionLoss(nn.Module):
         preds: Union[Dict[str, Any], Tuple[Any, Dict[str, Any]]],
         batch: Union[torch.Tensor, Dict[str, torch.Tensor]],
         images: Optional[torch.Tensor] = None,
+        teacher_probs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if isinstance(preds, tuple):
             preds = preds[1]
@@ -981,6 +985,9 @@ class YOLOv11DetectionLoss(nn.Module):
             fg_mask.detach(),
             target_scores.detach(),
             target_scores_sum.detach() if torch.is_tensor(target_scores_sum) else float(target_scores_sum),
+            target_bboxes.detach(),
+            anchor_points.detach(),
+            stride_tensor.detach(),
         )
         loss = torch.zeros(3, device=device)
 
@@ -1077,6 +1084,18 @@ class YOLOv11DetectionLoss(nn.Module):
                     w_bg = w_bg * (1.0 + self.glare_neg_weight * glare_anchor)
                 cls_w = torch.where(bg_bool, w_bg, w_fg)
                 cls_raw = cls_raw * cls_w
+            if teacher_probs is not None and self.kd_bg_ignore_thr > 0.0:
+                t_p = teacher_probs.detach().to(dtype=cls_raw.dtype)
+                non_glare_bg = (
+                    bg_bool & (glare_anchor <= 0.1)
+                    if glare_anchor is not None
+                    else bg_bool
+                )
+                thr = self.kd_bg_ignore_thr
+                hi = min(0.90, thr + 0.25)
+                bg_keep = ((hi - t_p) / max(hi - thr, 1e-4)).clamp(0.0, 1.0)
+                soft_mask = non_glare_bg & (t_p > thr)
+                cls_raw = torch.where(soft_mask, cls_raw * bg_keep, cls_raw)
             loss[1] = cls_raw.sum() / target_scores_sum
 
         # Box & DFL/L1 loss
@@ -1185,6 +1204,7 @@ class YOLOv26DetectionLoss(nn.Module):
         preds: Union[Dict[str, Any], Tuple[Any, Dict[str, Any]]],
         batch: Union[torch.Tensor, Dict[str, torch.Tensor]],
         images: Optional[torch.Tensor] = None,
+        teacher_probs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if isinstance(preds, tuple):
             preds = preds[1]
@@ -1263,5 +1283,8 @@ class ComputeLoss(nn.Module):
         p: Any,
         targets: Union[torch.Tensor, Dict[str, torch.Tensor]],
         images: Optional[torch.Tensor] = None,
+        teacher_probs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(self.loss_fn, YOLOv11DetectionLoss):
+            return self.loss_fn(p, targets, images=images, teacher_probs=teacher_probs)
         return self.loss_fn(p, targets, images=images)
