@@ -24,6 +24,16 @@ def _format_secondary_output(secondary):
     return type(secondary).__name__
 
 
+def _str2bool(v):
+    if isinstance(v, bool):
+        return v
+    if str(v).lower() in ("yes", "true", "t", "y", "1"):
+        return True
+    if str(v).lower() in ("no", "false", "f", "n", "0"):
+        return False
+    raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
 def benchmark_model(
     model_name: str = "yolov5n",
     num_classes: int = 12,
@@ -31,6 +41,11 @@ def benchmark_model(
     img_size: int = 640,
     warmup: int = 50,
     iters: int = 100,
+    use_fourier_stem: bool = True,
+    use_fourier_c2psa: bool = True,
+    use_fourier_p2: bool = True,
+    use_fourier_neck: bool = True,
+    fourier_alpha_init: float = 0.1,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = build_yolo_model(
@@ -38,6 +53,11 @@ def benchmark_model(
         num_classes=num_classes,
         in_channels=3,
         modular=modular,
+        use_fourier_stem=use_fourier_stem,
+        use_fourier_c2psa=use_fourier_c2psa,
+        use_fourier_p2=use_fourier_p2,
+        use_fourier_neck=use_fourier_neck,
+        fourier_alpha_init=fourier_alpha_init,
     ).to(device)
     x = torch.rand(1, 3, img_size, img_size, device=device)
     model.eval()
@@ -89,6 +109,11 @@ if __name__ == "__main__":
     parser.add_argument("--imgSize", type=int, default=640)
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iters", type=int, default=100)
+    parser.add_argument("--use_fourier_stem", type=_str2bool, default=True)
+    parser.add_argument("--use_fourier_c2psa", type=_str2bool, default=True)
+    parser.add_argument("--use_fourier_p2", type=_str2bool, default=True)
+    parser.add_argument("--use_fourier_neck", type=_str2bool, default=True)
+    parser.add_argument("--fourier_alpha_init", type=float, default=0.1)
     args = parser.parse_args()
 
     models_to_run = (
@@ -102,4 +127,9 @@ if __name__ == "__main__":
             img_size=args.imgSize,
             warmup=args.warmup,
             iters=args.iters,
+            use_fourier_stem=args.use_fourier_stem,
+            use_fourier_c2psa=args.use_fourier_c2psa,
+            use_fourier_p2=args.use_fourier_p2,
+            use_fourier_neck=args.use_fourier_neck,
+            fourier_alpha_init=args.fourier_alpha_init,
         )

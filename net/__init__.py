@@ -115,6 +115,11 @@ def build_yolo_model(
     cfg: Optional[str] = None,
     modular: bool = False,
     end2end: Optional[bool] = None,
+    use_fourier_stem: Optional[bool] = None,
+    use_fourier_c2psa: Optional[bool] = None,
+    use_fourier_p2: Optional[bool] = None,
+    use_fourier_neck: Optional[bool] = None,
+    fourier_alpha_init: Optional[float] = None,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
@@ -129,7 +134,18 @@ def build_yolo_model(
                 kwargs["end2end"] = end2end
             return Yolov26.DetectionModel(**kwargs)
         if family == "yolov11":
-            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
+            kwargs = {"cfg": cfg, "ch": in_channels, "nc": num_classes}
+            if use_fourier_stem is not None:
+                kwargs["use_fourier_stem"] = use_fourier_stem
+            if use_fourier_c2psa is not None:
+                kwargs["use_fourier_c2psa"] = use_fourier_c2psa
+            if use_fourier_p2 is not None:
+                kwargs["use_fourier_p2"] = use_fourier_p2
+            if use_fourier_neck is not None:
+                kwargs["use_fourier_neck"] = use_fourier_neck
+            if fourier_alpha_init is not None:
+                kwargs["fourier_alpha_init"] = fourier_alpha_init
+            return Yolov11.DetectionModel(**kwargs)
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
     if key not in MODEL_BUILDERS:
@@ -141,6 +157,17 @@ def build_yolo_model(
     kwargs = {"num_classes": num_classes, "in_channels": in_channels, "modular": modular}
     if family == "yolov26" and end2end is not None:
         kwargs["end2end"] = end2end
+    if family == "yolov11":
+        if use_fourier_stem is not None:
+            kwargs["use_fourier_stem"] = use_fourier_stem
+        if use_fourier_c2psa is not None:
+            kwargs["use_fourier_c2psa"] = use_fourier_c2psa
+        if use_fourier_p2 is not None:
+            kwargs["use_fourier_p2"] = use_fourier_p2
+        if use_fourier_neck is not None:
+            kwargs["use_fourier_neck"] = use_fourier_neck
+        if fourier_alpha_init is not None:
+            kwargs["fourier_alpha_init"] = fourier_alpha_init
     return builder(**kwargs)
 
 

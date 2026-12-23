@@ -54,6 +54,13 @@ from .common import (
     PSABlock,
     SCDown,
 )
+from .fourier import (
+    FourierAmplitudeNormalizer,
+    FourierPhaseExtractor,
+    PhaseCrossP2ToN3,
+    PhaseGuidedC2PSA,
+    SpectralPANNeck,
+)
 from .utils import (
     dist2bbox,
     fuse_conv_and_bn,
@@ -694,6 +701,7 @@ def parse_model(
         t = str(m)[8:-2].replace("__main__.", "")
         m_.np = sum(x.numel() for x in m_.parameters())
         m_.i, m_.f, m_.type = i, f, t
+        m_.out_ch = c2
         save.extend(x % i for x in ([f] if isinstance(f, int) else f) if x != -1)
         layers.append(m_)
         if i == 0:
@@ -715,6 +723,24 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        fourier_extractor = getattr(self, "fourier_extractor", None)
+        fourier_stem = getattr(self, "fourier_stem", None)
+        fourier_c2psa = getattr(self, "fourier_c2psa", None)
+        fourier_p2 = getattr(self, "fourier_p2", None)
+        fourier_p2_src_idx = getattr(self, "_fourier_p2_src_idx", -1)
+        fourier_p2_dst_idx = getattr(self, "_fourier_p2_dst_idx", -1)
+        fourier_neck = getattr(self, "fourier_neck", None)
+        fourier_neck_idx = getattr(self, "_fourier_neck_idx", ())
+
+        cues_q = fourier_extractor(x) if fourier_extractor is not None else None
+        if fourier_stem is not None and cues_q is not None:
+            x = fourier_stem(
+                x, cues_q, valid_mask=getattr(fourier_extractor, "last_valid_mask", None)
+            )
+
+        p_global = None
+        z_freq = None
+        freq_pyr = None
         y = []
         for m in self.model:
             if m.f != -1:
@@ -723,7 +749,30 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
-            x = m(x)
+            if isinstance(m, C2PSA) and fourier_c2psa is not None and cues_q is not None:
+                x, p_global = fourier_c2psa(m, x, cues_q)
+            else:
+                x = m(x)
+
+            if (
+                fourier_p2 is not None
+                and cues_q is not None
+                and m.i == fourier_p2_dst_idx
+                and 0 <= fourier_p2_src_idx < len(y)
+                and y[fourier_p2_src_idx] is not None
+            ):
+                x, z_freq = fourier_p2(x, y[fourier_p2_src_idx], cues_q, p_global=p_global)
+
+            if fourier_neck is not None and cues_q is not None and m.i in fourier_neck_idx:
+                if freq_pyr is None:
+                    freq_pyr = fourier_neck.build_pyramid(
+                        cues_q, dtype=x.dtype, z_freq=z_freq
+                    )
+                s_idx = fourier_neck_idx.index(m.i)
+                x = fourier_neck.forward_scale(
+                    s_idx, x, freq_pyr[s_idx], cues_q, p_global=p_global
+                )
+
             y.append(x if m.i in self.save else None)
         return x
 
@@ -776,6 +825,11 @@ class DetectionModel(BaseModel):
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_fourier_stem: bool = False,
+        use_fourier_c2psa: bool = False,
+        use_fourier_p2: bool = False,
+        use_fourier_neck: bool = False,
+        fourier_alpha_init: float = 0.1,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -817,11 +871,92 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.fourier_cfg: Dict[str, Any] = {
+            "use_fourier_stem": bool(use_fourier_stem),
+            "use_fourier_c2psa": bool(use_fourier_c2psa),
+            "use_fourier_p2": bool(use_fourier_p2),
+            "use_fourier_neck": bool(use_fourier_neck),
+            "fourier_alpha_init": float(fourier_alpha_init),
+        }
+        use_any_fourier = bool(
+            use_fourier_stem or use_fourier_c2psa or use_fourier_p2 or use_fourier_neck
+        )
+        self.fourier_extractor: Optional[FourierPhaseExtractor] = (
+            FourierPhaseExtractor() if use_any_fourier else None
+        )
+        self.fourier_stem: Optional[FourierAmplitudeNormalizer] = (
+            FourierAmplitudeNormalizer(in_channels=ch)
+            if (use_fourier_stem and ch == 3)
+            else None
+        )
+
+        c2psa_mod = next((mod for mod in self.model if isinstance(mod, C2PSA)), None)
+        if use_fourier_c2psa and c2psa_mod is not None:
+            c2psa_ch = int(c2psa_mod.cv2.conv.out_channels)
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.fourier_c2psa: Optional[PhaseGuidedC2PSA] = PhaseGuidedC2PSA(
+                feat_ch=c2psa_ch,
+                num_heads=c2psa_heads,
+                alpha_init=float(fourier_alpha_init),
+            )
+        else:
+            self.fourier_c2psa = None
+
+        m = self.model[-1]
+        self._fourier_p2_src_idx: int = -1
+        self._fourier_p2_dst_idx: int = -1
+        if (
+            use_fourier_p2
+            and isinstance(m, Detect)
+            and isinstance(m.f, (list, tuple))
+            and len(m.f) >= 3
+            and len(self.model) > 2
+        ):
+            p2_src_idx = 2  # L2 (P2/4, 160x160) in YOLOv11 backbone
+            n3_dst_idx = int(m.f[0])  # L16 (N3/8, 80x80) in vanilla YOLOv11
+            c_p2 = int(getattr(self.model[p2_src_idx], "out_ch", 0))
+            c_n3 = int(m.cv2[0][0].conv.in_channels)
+            if c_p2 > 0 and c_n3 > 0:
+                self._fourier_p2_src_idx = p2_src_idx
+                self._fourier_p2_dst_idx = n3_dst_idx
+                if p2_src_idx not in self.save:
+                    self.save = sorted(set(self.save) | {p2_src_idx})
+                self.fourier_p2: Optional[PhaseCrossP2ToN3] = PhaseCrossP2ToN3(
+                    c_n3=c_n3,
+                    c_p2=c_p2,
+                    alpha_init=float(fourier_alpha_init),
+                )
+            else:
+                self.fourier_p2 = None
+        else:
+            self.fourier_p2 = None
+
+        self._fourier_neck_idx: Tuple[int, ...] = ()
+        if (
+            use_fourier_neck
+            and isinstance(m, Detect)
+            and isinstance(m.f, (list, tuple))
+            and len(m.f) >= 3
+        ):
+            neck_channels = tuple(int(branch[0].conv.in_channels) for branch in m.cv2[:3])
+            self._fourier_neck_idx = (int(m.f[0]), int(m.f[1]), int(m.f[2]))
+            self.fourier_neck: Optional[SpectralPANNeck] = SpectralPANNeck(
+                neck_channels=neck_channels,
+                alpha_init=float(fourier_alpha_init),
+                include_n3=(self.fourier_p2 is None),
+                has_p2_freq=(self.fourier_p2 is not None),
+            )
+        else:
+            self.fourier_neck = None
+
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
         # Build strides
-        m = self.model[-1]
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
@@ -834,18 +969,22 @@ class DetectionModel(BaseModel):
                     out = out["one2many"]
                 return out["feats"]
 
-            self.model.eval()
+            self.eval()
             m.training = True
-            m.stride = torch.tensor(
-                [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
-            )
+            with torch.no_grad():
+                m.stride = torch.tensor(
+                    [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
+                )
             self.stride = m.stride
-            self.model.train()
+            self.train()
             m.bias_init()
         else:
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_fourier_priors"):
+                mod.reset_fourier_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1002,6 +1141,9 @@ class YOLOv11Backbone(nn.Module):
         d = lambda n: max(round(n * depth_multiple), 1)
 
         self.out_channels = (c(512), c(512), c(1024))
+        self.p2_channels = c(256)
+        self._last_p2: Optional[torch.Tensor] = None
+        self._last_p_global: Optional[torch.Tensor] = None
 
         # Layer 0: P1/2
         self.stem = Conv(in_channels, c(64), k=3, s=2)
@@ -1033,13 +1175,23 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        fourier_c2psa: Optional[nn.Module] = None,
+        cues_q: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)      # P1/2
-        x = self.stage1(x)    # P2/4
-        p3 = self.stage2(x)   # P3/8
+        p2 = self.stage1(x)   # P2/4
+        self._last_p2 = p2
+        p3 = self.stage2(p2)  # P3/8
         p4 = self.stage3(p3)  # P4/16
-        p5 = self.stage4(p4)  # P5/32
+        self._last_p_global = None
+        p5 = p4
+        for sub in self.stage4:
+            if isinstance(sub, C2PSA) and fourier_c2psa is not None and cues_q is not None:
+                p5, self._last_p_global = fourier_c2psa(sub, p5, cues_q)
+            else:
+                p5 = sub(p5)
         return p3, p4, p5
 
 
@@ -1113,6 +1265,11 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_fourier_stem: bool = False,
+        use_fourier_c2psa: bool = False,
+        use_fourier_p2: bool = False,
+        use_fourier_neck: bool = False,
+        fourier_alpha_init: float = 0.1,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1127,6 +1284,24 @@ class YOLOv11(nn.Module):
         self.variant = variant
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
+        self.fourier_cfg: Dict[str, Any] = {
+            "use_fourier_stem": bool(use_fourier_stem),
+            "use_fourier_c2psa": bool(use_fourier_c2psa),
+            "use_fourier_p2": bool(use_fourier_p2),
+            "use_fourier_neck": bool(use_fourier_neck),
+            "fourier_alpha_init": float(fourier_alpha_init),
+        }
+        use_any_fourier = bool(
+            use_fourier_stem or use_fourier_c2psa or use_fourier_p2 or use_fourier_neck
+        )
+        self.fourier_extractor: Optional[FourierPhaseExtractor] = (
+            FourierPhaseExtractor() if use_any_fourier else None
+        )
+        self.fourier_stem: Optional[FourierAmplitudeNormalizer] = (
+            FourierAmplitudeNormalizer(in_channels=in_channels)
+            if (use_fourier_stem and in_channels == 3)
+            else None
+        )
 
         self.backbone = YOLOv11Backbone(
             in_channels=in_channels,
@@ -1135,12 +1310,45 @@ class YOLOv11(nn.Module):
             max_channels=max_channels,
             c3k_override=c3k_override,
         )
+        c2psa_mod = next((sub for sub in self.backbone.stage4 if isinstance(sub, C2PSA)), None)
+        if use_fourier_c2psa and c2psa_mod is not None:
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.fourier_c2psa: Optional[PhaseGuidedC2PSA] = PhaseGuidedC2PSA(
+                feat_ch=self.backbone.out_channels[2],
+                num_heads=c2psa_heads,
+                alpha_init=float(fourier_alpha_init),
+            )
+        else:
+            self.fourier_c2psa = None
         self.neck = YOLOv11Neck(
             in_channels=self.backbone.out_channels,
             depth_multiple=depth_multiple,
             width_multiple=width_multiple,
             max_channels=max_channels,
             c3k_override=c3k_override,
+        )
+        self.fourier_p2: Optional[PhaseCrossP2ToN3] = (
+            PhaseCrossP2ToN3(
+                c_n3=self.neck.out_channels[0],
+                c_p2=self.backbone.p2_channels,
+                alpha_init=float(fourier_alpha_init),
+            )
+            if use_fourier_p2
+            else None
+        )
+        self.fourier_neck: Optional[SpectralPANNeck] = (
+            SpectralPANNeck(
+                neck_channels=self.neck.out_channels,
+                alpha_init=float(fourier_alpha_init),
+                include_n3=(self.fourier_p2 is None),
+                has_p2_freq=(self.fourier_p2 is not None),
+            )
+            if use_fourier_neck
+            else None
         )
         self.head = Detect(
             nc=num_classes,
@@ -1162,6 +1370,9 @@ class YOLOv11(nn.Module):
         self.train()
         self.head.bias_init()
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_fourier_priors"):
+                mod.reset_fourier_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1174,13 +1385,37 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
-        backbone_feats = self.backbone(x)
-        neck_feats = self.neck(backbone_feats)
+        cues_q = self.fourier_extractor(x) if self.fourier_extractor is not None else None
+        if self.fourier_stem is not None and cues_q is not None:
+            x = self.fourier_stem(
+                x, cues_q, valid_mask=getattr(self.fourier_extractor, "last_valid_mask", None)
+            )
+        backbone_feats = self.backbone(x, fourier_c2psa=self.fourier_c2psa, cues_q=cues_q)
+        p_global = getattr(self.backbone, "_last_p_global", None)
+        p2_feat = getattr(self.backbone, "_last_p2", None)
+        p3, p4, p5 = backbone_feats
+        f_p4 = self.neck.c3k2_p4(torch.cat([self.neck.upsample1(p5), p4], dim=1))
+        n3 = self.neck.c3k2_p3(torch.cat([self.neck.upsample2(f_p4), p3], dim=1))
+        z_freq = None
+        if self.fourier_p2 is not None and p2_feat is not None and cues_q is not None:
+            n3, z_freq = self.fourier_p2(n3, p2_feat, cues_q, p_global=p_global)
+        n4 = self.neck.c3k2_n4(torch.cat([self.neck.down_p3(n3), f_p4], dim=1))
+        n5 = self.neck.c3k2_n5(torch.cat([self.neck.down_p4(n4), p5], dim=1))
+        neck_feats = [n3, n4, n5]
+        if self.fourier_neck is not None and cues_q is not None:
+            freq_pyr = self.fourier_neck.build_pyramid(
+                cues_q, dtype=neck_feats[0].dtype, z_freq=z_freq
+            )
+            neck_feats = [
+                self.fourier_neck.forward_scale(
+                    i, feat, freq_pyr[i], cues_q, p_global=p_global
+                )
+                for i, feat in enumerate(neck_feats)
+            ]
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
-        neck_feats = self.neck((p3, p4, p5))
+        _, neck_feats = self.extract_features(x)
         return self.head(neck_feats)
 
     def fuse(self):
