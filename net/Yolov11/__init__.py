@@ -51,10 +51,15 @@ from .common import (
 )
 from .shadow import (
     DichromaticShadowCueExtractor,
+    HomomorphicShadowNormalizer,
+    LayerNorm2d,
+    OrthogonalShadowProjector,
     ScaleShadowGate,
     ShadowDisentangledP2ToN3,
     ShadowGatedNeck,
+    ShadowOrthogonalP2Bridge,
     ShadowSofteningStem,
+    ShadowStemBNAligner,
     ShadowSuppressC2PSA,
 )
 from .utils import (

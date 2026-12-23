@@ -39,6 +39,7 @@ from net import (
     non_max_suppression,
     smart_optimizer,
 )
+from net.Yolov11.shadow import ShadowStemBNAligner
 
 opt = option().parse_args()
 if opt.box_weight is None:
@@ -223,6 +224,11 @@ def set_backbone_bn_momentum(net: torch.nn.Module, momentum: float) -> None:
 def train(epoch, backbone_frozen: bool = False):
     model.train()
     keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
+    bn_align_active = bool(
+        bn_aligner is not None and backbone_frozen and opt.shadow_bn_align_weight > 0
+    )
+    if bn_aligner is not None:
+        bn_aligner.set_active(bn_align_active)
     # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
@@ -260,6 +266,8 @@ def train(epoch, backbone_frozen: bool = False):
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
                 loss, loss_items = criterion(preds, targets)
+                if bn_align_active:
+                    loss = loss + float(opt.shadow_bn_align_weight) * bn_aligner.pop_loss(device)
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
@@ -269,6 +277,8 @@ def train(epoch, backbone_frozen: bool = False):
         else:
             preds = model(imgs)
             loss, loss_items = criterion(preds, targets)
+            if bn_align_active:
+                loss = loss + float(opt.shadow_bn_align_weight) * bn_aligner.pop_loss(device)
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
@@ -313,6 +323,8 @@ def train(epoch, backbone_frozen: bool = False):
             loss_items_last10.zero_()
             pic_last_10 = 0
             try:
+                if bn_aligner is not None:
+                    bn_aligner.set_active(False)
                 save_training_visual_sample(
                     imgs,
                     targets,
@@ -323,6 +335,8 @@ def train(epoch, backbone_frozen: bool = False):
             except Exception as e:
                 print(f"[Warn] Could not save training preview image: {e}")
 
+    if bn_aligner is not None:
+        bn_aligner.set_active(False)
     lbox_mean, lobj_mean, lcls_mean = (
         (loss_items_acc / pic_cnt).detach().cpu().tolist() if pic_cnt > 0 else [0.0, 0.0, 0.0]
     )
@@ -551,6 +565,7 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        isp_lr_mult=opt.shadow_stem_lr_mult,
         backbone_lr_mult=opt.backbone_lr_mult,
         verbose=True,
     )
@@ -680,6 +695,19 @@ if __name__ == "__main__":
     criterion = init_loss()
     scaler = torch.amp.GradScaler("cuda", enabled=(opt.amp and opt.gpu_mode))
     ema = ModelEMA(model) if opt.ema else None
+    bn_aligner = (
+        ShadowStemBNAligner(model, num_layers=3)
+        if (
+            getattr(de_parallel(model), "shadow_stem", None) is not None
+            and opt.shadow_bn_align_weight > 0
+        )
+        else None
+    )
+    if bn_aligner is not None:
+        print(
+            f"===> [ShadowGuard v3] ShadowStemBNAligner hooked {bn_aligner.num_hooks} L0-L2 BNs "
+            f"(w={opt.shadow_bn_align_weight}, active during Stage-1 freeze Ep 1..{opt.freeze_epochs})."
+        )
     if (
         ema is not None
         and checkpoint_data is not None
@@ -752,8 +780,10 @@ if __name__ == "__main__":
             f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
         )
         f.write(
-            f"shadow_guard_v2: stem={opt.use_shadow_stem} | c2psa={opt.use_shadow_c2psa} | "
-            f"p2={opt.use_shadow_p2} | neck={opt.use_shadow_neck} | alpha_init={opt.shadow_alpha_init}\n"
+            f"shadow_guard_v3: stem={opt.use_shadow_stem} "
+            f"(bn_align_w={opt.shadow_bn_align_weight}, stem_lr_mult={opt.shadow_stem_lr_mult}) | "
+            f"c2psa={opt.use_shadow_c2psa} | p2={opt.use_shadow_p2} | "
+            f"neck={opt.use_shadow_neck} | alpha_init={opt.shadow_alpha_init}\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(

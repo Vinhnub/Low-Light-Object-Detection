@@ -102,16 +102,22 @@ def smart_optimizer(
     isp_param_ids = set()
     new_param_ids = set()
     for mod in raw_model.modules():
-        if type(mod).__name__ == "AdaptiveISPInputAdapter":
+        if type(mod).__name__ in {"AdaptiveISPInputAdapter", "HomomorphicShadowNormalizer", "ShadowSofteningStem"}:
             for p in mod.parameters():
                 isp_param_ids.add(id(p))
-        if getattr(mod, "is_new_module", False) or type(mod).__name__ == "AdaptiveISPInputAdapter":
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ in {
+            "AdaptiveISPInputAdapter",
+            "HomomorphicShadowNormalizer",
+            "ShadowSofteningStem",
+        }:
             for p in mod.parameters():
                 new_param_ids.add(id(p))
-    if getattr(raw_model, "input_adapter", None) is not None:
-        for p in raw_model.input_adapter.parameters():
-            isp_param_ids.add(id(p))
-            new_param_ids.add(id(p))
+    for attr_name in ("input_adapter", "shadow_stem"):
+        sub_mod = getattr(raw_model, attr_name, None)
+        if sub_mod is not None:
+            for p in sub_mod.parameters():
+                isp_param_ids.add(id(p))
+                new_param_ids.add(id(p))
 
     bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
     no_decay_ids = set()

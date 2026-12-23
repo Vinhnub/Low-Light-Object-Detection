@@ -734,9 +734,12 @@ class BaseModel(nn.Module):
 
         cues_q = shadow_extractor(x) if shadow_extractor is not None else None
         if shadow_stem is not None and cues_q is not None:
-            x = shadow_stem(x, cues_q)
+            x = shadow_stem(
+                x, cues_q, valid_mask=getattr(shadow_extractor, "last_valid_mask", None)
+            )
 
         p_global = None
+        z_dichro = None
         shadow_pyr = None
         y = []
         for m in self.model:
@@ -758,11 +761,13 @@ class BaseModel(nn.Module):
                 and 0 <= shadow_p2_src_idx < len(y)
                 and y[shadow_p2_src_idx] is not None
             ):
-                x = shadow_p2(x, y[shadow_p2_src_idx], cues_q, p_global=p_global)
+                x, z_dichro = shadow_p2(x, y[shadow_p2_src_idx], cues_q, p_global=p_global)
 
             if shadow_neck is not None and cues_q is not None and m.i in shadow_neck_idx:
                 if shadow_pyr is None:
-                    shadow_pyr = shadow_neck.build_pyramid(cues_q, dtype=x.dtype)
+                    shadow_pyr = shadow_neck.build_pyramid(
+                        cues_q, dtype=x.dtype, z_dichro=z_dichro
+                    )
                 s_idx = shadow_neck_idx.index(m.i)
                 x = shadow_neck.forward_scale(
                     s_idx, x, shadow_pyr[s_idx], cues_q, p_global=p_global
@@ -943,6 +948,7 @@ class DetectionModel(BaseModel):
                 neck_channels=neck_channels,
                 alpha_init=float(shadow_alpha_init),
                 include_n3=(self.shadow_p2 is None),
+                has_p2_dichro=(self.shadow_p2 is not None),
             )
         else:
             self.shadow_neck = None
@@ -1340,6 +1346,7 @@ class YOLOv11(nn.Module):
                 neck_channels=self.neck.out_channels,
                 alpha_init=float(shadow_alpha_init),
                 include_n3=(self.shadow_p2 is None),
+                has_p2_dichro=(self.shadow_p2 is not None),
             )
             if use_shadow_neck
             else None
@@ -1381,20 +1388,25 @@ class YOLOv11(nn.Module):
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
         cues_q = self.shadow_cue_extractor(x) if self.shadow_cue_extractor is not None else None
         if self.shadow_stem is not None and cues_q is not None:
-            x = self.shadow_stem(x, cues_q)
+            x = self.shadow_stem(
+                x, cues_q, valid_mask=getattr(self.shadow_cue_extractor, "last_valid_mask", None)
+            )
         backbone_feats = self.backbone(x, shadow_c2psa=self.shadow_c2psa, cues_q=cues_q)
         p_global = getattr(self.backbone, "_last_p_global", None)
         p2_feat = getattr(self.backbone, "_last_p2", None)
         p3, p4, p5 = backbone_feats
         f_p4 = self.neck.c3k2_p4(torch.cat([self.neck.upsample1(p5), p4], dim=1))
         n3 = self.neck.c3k2_p3(torch.cat([self.neck.upsample2(f_p4), p3], dim=1))
+        z_dichro = None
         if self.shadow_p2 is not None and p2_feat is not None and cues_q is not None:
-            n3 = self.shadow_p2(n3, p2_feat, cues_q, p_global=p_global)
+            n3, z_dichro = self.shadow_p2(n3, p2_feat, cues_q, p_global=p_global)
         n4 = self.neck.c3k2_n4(torch.cat([self.neck.down_p3(n3), f_p4], dim=1))
         n5 = self.neck.c3k2_n5(torch.cat([self.neck.down_p4(n4), p5], dim=1))
         neck_feats = [n3, n4, n5]
         if self.shadow_neck is not None and cues_q is not None:
-            shadow_pyr = self.shadow_neck.build_pyramid(cues_q, dtype=neck_feats[0].dtype)
+            shadow_pyr = self.shadow_neck.build_pyramid(
+                cues_q, dtype=neck_feats[0].dtype, z_dichro=z_dichro
+            )
             neck_feats = [
                 self.shadow_neck.forward_scale(
                     i, feat, shadow_pyr[i], cues_q, p_global=p_global

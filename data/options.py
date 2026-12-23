@@ -200,32 +200,44 @@ def option():
     parser.add_argument(
         "--use_shadow_stem",
         type=_str2bool,
-        default=False,
-        help="Optional ShadowGuard Pre-Stem: lightweight BN-free ShadowSofteningStem pre-backbone (default: False in v2 to preserve exact COCO BN stats at L0)",
+        default=True,
+        help="ShadowGuard v3 Pillar 1: Chromaticity-Preserving HomomorphicShadowNormalizer pre-stem (smooth 40x40 shadow lift + glare roll-off, default: True)",
+    )
+    parser.add_argument(
+        "--shadow_bn_align_weight",
+        type=float,
+        default=0.10,
+        help="Stage-1 frozen-BN self-alignment weight on L0-L2 when --use_shadow_stem is True (active ONLY during freeze_epochs to eliminate unfreeze shock; 0 disables, default: 0.10)",
+    )
+    parser.add_argument(
+        "--shadow_stem_lr_mult",
+        type=float,
+        default=3.0,
+        help="Initial LR multiplier for HomomorphicShadowNormalizer during Stage-1 freeze (rescaled by --unfreeze_isp_lr_mult at unfreeze, default: 3.0)",
     )
     parser.add_argument(
         "--use_shadow_c2psa",
         type=_str2bool,
         default=True,
-        help="ShadowGuard v2 Pillar 1: 3-way disentangled ShadowSuppressC2PSA at L10 (20x20) — negative key bias on cast shadows/reflections + positive rescue on dark objects (default: True)",
+        help="ShadowGuard v3 Pillar 2: Scene-Conditioned 3-way ShadowSuppressC2PSA + OrthogonalShadowProjector at L10 (20x20, default: True)",
     )
     parser.add_argument(
         "--use_shadow_p2",
         type=_str2bool,
         default=True,
-        help="ShadowGuard v2 Pillar 2: High-res ShadowDisentangledP2ToN3 (L2 160x160 -> L16 N3 80x80) scrubbing cast-shadow edges at 160x160 and rescuing dark-object contours (default: True)",
+        help="ShadowGuard v3 Pillar 3: ShadowOrthogonalP2Bridge (Dual-Prototype Gram-Schmidt P2 scrub + Shadow-Masked Cross-Semantic Attention L2 160x160 -> L16 N3 80x80, default: True)",
     )
     parser.add_argument(
         "--use_shadow_neck",
         type=_str2bool,
         default=True,
-        help="ShadowGuard v2 Pillar 3: Bidirectional 3-way ShadowGatedNeck at N4/N5 (or N3/N4/N5 if --use_shadow_p2 False) guided by global shadow/dark-object maps (default: True)",
+        help="ShadowGuard v3 Pillar 4: Orthogonal Shadow-Disentangled PAN Neck at N4/N5 (reusing Z_dichro, default: True)",
     )
     parser.add_argument(
         "--shadow_alpha_init",
         type=float,
         default=0.1,
-        help="Initial residual scale alpha for ShadowGuard v2 modules (default: 0.1)",
+        help="Initial residual scale alpha for ShadowGuard v3 modules (default: 0.1)",
     )
 
     # 3. Dataset paths & Selection
