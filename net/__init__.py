@@ -117,6 +117,7 @@ def build_yolo_model(
     end2end: Optional[bool] = None,
     use_shadow_stem: Optional[bool] = None,
     use_shadow_c2psa: Optional[bool] = None,
+    use_shadow_p2: Optional[bool] = None,
     use_shadow_neck: Optional[bool] = None,
     shadow_alpha_init: Optional[float] = None,
 ) -> nn.Module:
@@ -138,6 +139,8 @@ def build_yolo_model(
                 kwargs["use_shadow_stem"] = use_shadow_stem
             if use_shadow_c2psa is not None:
                 kwargs["use_shadow_c2psa"] = use_shadow_c2psa
+            if use_shadow_p2 is not None:
+                kwargs["use_shadow_p2"] = use_shadow_p2
             if use_shadow_neck is not None:
                 kwargs["use_shadow_neck"] = use_shadow_neck
             if shadow_alpha_init is not None:
@@ -159,6 +162,8 @@ def build_yolo_model(
             kwargs["use_shadow_stem"] = use_shadow_stem
         if use_shadow_c2psa is not None:
             kwargs["use_shadow_c2psa"] = use_shadow_c2psa
+        if use_shadow_p2 is not None:
+            kwargs["use_shadow_p2"] = use_shadow_p2
         if use_shadow_neck is not None:
             kwargs["use_shadow_neck"] = use_shadow_neck
         if shadow_alpha_init is not None:

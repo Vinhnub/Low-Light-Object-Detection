@@ -52,6 +52,7 @@ from .common import (
 from .shadow import (
     DichromaticShadowCueExtractor,
     ScaleShadowGate,
+    ShadowDisentangledP2ToN3,
     ShadowGatedNeck,
     ShadowSofteningStem,
     ShadowSuppressC2PSA,
@@ -153,6 +154,7 @@ __all__ = [
     "DichromaticShadowCueExtractor",
     "ShadowSofteningStem",
     "ShadowSuppressC2PSA",
+    "ShadowDisentangledP2ToN3",
     "ScaleShadowGate",
     "ShadowGatedNeck",
     # Heads & Models

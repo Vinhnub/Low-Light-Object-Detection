@@ -587,7 +587,8 @@ def build_model(local_rank: int, num_classes: int):
         print(
             f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
             f"shadow_stem={opt.use_shadow_stem}, shadow_c2psa={opt.use_shadow_c2psa}, "
-            f"shadow_neck={opt.use_shadow_neck}, shadow_alpha={opt.shadow_alpha_init})"
+            f"shadow_p2={opt.use_shadow_p2}, shadow_neck={opt.use_shadow_neck}, "
+            f"shadow_alpha={opt.shadow_alpha_init})"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
@@ -599,6 +600,7 @@ def build_model(local_rank: int, num_classes: int):
         end2end=opt.end2end,
         use_shadow_stem=opt.use_shadow_stem,
         use_shadow_c2psa=opt.use_shadow_c2psa,
+        use_shadow_p2=opt.use_shadow_p2,
         use_shadow_neck=opt.use_shadow_neck,
         shadow_alpha_init=opt.shadow_alpha_init,
     )
@@ -830,6 +832,7 @@ if __name__ == "__main__":
     best_map50 = 0.0
     best_map75 = 0.0
     best_map50_95 = 0.0
+    best_fitness = 0.0
     best_model_path = None
     last_model_path = None
 
@@ -880,8 +883,8 @@ if __name__ == "__main__":
                 f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
             )
             f.write(
-                f"shadow_guard: stem={opt.use_shadow_stem} | c2psa={opt.use_shadow_c2psa} | "
-                f"neck={opt.use_shadow_neck} | alpha_init={opt.shadow_alpha_init}\n"
+                f"shadow_guard_v2: stem={opt.use_shadow_stem} | c2psa={opt.use_shadow_c2psa} | "
+                f"p2={opt.use_shadow_p2} | neck={opt.use_shadow_neck} | alpha_init={opt.shadow_alpha_init}\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
@@ -1046,7 +1049,7 @@ if __name__ == "__main__":
                     note_list.append("Best Recall")
                 if cur_map50 > best_map50:
                     best_map50 = cur_map50
-                    best_model_path = checkpoint(epoch, lr=current_lr, tag="best_mAP50")
+                    checkpoint(epoch, lr=current_lr, tag="best_mAP50")
                     note_list.append("Best mAP@0.50")
                 if cur_map75 > best_map75:
                     best_map75 = cur_map75
@@ -1056,6 +1059,11 @@ if __name__ == "__main__":
                     best_map50_95 = cur_map50_95
                     checkpoint(epoch, lr=current_lr, tag="best_mAP50_95")
                     note_list.append("Best mAP@50:95")
+                cur_fitness = 0.3 * cur_map50 + 0.7 * cur_map50_95
+                if cur_fitness > best_fitness:
+                    best_fitness = cur_fitness
+                    best_model_path = checkpoint(epoch, lr=current_lr, tag="best_fitness")
+                    note_list.append("Best Fitness")
                 note_str = ", ".join(note_list) if note_list else "-"
 
                 with open(metrics_md_path, "a", encoding="utf-8") as f:

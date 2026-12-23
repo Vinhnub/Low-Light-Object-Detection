@@ -110,6 +110,7 @@ def build_eval_model(
     _valid_shadow_keys = {
         "use_shadow_stem",
         "use_shadow_c2psa",
+        "use_shadow_p2",
         "use_shadow_neck",
         "shadow_alpha_init",
     }
@@ -123,6 +124,7 @@ def build_eval_model(
         extra_kwargs = {
             "use_shadow_stem": any(k.startswith("shadow_stem.") for k in sd_keys),
             "use_shadow_c2psa": any(k.startswith("shadow_c2psa.") for k in sd_keys),
+            "use_shadow_p2": any(k.startswith("shadow_p2.") for k in sd_keys),
             "use_shadow_neck": any(k.startswith("shadow_neck.") for k in sd_keys),
         }
     model = build_yolo_model(

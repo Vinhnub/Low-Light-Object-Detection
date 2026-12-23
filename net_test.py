@@ -41,8 +41,9 @@ def benchmark_model(
     img_size: int = 640,
     warmup: int = 50,
     iters: int = 100,
-    use_shadow_stem: bool = True,
+    use_shadow_stem: bool = False,
     use_shadow_c2psa: bool = True,
+    use_shadow_p2: bool = True,
     use_shadow_neck: bool = True,
     shadow_alpha_init: float = 0.1,
 ) -> None:
@@ -54,6 +55,7 @@ def benchmark_model(
         modular=modular,
         use_shadow_stem=use_shadow_stem,
         use_shadow_c2psa=use_shadow_c2psa,
+        use_shadow_p2=use_shadow_p2,
         use_shadow_neck=use_shadow_neck,
         shadow_alpha_init=shadow_alpha_init,
     ).to(device)
@@ -107,8 +109,9 @@ if __name__ == "__main__":
     parser.add_argument("--imgSize", type=int, default=640)
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iters", type=int, default=100)
-    parser.add_argument("--use_shadow_stem", type=_str2bool, default=True)
+    parser.add_argument("--use_shadow_stem", type=_str2bool, default=False)
     parser.add_argument("--use_shadow_c2psa", type=_str2bool, default=True)
+    parser.add_argument("--use_shadow_p2", type=_str2bool, default=True)
     parser.add_argument("--use_shadow_neck", type=_str2bool, default=True)
     parser.add_argument("--shadow_alpha_init", type=float, default=0.1)
     args = parser.parse_args()
@@ -126,6 +129,7 @@ if __name__ == "__main__":
             iters=args.iters,
             use_shadow_stem=args.use_shadow_stem,
             use_shadow_c2psa=args.use_shadow_c2psa,
+            use_shadow_p2=args.use_shadow_p2,
             use_shadow_neck=args.use_shadow_neck,
             shadow_alpha_init=args.shadow_alpha_init,
         )

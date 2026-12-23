@@ -1,40 +1,43 @@
 """
-ShadowGuard-YOLO11: Dichromatic Shadow & Reflection Suppression Modules (`net.Yolov11.shadow`).
+ShadowGuard-YOLO11 v2: Dichromatic Shadow-Disentangled Suppression & Dark-Object Rescue (`net.Yolov11.shadow`).
 
 Built cleanly on top of vanilla YOLOv11 (24-layer `origin/main` baseline, 100% COCO weight key
-compatible, BN-free) to specifically prevent the detector from attending to cast shadows and
-specular reflection ghosts in low-light scenes:
+compatible, BN-free) with explicit 3-way disentanglement `[P_cast_shadow, P_dark_obj, P_neutral]`:
 
-  1. `DichromaticShadowCueExtractor` (0 trainable params, FP32 optical physics):
+  1. `DichromaticShadowCueExtractor` (0 trainable params, FP32 optical physics at 160x160):
      Extracts 6 shadow/reflection cues grounded in Shafer's Dichromatic Reflection Model:
        - `E_chi`:     Log-Chromaticity Gradient (Finlayson shadow-invariant material edge map)
        - `M_sh_edge`: Cast-Shadow Boundary Indicator `ReLU(E_lum - 0.85 * E_chi) * (1 - 0.5 * L)`
-       - `M_penumbra`:Multi-scale local illumination deficit `(surr - L) / (surr + 0.05)`
+       - `M_penumbra`:Multi-scale local illumination deficit (36px / 84px / 168px)
        - `T_weber`:   Illumination-invariant Weber internal texture `||grad log(L + 0.05)||`
-                      (protects dark real objects like black cars & dark clothes)
        - `M_spec`:    Specular / wet-road reflection ghost cue (bright & desaturated regions)
        - `L_raw`:     Max-channel Retinex illumination `max(R, G, B)`
 
-  2. `ShadowSofteningStem` (~15K params, BN-free, exact-identity step-0 init):
-     Predicts a bounded spatial local gamma exponent `Delta_gamma(x, y)` conditioned on
-     `[RGB, M_penumbra, M_spec, E_chi]` to gently lift cast-shadow troughs and tame specular
-     glare spikes before `L0` while preserving chromaticity ratios and flat letterbox borders.
+  2. `ShadowSuppressC2PSA` (at `L10 C2PSA`, 20x20, ~25K params, BN-free):
+     Predicts a mutually exclusive 3-way semantic-conditional map `[P_sh, P_dark, P_neu]`:
+       - Cast-shadow / reflection keys (`P_sh`) receive a strictly NEGATIVE attention key bias
+         `-softplus(beta_sh) * P_sh * k_sh <= 0` suppressing attention to shadows.
+       - Dark real objects in shadow (`P_dark`, e.g., black motorbike/cat/chair/table) receive a
+         bounded POSITIVE rescue bias `+softplus(beta_dk) * P_dark * sigmoid(k_dk)` so recall on
+         dark objects is actively protected.
+       - Passes `P_global = [P_sh_global, P_dark_global]` top-down to guide P2->N3 and Neck scales.
 
-  3. `ShadowSuppressC2PSA` (at `L10 C2PSA`, 20x20, ~26K params, BN-free):
-     Predicts a semantic-conditional shadow/ghost probability map `P_sh_global` (combining `P5`
-     object semantics with the 6 optical shadow cues so dark objects are protected), applies a
-     strictly ONE-SIDED negative attention key bias `-softplus(beta) * P_sh * k_mod <= 0` inside
-     `C2PSA` self-attention logits before softmax, reinforces shadow-free foreground affinity,
-     and passes `P_sh_global` top-down to guide the Neck.
+  3. `ShadowDisentangledP2ToN3` (bridges `L2 P2 160x160 -> L16 N3 80x80`, ~96K params, BN-free):
+     Scrubs cast-shadow contours (`M_sh_edge`) & specular glare (`M_spec`) directly on `P2` at
+     native 160x160 resolution before lossless `PixelUnshuffle(2)` downsampling, then performs
+     3-way disentangled fusion into `N3 (80x80)` guided by `P_global` from `L10` (suppressing cast
+     shadows on `N3` while injecting shadow-scrubbed `160x160` contours onto dark objects!).
 
-  4. `ShadowGatedNeck` (at `N3 80x80`, `N4 40x40`, `N5 20x20`, ~42K params, BN-free):
-     Fuses the shared multi-scale dichromatic shadow pyramid with `P_sh_global` from `L10` to
-     suppress cast-shadow blobs / phantom shadow contours (`1 - alpha_sup * P_sh`) and reinforce
-     shadow-invariant material edges (`(1 - P_sh) * inv_feat`) right before detection.
+  4. `ShadowGatedNeck` (at `N4 40x40` & `N5 20x20`, ~28K params, BN-free):
+     Applies bidirectional 3-way `[P_sh, P_dark, P_neu]` shadow suppression + dark-object rescue
+     and shadow-invariant directional strip contours across PAN scales.
+
+  5. `ShadowSofteningStem` (optional, default False in v2, ~3.2K params, BN-free):
+     Retained for optional ablation; disabled by default in v2 to preserve exact COCO BN alignment
+     at `L0` and eliminate Stage-2 unfreeze shock.
 """
 
-import math
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -180,14 +183,11 @@ class DichromaticShadowCueExtractor(nn.Module):
 
 class ShadowSofteningStem(nn.Module):
     """
-    Lightweight BN-free Dichromatic Shadow-Softening Pre-Stem (~15K params).
-    Predicts a bounded spatial local gamma exponent `Delta_gamma(x, y)` in `[-max_log_gamma, +max_log_gamma]`
-    from `[RGB_1/4, M_penumbra, M_spec, E_chi]` to smoothly lift cast-shadow troughs and attenuate
-    specular glare spikes before `L0` while preserving chromaticity ratios and flat letterbox borders.
-    Exact identity at step 0 (`gamma_head` zero-init) with immediate non-zero gradient `x * ln(x)`.
+    Optional lightweight BN-free Dichromatic Shadow-Softening Pre-Stem (~3.2K params).
+    Disabled by default in ShadowGuard v2 so `L0` receives exact COCO-aligned RGB.
     """
 
-    def __init__(self, in_channels: int = 3, mid_ch: int = 24, max_log_gamma: float = 0.35):
+    def __init__(self, in_channels: int = 3, mid_ch: int = 24, max_log_gamma: float = 0.25):
         super().__init__()
         self.is_new_module = True
         self.in_channels = int(in_channels)
@@ -195,7 +195,6 @@ class ShadowSofteningStem(nn.Module):
         self.max_log_gamma = float(max_log_gamma)
         gn = 4 if self.mid_ch % 4 == 0 else 1
 
-        # Input: RGB (3) + [M_penumbra, M_spec, E_chi] (3) = 6 channels at 1/4 res
         self.enc = nn.Sequential(
             nn.Conv2d(
                 self.in_channels + 3,
@@ -250,7 +249,6 @@ class ShadowSofteningStem(nn.Module):
         valid_mask = DichromaticShadowCueExtractor.detect_valid_mask(x_fp32)
 
         x_q = F.interpolate(x_fp32, size=cues_q.shape[-2:], mode="bilinear", align_corners=False)
-        # Select [M_penumbra (idx 2), M_spec (idx 4), E_chi (idx 0)]
         sel_cues = torch.cat((cues_q[:, 2:3], cues_q[:, 4:5], cues_q[:, 0:1]), dim=1)
         feat = self.enc(torch.cat((x_q, sel_cues), dim=1).to(dtype=x.dtype))
         delta_g_low = self.max_log_gamma * torch.tanh(self.gamma_head(feat).float())
@@ -258,7 +256,6 @@ class ShadowSofteningStem(nn.Module):
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             delta_g = F.interpolate(delta_g_low, size=(h, w), mode="bilinear", align_corners=False)
             gamma_map = torch.exp(delta_g)
-            # Clamp lower bound to 1e-4 so d(x^g)/dg = x^g * ln(x) is always finite
             out = x_fp32.clamp(1e-4, 1.0).pow(gamma_map).clamp(0.0, 1.0)
             out = torch.where(valid_mask > 0.5, out, x_fp32)
         return out.to(dtype=x.dtype)
@@ -266,16 +263,17 @@ class ShadowSofteningStem(nn.Module):
 
 class ShadowSuppressC2PSA(nn.Module):
     """
-    Semantic-Conditional Shadow-Suppressing Attention Adapter at `L10 C2PSA` (20x20, ~26K params, BN-free).
+    ShadowGuard v2: 3-Way Semantic-Conditional Shadow-Suppressing & Dark-Object Rescue Attention
+    at `L10 C2PSA` (20x20, ~25K params, BN-free).
     Preserves 100% of pretrained COCO `C2PSA` state_dict keys:
-      1. Fuses high-level `P5` object semantics with the 6 optical shadow/reflection cues to predict
-         a globally disambiguated shadow probability map `P_sh_global in [0, 1]` (separating cast
-         shadows & wet-road reflections from genuinely dark objects like black cars).
-      2. Injects a strictly ONE-SIDED negative key bias `-softplus(beta) * P_sh * k_mod <= 0` into
-         `C2PSA` attention logits prior to softmax (suppressing attention paid to shadow tokens),
-         plus shadow-free foreground affinity weighted by `(1 - P_sh)`.
-      3. Applies a bounded residual shadow-suppression gate to `C2PSA` output and returns
-         `(out, P_sh_global)` to guide multi-scale Neck suppression.
+      1. Predicts a mutually exclusive 3-way partition `[P_cast_shadow, P_dark_obj, P_neutral]`
+         from fused `P5` semantics + 6 dichromatic shadow cues.
+      2. Applies strictly NEGATIVE key bias `-softplus(beta_sh) * P_sh * softplus(k_sh)` to block
+         attention to cast shadows & reflections, AND bounded POSITIVE rescue bias
+         `+softplus(beta_dk) * P_dark * sigmoid(k_dk)` to protect dark objects in shadow, plus
+         shadow-free foreground affinity weighted by `(1 - P_sh)`.
+      3. Applies bidirectional output modulation `1 - sup * P_sh + res * P_dark` and returns
+         `(out, [P_sh, P_dark])` to guide P2->N3 and PAN scales.
     """
 
     def __init__(
@@ -334,43 +332,48 @@ class ShadowSuppressC2PSA(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        # Semantic-conditional shadow probability predictor
-        self.shadow_head = nn.Conv2d(
-            self.mid_ch, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True
+        # 3-way mutually exclusive semantic-shadow partition: [cast_shadow, dark_object, neutral]
+        self.disentangle_head = nn.Conv2d(
+            self.mid_ch, 3, kernel_size=3, padding=1, padding_mode="replicate", bias=True
         )
-        # Strictly positive per-head shadow key suppression modulator
-        self.head_key = nn.Conv2d(self.mid_ch, self.num_heads, kernel_size=1, bias=True)
+
+        # Per-head attention key biases: negative for cast shadow, positive rescue for dark objects
+        self.head_sh_key = nn.Conv2d(self.mid_ch, self.num_heads, kernel_size=1, bias=True)
+        self.head_dk_key = nn.Conv2d(self.mid_ch, self.num_heads, kernel_size=1, bias=True)
         self.beta_sh_raw = nn.Parameter(torch.full((self.num_heads,), -1.2))
+        self.beta_dk_raw = nn.Parameter(torch.full((self.num_heads,), -1.5))
 
         # Shadow-free foreground Q-K affinity bias (gated by 1 - P_shadow)
         self.proj_q = nn.Conv2d(self.mid_ch, self.num_heads * self.aff_rank, kernel_size=1, bias=False)
         self.proj_k = nn.Conv2d(self.mid_ch, self.num_heads * self.aff_rank, kernel_size=1, bias=False)
         self.beta_fg = nn.Parameter(torch.full((self.num_heads,), self.alpha_init))
 
-        # Output shadow-suppression + foreground reinforcement gate
-        self.out_sup_gate = nn.Conv2d(
-            self.mid_ch, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True
-        )
+        # Bidirectional output modulation + shadow-free context reinforcement
         self.proj_fg = nn.Conv2d(self.mid_ch, self.feat_ch, kernel_size=1, bias=True)
         self.alpha_sup_logit = nn.Parameter(torch.tensor(-1.5))
+        self.alpha_res_logit = nn.Parameter(torch.tensor(-1.5))
         self.alpha_fg = nn.Parameter(torch.tensor(self.alpha_init))
 
         self.reset_shadow_priors()
 
     def reset_shadow_priors(self) -> None:
-        nn.init.normal_(self.shadow_head.weight, mean=0.0, std=0.02)
-        nn.init.constant_(self.shadow_head.bias, -1.5)  # sigmoid(-1.5) ~= 0.18 gentle start
-        nn.init.normal_(self.head_key.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.head_key.bias)
+        nn.init.normal_(self.disentangle_head.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            # Initial softmax([-1.5, -1.5, 0.0]) ~= [0.155, 0.155, 0.690] (gentle balanced start)
+            self.disentangle_head.bias.copy_(torch.tensor([-1.5, -1.5, 0.0]))
+        nn.init.normal_(self.head_sh_key.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.head_sh_key.bias)
+        nn.init.normal_(self.head_dk_key.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.head_dk_key.bias)
         nn.init.kaiming_normal_(self.proj_q.weight, mode="fan_out", nonlinearity="linear")
         nn.init.kaiming_normal_(self.proj_k.weight, mode="fan_out", nonlinearity="linear")
-        nn.init.normal_(self.out_sup_gate.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.out_sup_gate.bias)
         nn.init.normal_(self.proj_fg.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.proj_fg.bias)
-        self.beta_sh_raw.data.fill_(-1.2)  # softplus(-1.2) ~= 0.26 gentle initial suppression
+        self.beta_sh_raw.data.fill_(-1.2)
+        self.beta_dk_raw.data.fill_(-1.5)
         self.beta_fg.data.fill_(self.alpha_init)
         self.alpha_sup_logit.data.fill_(-1.5)
+        self.alpha_res_logit.data.fill_(-1.5)
         self.alpha_fg.data.fill_(self.alpha_init)
 
     def forward(
@@ -386,21 +389,31 @@ class ShadowSuppressC2PSA(nn.Module):
         cues_s = F.adaptive_avg_pool2d(cues_q, (h, w)).to(dtype=dtype)
         z_sh = self.fuse(torch.cat((self.sem_proj(x), self.phys_enc(cues_s)), dim=1))
 
-        sh_logit = self.shadow_head(z_sh)
-        key_raw = self.head_key(z_sh)
+        dis_logits = self.disentangle_head(z_sh)
+        sh_key_raw = self.head_sh_key(z_sh)
+        dk_key_raw = self.head_dk_key(z_sh)
         uq_raw = self.proj_q(z_sh)
         uk_raw = self.proj_k(z_sh)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            p_shadow = torch.sigmoid(sh_logit.float())  # (B, 1, H, W)
-            p_sh_flat = p_shadow.reshape(b, 1, 1, n)
+            probs = F.softmax(dis_logits.float(), dim=1)  # (B, 3, H, W)
+            p_sh = probs[:, 0:1]    # Cast shadow / reflection ghost
+            p_dark = probs[:, 1:2]  # Dark real object sitting inside shadow
 
-            # Strictly one-sided negative attention key bias on shadows/reflections
+            p_sh_flat = p_sh.reshape(b, 1, 1, n)
+            p_dk_flat = p_dark.reshape(b, 1, 1, n)
+
+            # Strictly negative bias on cast shadow keys
             beta_sh = F.softplus(self.beta_sh_raw.float()).view(1, self.num_heads, 1, 1)
-            k_mod = F.softplus(key_raw.float().reshape(b, self.num_heads, 1, n))
-            b_suppress = -beta_sh * p_sh_flat * k_mod
+            k_sh = F.softplus(sh_key_raw.float().reshape(b, self.num_heads, 1, n))
+            b_suppress = -beta_sh * p_sh_flat * k_sh
 
-            # Shadow-free foreground affinity (vanishes on shadow keys)
+            # Bounded positive rescue bias on dark-object keys
+            beta_dk = F.softplus(self.beta_dk_raw.float()).view(1, self.num_heads, 1, 1)
+            k_dk = torch.sigmoid(dk_key_raw.float().reshape(b, self.num_heads, 1, n))
+            b_rescue = beta_dk * p_dk_flat * k_dk
+
+            # Shadow-free foreground Q-K affinity
             uq = F.normalize(
                 uq_raw.float().reshape(b, self.num_heads, self.aff_rank, n), dim=2, eps=1e-6
             )
@@ -412,24 +425,199 @@ class ShadowSuppressC2PSA(nn.Module):
                 * (uq.transpose(-2, -1) @ uk)
                 * (1.0 - p_sh_flat)
             )
-            attn_bias = b_suppress + b_fg
+            attn_bias = b_suppress + b_rescue + b_fg
+            p_global = torch.cat((p_sh, p_dark), dim=1)  # (B, 2, H, W)
 
         out = c2psa_mod(x, attn_bias=attn_bias)
 
-        p_sh_t = p_shadow.to(dtype=dtype)
-        sup_strength = (0.5 * torch.sigmoid(self.alpha_sup_logit)).to(dtype=dtype)
-        sup_mask = sup_strength * p_sh_t * torch.sigmoid(self.out_sup_gate(z_sh))
+        p_sh_t = p_sh.to(dtype=dtype)
+        p_dk_t = p_dark.to(dtype=dtype)
+        sup_s = (0.45 * torch.sigmoid(self.alpha_sup_logit)).to(dtype=dtype)
+        res_s = (0.45 * torch.sigmoid(self.alpha_res_logit)).to(dtype=dtype)
         fg_boost = self.alpha_fg.to(dtype=dtype) * (1.0 - p_sh_t) * self.proj_fg(z_sh)
-        out = out * (1.0 - sup_mask) + fg_boost
-        return out, p_shadow
+        out = out * (1.0 - sup_s * p_sh_t + res_s * p_dk_t) + fg_boost
+        return out, p_global
+
+
+class ShadowDisentangledP2ToN3(nn.Module):
+    """
+    ShadowGuard v2: High-Resolution Shadow-Scrubbed `P2 (160x160) -> N3 (80x80)` Bridge (~96K params, BN-free).
+    Operates at native 160x160 resolution alongside `DichromaticShadowCueExtractor`:
+      1. Scrubs cast-shadow boundary spikes (`M_sh_edge`) & specular reflections (`M_spec`) directly
+         on `P2 (160x160)` features BEFORE downsampling.
+      2. Losslessly folds `P2_clean` via `PixelUnshuffle(2)` + 1x1 GroupNorm projection + channel
+         recalibration to `80x80` (zero strided blur).
+      3. Performs 3-way disentangled `[P_sh, P_dark, P_neu]` fusion into `N3 (L16)` guided by
+         `P_global = [P_sh_global, P_dark_global]` from `L10`:
+           - Suppresses cast shadows on `N3` and blocks `P2` injection in shadow blobs.
+           - Actively boosts `N3` and injects shadow-scrubbed `160x160` `P2` details onto
+             shadow-occluded dark objects (e.g., Motorbike, Cat, Chair, Table, People).
+         Because `L16` feeds bottom-up `L17 -> L19 (N4) -> L22 (N5)`, clean shadow-free details
+         propagate across ALL 3 detection scales.
+    """
+
+    def __init__(
+        self,
+        c_n3: int = 128,
+        c_p2: int = 128,
+        cue_ch: int = 6,
+        alpha_init: float = 0.1,
+    ):
+        super().__init__()
+        self.is_new_module = True
+        self.c_n3 = int(c_n3)
+        self.c_p2 = int(c_p2)
+        self.cue_ch = int(cue_ch)
+        self.alpha_init = float(alpha_init)
+        gn_n3 = 8 if self.c_n3 % 8 == 0 else (4 if self.c_n3 % 4 == 0 else 1)
+
+        # Stage A: Native 160x160 shadow-edge & specular scrub mask on P2
+        # Input: [p2_mean, p2_max, M_sh_edge, M_penumbra, T_weber, M_spec] = 6ch
+        self.p2_scrub_net = nn.Sequential(
+            nn.Conv2d(6, 12, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
+            nn.GroupNorm(4, 12),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(12, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
+        )
+        self.alpha_scrub_logit = nn.Parameter(torch.tensor(-1.5))
+
+        # Stage B: Lossless PixelUnshuffle(2) projection (4 * c_p2 -> c_n3) + channel recalibration
+        self.p2_down = nn.Sequential(
+            nn.Conv2d(self.c_p2 * 4, self.c_n3, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_n3, self.c_n3),
+            nn.SiLU(inplace=True),
+        )
+        se_mid = max(16, self.c_n3 // 4)
+        self.p2_ch_gate = nn.Sequential(
+            nn.Conv2d(self.c_n3, se_mid, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(se_mid, self.c_n3, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.p2_out_proj = nn.Conv2d(
+            self.c_n3,
+            self.c_n3,
+            kernel_size=3,
+            padding=1,
+            padding_mode="replicate",
+            groups=self.c_n3,
+            bias=False,
+        )
+        self.p2_out_pw = nn.Conv2d(self.c_n3, self.c_n3, kernel_size=1, bias=True)
+
+        # Stage C: 3-way disentangled P2 <-> N3 gate at 80x80
+        # Input: [n3_mean, n3_max, p2_mean, p2_max, p_glob_2ch, cues_6ch] = 12ch
+        gate_in = 6 + self.cue_ch
+        self.fuse_disentangle = nn.Sequential(
+            nn.Conv2d(gate_in, 24, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
+            nn.GroupNorm(4, 24),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(24, 3, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
+        )
+        self.alpha_sup_logit = nn.Parameter(torch.tensor(-1.5))
+        self.alpha_res_logit = nn.Parameter(torch.tensor(-1.5))
+        self.alpha_p2 = nn.Parameter(torch.tensor(self.alpha_init))
+
+        self.reset_shadow_priors()
+
+    def reset_shadow_priors(self) -> None:
+        nn.init.normal_(self.p2_scrub_net[3].weight, mean=0.0, std=0.02)
+        nn.init.constant_(self.p2_scrub_net[3].bias, -1.5)
+        nn.init.normal_(self.p2_out_pw.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.p2_out_pw.bias)
+        nn.init.normal_(self.fuse_disentangle[3].weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.fuse_disentangle[3].bias.copy_(torch.tensor([-1.5, -1.5, 0.0]))
+        self.alpha_scrub_logit.data.fill_(-1.5)
+        self.alpha_sup_logit.data.fill_(-1.5)
+        self.alpha_res_logit.data.fill_(-1.5)
+        self.alpha_p2.data.fill_(self.alpha_init)
+
+    def forward(
+        self,
+        n3_feat: torch.Tensor,
+        p2_feat: torch.Tensor,
+        cues_q: torch.Tensor,
+        p_global: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        dtype = n3_feat.dtype
+        target_hw = n3_feat.shape[-2:]
+        p2_hw = p2_feat.shape[-2:]
+
+        # Align dichromatic cues to exact P2 spatial resolution (160x160 for 640 input)
+        cues_p2 = (
+            F.interpolate(cues_q, size=p2_hw, mode="bilinear", align_corners=False)
+            if cues_q.shape[-2:] != p2_hw
+            else cues_q
+        ).to(dtype=dtype)
+
+        # Stage A: Scrub cast-shadow contours & glare spikes directly at 160x160 on P2
+        p2_avg = p2_feat.mean(dim=1, keepdim=True)
+        p2_max = p2_feat.amax(dim=1, keepdim=True)
+        # Select [M_sh_edge(1), M_penumbra(2), T_weber(3), M_spec(4)]
+        scrub_in = torch.cat((p2_avg, p2_max, cues_p2[:, 1:5]), dim=1)
+        m_scrub = torch.sigmoid(self.p2_scrub_net(scrub_in))
+        scrub_s = (0.5 * torch.sigmoid(self.alpha_scrub_logit)).to(dtype=dtype)
+        p2_clean = p2_feat * (1.0 - scrub_s * m_scrub)
+
+        # Stage B: Lossless PixelUnshuffle(2) -> 80x80 (handles odd sizes safely via pad if ever needed)
+        if p2_clean.shape[-2] == target_hw[0] * 2 and p2_clean.shape[-1] == target_hw[1] * 2:
+            p2_unshuf = F.pixel_unshuffle(p2_clean, 2)
+        else:
+            p2_resized = F.interpolate(
+                p2_clean,
+                size=(target_hw[0] * 2, target_hw[1] * 2),
+                mode="bilinear",
+                align_corners=False,
+            )
+            p2_unshuf = F.pixel_unshuffle(p2_resized, 2)
+
+        p2_80 = self.p2_down(p2_unshuf)
+        p2_80 = p2_80 * (0.5 + self.p2_ch_gate(p2_80.mean(dim=(2, 3), keepdim=True)))
+        p2_detail = self.p2_out_pw(self.p2_out_proj(p2_80))
+
+        # Stage C: 3-way disentangled fusion into N3 (80x80)
+        cues_80 = F.adaptive_avg_pool2d(cues_q, target_hw).to(dtype=dtype)
+        if p_global is not None:
+            p_glob_80 = F.interpolate(
+                p_global.float(), size=target_hw, mode="bilinear", align_corners=False
+            ).to(dtype=dtype)
+        else:
+            p_glob_80 = torch.zeros(
+                (n3_feat.shape[0], 2, target_hw[0], target_hw[1]),
+                device=n3_feat.device,
+                dtype=dtype,
+            )
+
+        gate_in = torch.cat(
+            (
+                n3_feat.mean(dim=1, keepdim=True),
+                n3_feat.amax(dim=1, keepdim=True),
+                p2_80.mean(dim=1, keepdim=True),
+                p2_80.amax(dim=1, keepdim=True),
+                p_glob_80,
+                cues_80,
+            ),
+            dim=1,
+        )
+        dis_logits = self.fuse_disentangle(gate_in)
+        with torch.amp.autocast(device_type=n3_feat.device.type, enabled=False):
+            probs = F.softmax(dis_logits.float(), dim=1)
+        p_sh = probs[:, 0:1].to(dtype=dtype)
+        p_dk = probs[:, 1:2].to(dtype=dtype)
+
+        sup_s = (0.45 * torch.sigmoid(self.alpha_sup_logit)).to(dtype=dtype)
+        res_s = (0.45 * torch.sigmoid(self.alpha_res_logit)).to(dtype=dtype)
+        p2_w = self.alpha_p2.to(dtype=dtype) * (1.0 - p_sh) * (0.5 + 0.5 * p_dk)
+        return n3_feat * (1.0 - sup_s * p_sh + res_s * p_dk) + p2_w * p2_detail
 
 
 class ScaleShadowGate(nn.Module):
     """
-    Single-scale Neck Shadow Suppression & Shadow-Invariant Boundary Gate (BN-free).
-    Fuses local feature statistics + high-res dichromatic cues + global semantic shadow belief
-    `P_sh_global` (from `L10`) to attenuate cast shadows / phantom shadow edges and reinforce
-    shadow-invariant material boundaries (`E_chi`, `T_weber`).
+    ShadowGuard v2 Single-Scale Bidirectional 3-Way Shadow Suppression & Dark-Object Rescue Gate (BN-free).
+    Uses `[P_cast_shadow, P_dark_obj, P_neutral] = softmax(...)` guided by `P_global = [P_sh, P_dark]`
+    from `L10` to suppress cast shadows (`1 - sup * P_sh`), rescue dark objects (`+ res * P_dark`),
+    and reinforce shadow-invariant directional strip contours (`(1 - P_sh) * inv_feat`).
     """
 
     def __init__(
@@ -449,7 +637,6 @@ class ScaleShadowGate(nn.Module):
         pad = strip_kernel // 2
         gn = 4 if self.phys_ch % 4 == 0 else 1
 
-        # Directional strip depthwise convs extract clean horizontal/vertical object contours
         self.dw_h = nn.Conv2d(
             self.phys_ch,
             self.phys_ch,
@@ -475,15 +662,16 @@ class ScaleShadowGate(nn.Module):
         )
         self.proj_inv = nn.Conv2d(self.phys_ch, self.feat_ch, kernel_size=1, bias=True)
 
-        # Input: [feat_mean, feat_max, phys_mean, p_sh_global, cues_6ch] = 10 channels
-        gate_in = 4 + self.cue_ch
+        # Input: [feat_mean, feat_max, phys_mean, p_global_2ch, cues_6ch] = 11 channels
+        gate_in = 5 + self.cue_ch
         self.shadow_gate = nn.Sequential(
             nn.Conv2d(gate_in, 16, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
             nn.GroupNorm(4, 16),
             nn.SiLU(inplace=True),
-            nn.Conv2d(16, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
+            nn.Conv2d(16, 3, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
         )
         self.alpha_sup_logit = nn.Parameter(torch.tensor(-1.5))
+        self.alpha_res_logit = nn.Parameter(torch.tensor(-1.5))
         self.alpha_inv = nn.Parameter(torch.tensor(self.alpha_init * 0.5))
         self.reset_shadow_priors()
 
@@ -491,8 +679,10 @@ class ScaleShadowGate(nn.Module):
         nn.init.normal_(self.proj_inv.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.proj_inv.bias)
         nn.init.normal_(self.shadow_gate[3].weight, mean=0.0, std=0.02)
-        nn.init.constant_(self.shadow_gate[3].bias, -1.5)
+        with torch.no_grad():
+            self.shadow_gate[3].bias.copy_(torch.tensor([-1.5, -1.5, 0.0]))
         self.alpha_sup_logit.data.fill_(-1.5)
+        self.alpha_res_logit.data.fill_(-1.5)
         self.alpha_inv.data.fill_(self.alpha_init * 0.5)
 
     def forward(
@@ -500,7 +690,7 @@ class ScaleShadowGate(nn.Module):
         feat: torch.Tensor,
         phys_s: torch.Tensor,
         cues_s: torch.Tensor,
-        p_sh_global: Optional[torch.Tensor] = None,
+        p_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         target_hw = feat.shape[-2:]
         dtype = feat.dtype
@@ -509,15 +699,15 @@ class ScaleShadowGate(nn.Module):
             phys_s = F.interpolate(phys_s, size=target_hw, mode="bilinear", align_corners=False)
         if cues_s.shape[-2:] != target_hw:
             cues_s = F.adaptive_avg_pool2d(cues_s, target_hw)
-        if p_sh_global is not None:
+        if p_global is not None:
             p_glob = (
-                F.interpolate(p_sh_global.float(), size=target_hw, mode="bilinear", align_corners=False)
-                if p_sh_global.shape[-2:] != target_hw
-                else p_sh_global.float()
+                F.interpolate(p_global.float(), size=target_hw, mode="bilinear", align_corners=False)
+                if p_global.shape[-2:] != target_hw
+                else p_global.float()
             )
         else:
             p_glob = torch.zeros(
-                (feat.shape[0], 1, target_hw[0], target_hw[1]),
+                (feat.shape[0], 2, target_hw[0], target_hw[1]),
                 device=feat.device,
                 dtype=torch.float32,
             )
@@ -531,17 +721,23 @@ class ScaleShadowGate(nn.Module):
         gate_in = torch.cat(
             (f_avg, f_max, p_avg, p_glob.to(dtype=dtype), cues_s.to(dtype=dtype)), dim=1
         )
-        p_sh = torch.sigmoid(self.shadow_gate(gate_in))
+        dis_logits = self.shadow_gate(gate_in)
+        with torch.amp.autocast(device_type=feat.device.type, enabled=False):
+            probs = F.softmax(dis_logits.float(), dim=1)
+        p_sh = probs[:, 0:1].to(dtype=dtype)
+        p_dk = probs[:, 1:2].to(dtype=dtype)
 
-        sup_scale = (0.5 * torch.sigmoid(self.alpha_sup_logit)).to(dtype=dtype)
+        sup_s = (0.45 * torch.sigmoid(self.alpha_sup_logit)).to(dtype=dtype)
+        res_s = (0.45 * torch.sigmoid(self.alpha_res_logit)).to(dtype=dtype)
         a_inv = self.alpha_inv.to(dtype=dtype)
-        return feat * (1.0 - sup_scale * p_sh) + a_inv * (1.0 - p_sh) * self.proj_inv(p_ax)
+        return feat * (1.0 - sup_s * p_sh + res_s * p_dk) + a_inv * (1.0 - p_sh) * self.proj_inv(p_ax)
 
 
 class ShadowGatedNeck(nn.Module):
     """
-    Multi-scale Dichromatic Shadow Suppression & Material Boundary Neck Adapter
-    for `N3 (80x80)`, `N4 (40x40)`, and `N5 (20x20)` (~42K params, BN-free).
+    ShadowGuard v2 Multi-Scale Dichromatic Shadow Suppression & Dark-Object Rescue Neck Adapter.
+    When `include_n3=False` (default with `ShadowDisentangledP2ToN3` active on N3), applies cleanly
+    to `N4 (40x40)` and `N5 (20x20)` (~28K params) without double-gating N3.
     """
 
     def __init__(
@@ -550,11 +746,13 @@ class ShadowGatedNeck(nn.Module):
         cue_ch: int = 6,
         phys_ch: int = 24,
         alpha_init: float = 0.1,
+        include_n3: bool = False,
     ):
         super().__init__()
         self.is_new_module = True
         self.cue_ch = int(cue_ch)
         self.phys_ch = int(phys_ch)
+        self.include_n3 = bool(include_n3)
         gn = 4 if self.phys_ch % 4 == 0 else 1
 
         # Shared dichromatic physics pyramid: 160x160 -> 80x80 -> 40x40 -> 20x20
@@ -602,8 +800,12 @@ class ShadowGatedNeck(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        self.gate_n3 = ScaleShadowGate(
-            feat_ch=neck_channels[0], phys_ch=self.phys_ch, cue_ch=self.cue_ch, alpha_init=alpha_init
+        self.gate_n3: Optional[ScaleShadowGate] = (
+            ScaleShadowGate(
+                feat_ch=neck_channels[0], phys_ch=self.phys_ch, cue_ch=self.cue_ch, alpha_init=alpha_init
+            )
+            if self.include_n3
+            else None
         )
         self.gate_n4 = ScaleShadowGate(
             feat_ch=neck_channels[1], phys_ch=self.phys_ch, cue_ch=self.cue_ch, alpha_init=alpha_init
@@ -613,7 +815,8 @@ class ShadowGatedNeck(nn.Module):
         )
 
     def reset_shadow_priors(self) -> None:
-        self.gate_n3.reset_shadow_priors()
+        if self.gate_n3 is not None:
+            self.gate_n3.reset_shadow_priors()
         self.gate_n4.reset_shadow_priors()
         self.gate_n5.reset_shadow_priors()
 
@@ -631,16 +834,20 @@ class ShadowGatedNeck(nn.Module):
         feat: torch.Tensor,
         phys_s: torch.Tensor,
         cues_q: torch.Tensor,
-        p_sh_global: Optional[torch.Tensor] = None,
+        p_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         gates = (self.gate_n3, self.gate_n4, self.gate_n5)
-        return gates[scale_idx](feat, phys_s, cues_q, p_sh_global=p_sh_global)
+        g = gates[scale_idx]
+        if g is None:
+            return feat
+        return g(feat, phys_s, cues_q, p_global=p_global)
 
 
 __all__ = [
     "DichromaticShadowCueExtractor",
     "ShadowSofteningStem",
     "ShadowSuppressC2PSA",
+    "ShadowDisentangledP2ToN3",
     "ScaleShadowGate",
     "ShadowGatedNeck",
 ]

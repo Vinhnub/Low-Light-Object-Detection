@@ -200,26 +200,32 @@ def option():
     parser.add_argument(
         "--use_shadow_stem",
         type=_str2bool,
-        default=True,
-        help="ShadowGuard Pillar 1: Enable lightweight BN-free ShadowSofteningStem pre-backbone to lift cast-shadow troughs and tame specular glare spikes (default: True)",
+        default=False,
+        help="Optional ShadowGuard Pre-Stem: lightweight BN-free ShadowSofteningStem pre-backbone (default: False in v2 to preserve exact COCO BN stats at L0)",
     )
     parser.add_argument(
         "--use_shadow_c2psa",
         type=_str2bool,
         default=True,
-        help="ShadowGuard Pillar 2: Enable semantic-conditional ShadowSuppressC2PSA at L10 (20x20) injecting strictly one-sided negative key attention bias on cast shadows & reflections (default: True)",
+        help="ShadowGuard v2 Pillar 1: 3-way disentangled ShadowSuppressC2PSA at L10 (20x20) — negative key bias on cast shadows/reflections + positive rescue on dark objects (default: True)",
+    )
+    parser.add_argument(
+        "--use_shadow_p2",
+        type=_str2bool,
+        default=True,
+        help="ShadowGuard v2 Pillar 2: High-res ShadowDisentangledP2ToN3 (L2 160x160 -> L16 N3 80x80) scrubbing cast-shadow edges at 160x160 and rescuing dark-object contours (default: True)",
     )
     parser.add_argument(
         "--use_shadow_neck",
         type=_str2bool,
         default=True,
-        help="ShadowGuard Pillar 3: Enable multi-scale ShadowGatedNeck at N3/N4/N5 guided by top-down global shadow map and shadow-invariant dichromatic edges (default: True)",
+        help="ShadowGuard v2 Pillar 3: Bidirectional 3-way ShadowGatedNeck at N4/N5 (or N3/N4/N5 if --use_shadow_p2 False) guided by global shadow/dark-object maps (default: True)",
     )
     parser.add_argument(
         "--shadow_alpha_init",
         type=float,
         default=0.1,
-        help="Initial residual scale alpha for ShadowGuard modules (default: 0.1)",
+        help="Initial residual scale alpha for ShadowGuard v2 modules (default: 0.1)",
     )
 
     # 3. Dataset paths & Selection
