@@ -10,6 +10,7 @@ Implements the complete YOLOv5 training & evaluation data pipeline:
 """
 
 import glob
+import json
 import os
 import random
 from concurrent.futures import ThreadPoolExecutor
@@ -57,6 +58,9 @@ DEFAULT_AUG_HYP: Dict[str, Any] = {
     "start_gamma": 60,
     "end_gamma": 120,
     "cache_images": False,
+    "pseudo_labels_json": "",
+    "pseudo_conf_thr": 0.60,
+    "pseudo_iou_thr": 0.25,
 }
 
 
@@ -138,6 +142,21 @@ class YOLODataset(Dataset):
 
         # Load or build fast disk cache of labels (YOLOv5 .cache style) to avoid slow file I/O
         self.labels: List[Optional[np.ndarray]] = self._load_or_create_label_cache(path)
+
+        # Optional train-only unannotated pseudo-label merging (NEVER touches self.labels or .cache.pt)
+        self._pseudo_by_stem: Dict[str, List[List[float]]] = {}
+        self._pseudo_iou_thr: float = float(self.hyp.get("pseudo_iou_thr", 0.25))
+        self._merged_labels: List[Optional[np.ndarray]] = [None] * self.n
+        pseudo_path = str(self.hyp.get("pseudo_labels_json", "") or "").strip()
+        if self.augment and pseudo_path and os.path.isfile(pseudo_path):
+            conf_thr = float(self.hyp.get("pseudo_conf_thr", 0.60))
+            with open(pseudo_path, "r", encoding="utf-8") as f:
+                raw_pseudo = json.load(f)
+            if isinstance(raw_pseudo, dict):
+                for stem, dets in raw_pseudo.items():
+                    kept = [r for r in dets if len(r) >= 6 and float(r[1]) >= conf_thr]
+                    if kept:
+                        self._pseudo_by_stem[str(stem)] = kept
 
         # Optionally cache resized images in RAM (enabled on Linux/Kaggle or when requested)
         if self.cache_images and os.name != "nt":
@@ -266,7 +285,57 @@ class YOLODataset(Dataset):
                 class_to_id=self.class_to_id,
             )
             self.labels[index] = lbl
-        return lbl.copy()
+        if not self._pseudo_by_stem:
+            return lbl.copy()
+        cached_merged = self._merged_labels[index]
+        if cached_merged is not None:
+            return cached_merged.copy()
+        stem = Path(self.im_files[index]).stem
+        dets = self._pseudo_by_stem.get(stem, [])
+        if not dets or h0 <= 0 or w0 <= 0:
+            self._merged_labels[index] = lbl
+            return lbl.copy()
+
+        nc = len(self.class_names)
+        gt_xyxy = (
+            xywhn2xyxy(lbl[:, 1:5], w=1.0, h=1.0)
+            if len(lbl) > 0
+            else np.zeros((0, 4), dtype=np.float32)
+        )
+        gt_area = np.maximum(0.0, gt_xyxy[:, 2] - gt_xyxy[:, 0]) * np.maximum(
+            0.0, gt_xyxy[:, 3] - gt_xyxy[:, 1]
+        )
+        add_rows: List[List[float]] = []
+        for r in dets:
+            cid = int(r[0])
+            if cid < 0 or cid >= nc:
+                continue
+            x1 = float(np.clip(float(r[2]) / float(w0), 0.0, 1.0))
+            y1 = float(np.clip(float(r[3]) / float(h0), 0.0, 1.0))
+            x2 = float(np.clip(float(r[4]) / float(w0), 0.0, 1.0))
+            y2 = float(np.clip(float(r[5]) / float(h0), 0.0, 1.0))
+            bw = x2 - x1
+            bh = y2 - y1
+            if bw <= 1e-3 or bh <= 1e-3:
+                continue
+            if len(gt_xyxy) > 0:
+                ix1 = np.maximum(x1, gt_xyxy[:, 0])
+                iy1 = np.maximum(y1, gt_xyxy[:, 1])
+                ix2 = np.minimum(x2, gt_xyxy[:, 2])
+                iy2 = np.minimum(y2, gt_xyxy[:, 3])
+                inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+                union = np.maximum((bw * bh) + gt_area - inter, 1e-6)
+                if float((inter / union).max()) >= self._pseudo_iou_thr:
+                    continue
+            add_rows.append([float(cid), 0.5 * (x1 + x2), 0.5 * (y1 + y2), bw, bh])
+
+        if add_rows:
+            add_arr = np.asarray(add_rows, dtype=np.float32)
+            merged = np.concatenate((lbl, add_arr), axis=0) if len(lbl) > 0 else add_arr
+        else:
+            merged = lbl
+        self._merged_labels[index] = merged
+        return merged.copy()
 
     def __len__(self) -> int:
         return len(self.im_files)

@@ -602,5 +602,16 @@ def option():
     parser.add_argument("--kd_dfl_iou_gate", type=float, default=0.0, help="Min Teacher-GT IoU to distill FG DFL boxes (0 disables)")
     parser.add_argument("--kd_dfl_conf_thr", type=float, default=0.25, help="Min Teacher prob for non-GT anchors in LD DFL")
     parser.add_argument("--kd_bg_ignore_thr", type=float, default=0.0, help="Softly forgive hard-0 bg BCE where teacher p_t >= thr (0 disables)")
+    parser.add_argument("--kd_rfdetr", type=str, default="", help="Path to frozen RFDETRMedium teacher checkpoint (.pth)")
+    parser.add_argument("--kd_rfdetr_feat_weight", type=float, default=0.0, help="DINOv2 + MultiScaleProjector FG-weighted cosine feature KD weight")
+    parser.add_argument("--kd_rfdetr_cls_weight", type=float, default=0.0, help="Online RF-DETR DETR-to-YOLO soft classification KD weight")
+    parser.add_argument("--kd_rfdetr_box_weight", type=float, default=0.0, help="Online RF-DETR DETR-to-YOLO decoded-box CIoU KD weight")
+    parser.add_argument("--kd_rfdetr_conf_thr", type=float, default=0.35, help="Min RF-DETR query confidence for TaskAligned assignment")
+    parser.add_argument("--kd_rfdetr_box_conf_thr", type=float, default=0.45, help="Min RF-DETR query confidence for decoded-box CIoU KD")
+    parser.add_argument("--kd_rfdetr_fg_boost", type=float, default=2.0, help="Foreground spatial weight boost for DINOv2 cosine KD")
+    parser.add_argument("--kd_rfdetr_feat_levels", type=str, default="1.2,1.5,1.0", help="Comma-separated level weights for P3,P4,P5 DINOv2 feature KD")
+    parser.add_argument("--pseudo_labels_json", type=str, default="", help="Optional train-only teacher pseudo-label JSON (augment=True only)")
+    parser.add_argument("--pseudo_conf_thr", type=float, default=0.60, help="Min confidence for unannotated train-only pseudo-labels")
+    parser.add_argument("--pseudo_iou_thr", type=float, default=0.25, help="Max IoU with GT below which a pseudo-label is appended")
 
     return parser

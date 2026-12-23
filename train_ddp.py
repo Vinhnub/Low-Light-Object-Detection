@@ -35,6 +35,7 @@ from data.scheduler import *
 from data.util import DARKFACE_CLASSES, EXDARK_CLASSES, xywhn2xyxy
 from eval import build_eval_model, eval
 from loss.distill import DetectionKDLoss
+from loss.distill_rfdetr import RFDETRKDLoss, RFDETRTeacherWrapper
 from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
@@ -56,6 +57,9 @@ l2sp_anchors = {}
 kd_teacher = None
 kd_loss = None
 kd_adapters_ddp = None
+rfdetr_teacher = None
+rfdetr_kd_loss = None
+rfdetr_adapters_ddp = None
 
 
 def is_master() -> bool:
@@ -312,10 +316,12 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
     kd_items_acc = torch.zeros(4, device=device)
+    rf_items_acc = torch.zeros(3, device=device)
     pic_cnt = 0
     pic_last_10 = 0
     grad_accum = max(1, int(opt.grad_accum))
     use_kd = kd_teacher is not None and kd_loss is not None
+    use_rfdetr = rfdetr_teacher is not None and rfdetr_kd_loss is not None
     ms_choices = (
         list(range(opt.ms_min, opt.ms_max + 1, max(32, opt.ms_step)))
         if (opt.multi_scale and epoch <= max(1, opt.nEpochs - opt.close_mosaic_epochs))
@@ -406,10 +412,21 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             )
             else contextlib.nullcontext()
         )
+        sync_rfdetr = (
+            rfdetr_adapters_ddp.no_sync()
+            if (
+                dist.is_initialized()
+                and not do_step
+                and rfdetr_adapters_ddp is not None
+                and hasattr(rfdetr_adapters_ddp, "no_sync")
+            )
+            else contextlib.nullcontext()
+        )
 
         kd_items = None
+        rf_items = None
         use_t_bg = use_kd and opt.kd_bg_ignore_thr > 0.0
-        with sync_m, sync_kd:
+        with sync_m, sync_kd, sync_rfdetr:
             if opt.amp and opt.gpu_mode:
                 with torch.amp.autocast("cuda"):
                     preds_t = None
@@ -431,6 +448,18 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                             adapters_module=kd_adapters_ddp,
                         )
                         loss = loss + kd_l
+                    if use_rfdetr:
+                        with torch.no_grad():
+                            rf_out = rfdetr_teacher(imgs)
+                        rf_l, rf_items = rfdetr_kd_loss(
+                            preds,
+                            rf_out,
+                            assign_info=getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
+                            targets=targets,
+                            img_hw=imgs.shape[-2:],
+                            adapters_module=rfdetr_adapters_ddp,
+                        )
+                        loss = loss + rf_l
                     loss = loss * loss_scale
                 scaler.scale(loss).backward()
             else:
@@ -453,6 +482,18 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                         adapters_module=kd_adapters_ddp,
                     )
                     loss = loss + kd_l
+                if use_rfdetr:
+                    with torch.no_grad():
+                        rf_out = rfdetr_teacher(imgs)
+                    rf_l, rf_items = rfdetr_kd_loss(
+                        preds,
+                        rf_out,
+                        assign_info=getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
+                        targets=targets,
+                        img_hw=imgs.shape[-2:],
+                        adapters_module=rfdetr_adapters_ddp,
+                    )
+                    loss = loss + rf_l
                 loss = loss * loss_scale
                 loss.backward()
 
@@ -464,6 +505,8 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                     clip_params = list(model.parameters())
                     if kd_loss is not None and kd_loss.adapters is not None:
                         clip_params.extend(kd_loss.adapters.parameters())
+                    if rfdetr_kd_loss is not None and rfdetr_kd_loss.adapters is not None:
+                        clip_params.extend(rfdetr_kd_loss.adapters.parameters())
                     torch.nn.utils.clip_grad_norm_(clip_params, max_norm=10.0, norm_type=2)
                 prev_scale = scaler.get_scale()
                 scaler.step(optimizer)
@@ -474,6 +517,8 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                     clip_params = list(model.parameters())
                     if kd_loss is not None and kd_loss.adapters is not None:
                         clip_params.extend(kd_loss.adapters.parameters())
+                    if rfdetr_kd_loss is not None and rfdetr_kd_loss.adapters is not None:
+                        clip_params.extend(rfdetr_kd_loss.adapters.parameters())
                     torch.nn.utils.clip_grad_norm_(clip_params, max_norm=10.0, norm_type=2)
                 optimizer.step()
             optimizer.zero_grad(set_to_none=True)
@@ -497,6 +542,8 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
         loss_items_last10 += loss_items
         if kd_items is not None:
             kd_items_acc += kd_items
+        if rf_items is not None:
+            rf_items_acc += rf_items
         pic_cnt += 1
         pic_last_10 += 1
 
@@ -512,6 +559,9 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             if use_kd:
                 kc, kcl, kd_b, kbx = (kd_items_acc / pic_cnt).detach().cpu().tolist()
                 pf["KD"] = f"{kc + kcl + kd_b + kbx:.3f}"
+            if use_rfdetr:
+                rf_f, rf_c, rf_b = (rf_items_acc / pic_cnt).detach().cpu().tolist()
+                pf["RFKD"] = f"{rf_f + rf_c + rf_b:.3f}"
             data_iterator.set_postfix(pf)
 
         if iter_cnt == train_len and is_master():
@@ -521,6 +571,9 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
             if use_kd:
                 kc, kcl, kd_b, kbx = (kd_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
                 kd_msg = f" | KD: {kc + kcl + kd_b + kbx:.4f} (cwd={kc:.3f}, cls={kcl:.3f}, dfl={kd_b:.3f}, box={kbx:.3f})"
+            if use_rfdetr:
+                rf_f, rf_c, rf_b = (rf_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
+                kd_msg += f" | RFKD: {rf_f + rf_c + rf_b:.4f} (feat={rf_f:.3f}, cls={rf_c:.3f}, box={rf_b:.3f})"
             print(
                 "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
@@ -911,6 +964,56 @@ def build_kd(local_rank: int, raw_student: torch.nn.Module):
     return teacher, kdl, adp_ddp
 
 
+def build_rfdetr_kd(local_rank: int, raw_student: torch.nn.Module):
+    if not opt.kd_rfdetr:
+        return None, None, None
+    if (
+        opt.kd_rfdetr_feat_weight <= 0.0
+        and opt.kd_rfdetr_cls_weight <= 0.0
+        and opt.kd_rfdetr_box_weight <= 0.0
+    ):
+        return None, None, None
+    if not os.path.exists(opt.kd_rfdetr):
+        raise FileNotFoundError(f"RF-DETR teacher checkpoint not found: {opt.kd_rfdetr}")
+    dev = f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu"
+    if dist.is_initialized() and not is_master():
+        dist.barrier()
+    rf_teacher = RFDETRTeacherWrapper(opt.kd_rfdetr, num_classes=opt.num_classes, device=dev)
+    if dist.is_initialized() and is_master():
+        dist.barrier()
+
+    s_head = raw_student.model[-1]
+    s_chs = [int(s_head.cv2[i][0].conv.in_channels) for i in range(s_head.nl)]
+    lvl_ws = [float(v.strip()) for v in opt.kd_rfdetr_feat_levels.split(",") if v.strip()]
+    if len(lvl_ws) != 3:
+        raise ValueError(f"--kd_rfdetr_feat_levels must have 3 comma-separated floats, got: {opt.kd_rfdetr_feat_levels}")
+    rf_kdl = RFDETRKDLoss(
+        student_channels=s_chs,
+        num_classes=opt.num_classes,
+        reg_max=int(s_head.reg_max),
+        feat_weight=opt.kd_rfdetr_feat_weight,
+        cls_weight=opt.kd_rfdetr_cls_weight,
+        box_weight=opt.kd_rfdetr_box_weight,
+        conf_thr=opt.kd_rfdetr_conf_thr,
+        box_conf_thr=opt.kd_rfdetr_box_conf_thr,
+        fg_boost=opt.kd_rfdetr_fg_boost,
+        feat_level_weights=lvl_ws,
+    ).to(dev)
+    rf_adp_ddp = (
+        wrap_ddp(rf_kdl.adapters, local_rank)
+        if (rf_kdl.adapters is not None and dist.is_initialized())
+        else rf_kdl.adapters
+    )
+    if is_master():
+        print(
+            f"===> [RF-DETR KD] Loaded frozen RFDETRMedium (nc={opt.num_classes}) from '{opt.kd_rfdetr}' | "
+            f"s_chs={s_chs} | feat={opt.kd_rfdetr_feat_weight} (lvls={lvl_ws}, fg_boost={opt.kd_rfdetr_fg_boost}), "
+            f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}), "
+            f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr})"
+        )
+    return rf_teacher, rf_kdl, rf_adp_ddp
+
+
 def make_scheduler(lr=None, extra_param_groups=None):
     train_lr = lr if lr is not None else opt.lr
     optimizer = smart_optimizer(
@@ -1021,12 +1124,15 @@ if __name__ == "__main__":
             print(f"===> Khởi đầu huấn luyện từ epoch 1 với lr: {opt.lr}")
 
     kd_teacher, kd_loss, kd_adapters_ddp = build_kd(local_rank, get_model_module(model))
-    extra_pgs = None
+    rfdetr_teacher, rfdetr_kd_loss, rfdetr_adapters_ddp = build_rfdetr_kd(
+        local_rank, get_model_module(model)
+    )
+    extra_pgs = []
+    init_base_lr = resume_lr if resume_lr is not None else opt.lr
     if kd_loss is not None and kd_loss.adapters is not None:
         adp_params = list(kd_loss.adapters.parameters())
         if adp_params:
-            init_base_lr = resume_lr if resume_lr is not None else opt.lr
-            extra_pgs = [
+            extra_pgs.append(
                 {
                     "params": adp_params,
                     "lr": init_base_lr * opt.new_lr_mult,
@@ -1034,8 +1140,20 @@ if __name__ == "__main__":
                     "weight_decay": opt.weight_decay,
                     "tier": "kd_adapter",
                 }
-            ]
-    optimizer, scheduler = make_scheduler(lr=resume_lr, extra_param_groups=extra_pgs)
+            )
+    if rfdetr_kd_loss is not None and rfdetr_kd_loss.adapters is not None:
+        rf_adp_params = list(rfdetr_kd_loss.adapters.parameters())
+        if rf_adp_params:
+            extra_pgs.append(
+                {
+                    "params": rf_adp_params,
+                    "lr": init_base_lr * opt.new_lr_mult,
+                    "lr_mult": opt.new_lr_mult,
+                    "weight_decay": opt.weight_decay,
+                    "tier": "rfdetr_adapter",
+                }
+            )
+    optimizer, scheduler = make_scheduler(lr=resume_lr, extra_param_groups=(extra_pgs or None))
 
     if (
         checkpoint_data is not None
@@ -1169,6 +1287,18 @@ if __name__ == "__main__":
                     f"cls={opt.kd_cls_weight} (fg_boost={opt.kd_cls_fg_boost}) | "
                     f"dfl={opt.kd_dfl_weight} (T={opt.kd_dfl_temp}, iou_gate={opt.kd_dfl_iou_gate}, conf_thr={opt.kd_dfl_conf_thr}) | "
                     f"box={opt.kd_box_weight} | bg_ignore={opt.kd_bg_ignore_thr}\n"
+                )
+            if opt.kd_rfdetr:
+                f.write(
+                    f"rfdetr_kd: teacher={os.path.basename(opt.kd_rfdetr)} | "
+                    f"feat={opt.kd_rfdetr_feat_weight} (lvls={opt.kd_rfdetr_feat_levels}, fg_boost={opt.kd_rfdetr_fg_boost}) | "
+                    f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}) | "
+                    f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr})\n"
+                )
+            if opt.pseudo_labels_json:
+                f.write(
+                    f"pseudo_labels: json={os.path.basename(opt.pseudo_labels_json)} | "
+                    f"conf_thr={opt.pseudo_conf_thr} | iou_thr={opt.pseudo_iou_thr}\n"
                 )
             f.write(
                 f"ema: enabled={opt.ema} (decay={opt.ema_decay}, tau={opt.ema_tau}) | "
