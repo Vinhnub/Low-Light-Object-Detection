@@ -27,7 +27,7 @@ from data.data import *
 from data.options import option
 from data.scheduler import *
 from data.util import DARKFACE_CLASSES, EXDARK_CLASSES, xywhn2xyxy
-from eval import eval
+from eval import eval, package_best_artifacts
 from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
@@ -340,21 +340,35 @@ def checkpoint(epoch, lr=None, tag=None):
     os.makedirs("./weights", exist_ok=True)
     os.makedirs(opt.save_folder, exist_ok=True)
 
-    filename = f"epoch_{epoch}.pth" if tag is None else f"{tag}.pth"
+    filename = "last.pth" if tag is None else f"{tag}.pth"
     model_out_path = os.path.join(opt.save_folder, filename)
     current_lr = lr if lr is not None else optimizer.param_groups[0]["lr"]
     eval_model = ema.ema if (ema is not None) else model
-    checkpoint_dict = {
-        "epoch": epoch,
-        "model_name": opt.model,
-        "num_classes": len(class_names),
-        "shadow_cfg": getattr(de_parallel(model), "shadow_cfg", None),
-        "state_dict": eval_model.state_dict(),
-        "model_state_dict": model.state_dict(),
-        "ema_updates": ema.updates if (ema is not None) else 0,
-        "lr": current_lr,
-        "optimizer": optimizer.state_dict(),
-    }
+    shadow_cfg = getattr(de_parallel(model), "shadow_cfg", None)
+    cfg_rel = opt.cfg if opt.cfg else ""
+    if tag is not None:
+        checkpoint_dict = {
+            "epoch": epoch,
+            "model_name": opt.model,
+            "cfg": cfg_rel,
+            "num_classes": len(class_names),
+            "shadow_cfg": shadow_cfg,
+            "state_dict": eval_model.state_dict(),
+            "lr": current_lr,
+        }
+    else:
+        checkpoint_dict = {
+            "epoch": epoch,
+            "model_name": opt.model,
+            "cfg": cfg_rel,
+            "num_classes": len(class_names),
+            "shadow_cfg": shadow_cfg,
+            "state_dict": eval_model.state_dict(),
+            "model_state_dict": model.state_dict(),
+            "ema_updates": ema.updates if (ema is not None) else 0,
+            "lr": current_lr,
+            "optimizer": optimizer.state_dict(),
+        }
     torch.save(checkpoint_dict, model_out_path)
     print(
         "Checkpoint saved to {} (epoch: {}, lr: {:.8f})".format(
@@ -485,8 +499,11 @@ def build_model(num_classes: int):
     elif opt.start_epoch > 0:
         ckpt_path = os.path.join(opt.save_folder, f"epoch_{opt.start_epoch}.pth")
         if not os.path.exists(ckpt_path):
+            last_path = os.path.join(opt.save_folder, "last.pth")
             alt_path = f"./weights/train/epoch_{opt.start_epoch}.pth"
-            if os.path.exists(alt_path):
+            if os.path.exists(last_path):
+                ckpt_path = last_path
+            elif os.path.exists(alt_path):
                 ckpt_path = alt_path
             else:
                 raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
@@ -867,11 +884,9 @@ if __name__ == "__main__":
             note_list = []
             if cur_p > best_precision:
                 best_precision = cur_p
-                checkpoint(epoch, lr=current_lr, tag="best_Precision")
                 note_list.append("Best Precision")
             if cur_r > best_recall:
                 best_recall = cur_r
-                checkpoint(epoch, lr=current_lr, tag="best_Recall")
                 note_list.append("Best Recall")
             if cur_map50 > best_map50:
                 best_map50 = cur_map50
@@ -950,3 +965,4 @@ if __name__ == "__main__":
                 f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                 f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
             )
+    package_best_artifacts(opt.save_folder, [metrics_md_path])
