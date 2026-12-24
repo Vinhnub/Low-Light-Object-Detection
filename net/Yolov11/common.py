@@ -1364,9 +1364,16 @@ class HaarWaveletP2Bridge(nn.Module):
     (diagonal high-freq shot noise, dark+glare gated with learnable init bias=-1.0).
     """
 
-    def __init__(self, c_p2: int, c_n3: int, mid_ratio: float = 0.25):
+    def __init__(
+        self,
+        c_p2: int,
+        c_n3: int,
+        mid_ratio: float = 0.25,
+        use_retinex_haar: bool = False,
+    ):
         super().__init__()
         self.is_new_module = True
+        self.use_retinex_haar = bool(use_retinex_haar)
         mid = max(16, int(round(c_p2 * mid_ratio)))
         gn_mid = _gn_groups(mid, preferred=8)
         gn_n3 = _gn_groups(c_n3, preferred=8)
@@ -1379,9 +1386,14 @@ class HaarWaveletP2Bridge(nn.Module):
         self.hh_gate = nn.Conv2d(2, mid, kernel_size=1, bias=True)
         nn.init.zeros_(self.hh_gate.weight)
         nn.init.constant_(self.hh_gate.bias, -1.0)
+        if self.use_retinex_haar:
+            self.dark_edge_gain = nn.Parameter(torch.zeros(1, mid, 1, 1))
+        else:
+            self.dark_edge_gain = None
 
+        fuse_in_ch = mid * 4 + (3 if self.use_retinex_haar else 0)
         self.fuse = nn.Sequential(
-            nn.Conv2d(mid * 4, c_n3, kernel_size=1, bias=False),
+            nn.Conv2d(fuse_in_ch, c_n3, kernel_size=1, bias=False),
             nn.GroupNorm(gn_n3, c_n3),
             nn.SiLU(inplace=True),
             nn.Conv2d(c_n3, c_n3, kernel_size=3, stride=1, padding=1, groups=c_n3, bias=False),
@@ -1421,8 +1433,29 @@ class HaarWaveletP2Bridge(nn.Module):
             lh = lh * glare_keep
             hl = hl * glare_keep
             hh = hh * hh_keep * glare_keep
+            if self.dark_edge_gain is not None:
+                edge_boost = 1.0 + 0.8 * torch.tanh(self.dark_edge_gain) * d_p3
+                lh = lh * edge_boost
+                hl = hl * edge_boost
 
-        cat = torch.cat([ll, lh, hl, hh], dim=1)
+        if self.use_retinex_haar:
+            if prior is not None:
+                r4 = prior[:, 2:3].to(dtype=p2.dtype)
+                if r4.shape[-2:] != p2.shape[-2:]:
+                    r4 = F.interpolate(r4, size=p2.shape[-2:], mode="bilinear", align_corners=False)
+                ra = r4[..., 0::2, 0::2]
+                rb = r4[..., 0::2, 1::2]
+                rc = r4[..., 1::2, 0::2]
+                rd_ = r4[..., 1::2, 1::2]
+                ll_r = 0.5 * (ra + rb + rc + rd_)
+                lh_r = 0.5 * (ra - rb + rc - rd_)
+                hl_r = 0.5 * (ra + rb - rc - rd_)
+                cat = torch.cat([ll, lh, hl, hh, ll_r, lh_r, hl_r], dim=1)
+            else:
+                z3 = ll.new_zeros((ll.shape[0], 3, ll.shape[2], ll.shape[3])) + 0.0 * self.dark_edge_gain.sum()
+                cat = torch.cat([ll, lh, hl, hh, z3], dim=1)
+        else:
+            cat = torch.cat([ll, lh, hl, hh], dim=1)
         if cat.shape[-2:] != (th, tw):
             cat = F.interpolate(cat, size=(th, tw), mode="bilinear", align_corners=False)
         return feat_n3 + self.proj(self.fuse(cat))

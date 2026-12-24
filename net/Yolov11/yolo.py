@@ -986,6 +986,7 @@ class DetectionModel(BaseModel):
                     c_p2=c_p2,
                     c_n3=c_n3,
                     mid_ratio=float(self.llod_cfg.get("p2_mid_ratio", 0.25)),
+                    use_retinex_haar=bool(self.llod_cfg.get("haar_retinex", False)),
                 )
             if self.llod_cfg.get("neck_context", False):
                 ctx_v2 = bool(self.llod_cfg.get("neck_ctx_v2", False))
@@ -1003,22 +1004,40 @@ class DetectionModel(BaseModel):
                     }
                 )
             if self.llod_cfg.get("neck_global_attn", False):
-                self.llod_neck_global_attn = nn.ModuleDict(
-                    {
-                        "19": DarkSceneGlobalAttn(
-                            c_n4,
-                            dim=int(self.llod_cfg.get("attn_n4_dim", 128)),
+                nga_dict: Dict[str, nn.Module] = {}
+                if bool(self.llod_cfg.get("fpn_p4_attn", False)):
+                    dim_fpn4 = int(self.llod_cfg.get("attn_fpn4_dim", 96))
+                    if dim_fpn4 > 0:
+                        fpn4_mod = self.model[13]
+                        c_fpn4 = (
+                            int(fpn4_mod.cv2.conv.out_channels)
+                            if hasattr(fpn4_mod, "cv2") and hasattr(fpn4_mod.cv2, "conv")
+                            else c_n4
+                        )
+                        nga_dict["13"] = DarkSceneGlobalAttn(
+                            c_fpn4,
+                            dim=dim_fpn4,
                             num_heads=4,
                             sr_ratio=2,
-                        ),
-                        "22": DarkSceneGlobalAttn(
-                            c_n5,
-                            dim=int(self.llod_cfg.get("attn_n5_dim", 192)),
-                            num_heads=4,
-                            sr_ratio=1,
-                        ),
-                    }
-                )
+                        )
+                dim_n4 = int(self.llod_cfg.get("attn_n4_dim", 128))
+                if dim_n4 > 0:
+                    nga_dict["19"] = DarkSceneGlobalAttn(
+                        c_n4,
+                        dim=dim_n4,
+                        num_heads=4,
+                        sr_ratio=2,
+                    )
+                dim_n5 = int(self.llod_cfg.get("attn_n5_dim", 192))
+                if dim_n5 > 0:
+                    nga_dict["22"] = DarkSceneGlobalAttn(
+                        c_n5,
+                        dim=dim_n5,
+                        num_heads=4,
+                        sr_ratio=1,
+                    )
+                if nga_dict:
+                    self.llod_neck_global_attn = nn.ModuleDict(nga_dict)
             if self.llod_cfg.get("contrast_gate", False):
                 self.llod_contrast_gates = nn.ModuleDict(
                     {
@@ -1034,14 +1053,18 @@ class DetectionModel(BaseModel):
                     if hasattr(b8_mod, "cv2") and hasattr(b8_mod.cv2, "conv")
                     else c_n5
                 )
-                self.llod_retinex_gates = nn.ModuleDict(
-                    {
-                        "8": RetinexIllumGate(c_b8),
-                        "16": RetinexIllumGate(c_n3),
-                        "19": RetinexIllumGate(c_n4),
-                        "22": RetinexIllumGate(c_n5),
-                    }
-                )
+                ch_map = {"8": c_b8, "16": c_n3, "19": c_n4, "22": c_n5}
+                raw_rl = self.llod_cfg.get("retinex_layers", "")
+                if not raw_rl:
+                    sel_layers = ["8", "16", "19", "22"]
+                elif isinstance(raw_rl, str):
+                    sel_layers = [s.strip() for s in raw_rl.split(",") if s.strip() in ch_map]
+                else:
+                    sel_layers = [str(s).strip() for s in raw_rl if str(s).strip() in ch_map]
+                if sel_layers:
+                    self.llod_retinex_gates = nn.ModuleDict(
+                        {k: RetinexIllumGate(ch_map[k]) for k in sel_layers}
+                    )
                 for sub in self.model[10].modules():
                     if isinstance(sub, Attention):
                         sub.glare_key_bias = GlareKeyBias(sub.num_heads)

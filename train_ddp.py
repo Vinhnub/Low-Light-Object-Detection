@@ -790,6 +790,8 @@ def build_model(local_rank: int, num_classes: int):
         or opt.llod_neck_global_attn
         or opt.llod_n3_context
         or opt.llod_illum_dfl
+        or opt.llod_haar_retinex
+        or opt.llod_fpn_p4_attn
     ):
         llod_cfg = {
             "stem": bool(opt.llod_stem),
@@ -806,10 +808,14 @@ def build_model(local_rank: int, num_classes: int):
             "iou_head": bool(opt.llod_iou_head),
             "iou_calib_gain": float(opt.llod_iou_calib_gain),
             "retinex_gate": bool(opt.llod_retinex_gate),
+            "retinex_layers": str(opt.llod_retinex_layers),
             "haar_p2": bool(opt.llod_haar_p2),
+            "haar_retinex": bool(opt.llod_haar_retinex),
             "neck_global_attn": bool(opt.llod_neck_global_attn),
+            "fpn_p4_attn": bool(opt.llod_fpn_p4_attn),
             "n3_context": bool(opt.llod_n3_context),
             "illum_dfl": bool(opt.llod_illum_dfl),
+            "attn_fpn4_dim": int(opt.llod_attn_fpn4_dim),
             "attn_n4_dim": int(opt.llod_attn_n4_dim),
             "attn_n5_dim": int(opt.llod_attn_n5_dim),
         }
@@ -1281,8 +1287,9 @@ if __name__ == "__main__":
             f.write(
                 f"llod: stem={opt.llod_stem} (hdr_norm={opt.llod_hdr_norm}) | "
                 f"p2_bridge={opt.llod_p2_bridge} (sem_gate={opt.llod_p2_semantic_gate}, mid={opt.llod_p2_mid_ratio}) | "
-                f"haar_p2={opt.llod_haar_p2} | retinex_gate={opt.llod_retinex_gate} | "
-                f"neck_global_attn={opt.llod_neck_global_attn} (n4={opt.llod_attn_n4_dim}, n5={opt.llod_attn_n5_dim}) | "
+                f"haar_p2={opt.llod_haar_p2} (retinex={opt.llod_haar_retinex}) | "
+                f"retinex_gate={opt.llod_retinex_gate} (layers={opt.llod_retinex_layers or 'all'}) | "
+                f"neck_global_attn={opt.llod_neck_global_attn} (fpn4={opt.llod_fpn_p4_attn}:{opt.llod_attn_fpn4_dim}, n4={opt.llod_attn_n4_dim}, n5={opt.llod_attn_n5_dim}) | "
                 f"n3_context={opt.llod_n3_context} | contrast_gate={opt.llod_contrast_gate} | glare_knee={opt.llod_glare_knee} | "
                 f"glare_suppress={opt.llod_glare_suppress} | neck_context={opt.llod_neck_context} (v2={opt.llod_neck_ctx_v2}) | "
                 f"dfl_conf={opt.llod_dfl_conf} (illum={opt.llod_illum_dfl}) | iou_head={opt.llod_iou_head} (gain={opt.llod_iou_calib_gain})\n"

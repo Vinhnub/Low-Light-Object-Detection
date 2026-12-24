@@ -177,10 +177,13 @@ def _collect_llod_diagnostics(model: torch.nn.Module) -> Dict:
 
     hp2 = getattr(model, "llod_haar_p2", None)
     if hp2 is not None:
-        diag["haar_p2"] = {
+        hp2_info = {
             "proj_w_l2": round(float(hp2.proj.weight.detach().float().norm().item()), 5),
             "hh_gate_b_mean": round(float(hp2.hh_gate.bias.detach().float().mean().item()), 5),
         }
+        if getattr(hp2, "dark_edge_gain", None) is not None:
+            hp2_info["dark_edge_gain_l2"] = round(float(hp2.dark_edge_gain.detach().float().norm().item()), 5)
+        diag["haar_p2"] = hp2_info
 
     nga = getattr(model, "llod_neck_global_attn", None)
     if nga is not None:
