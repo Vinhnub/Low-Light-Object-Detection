@@ -1120,29 +1120,41 @@ class GlareSuppressGate(nn.Module):
 class DFLConfidenceCalibrator(nn.Module):
     """
     BN-free exact zero-init box-sharpness to classification-logit residual calibrator.
-    Extracts 6 DFL distribution statistics (per-side top-1 prob, mean top-2 mass, normalized sharpness)
+    Extracts 6 DFL distribution statistics (per-side top-1 prob, mean top-2 mass, normalized sharpness),
+    optionally plus 2 illumination priors (`dark_level`, `g_peak`) when `illum_aware=True`,
     and outputs a bounded residual logit shift in `[-2, 2]`.
     """
 
-    def __init__(self, reg_max: int, nc: int, hidden: int = 16):
+    def __init__(self, reg_max: int, nc: int, hidden: int = 16, illum_aware: bool = False):
         super().__init__()
         self.is_new_module = True
         self.reg_max = int(reg_max)
+        self.illum_aware = bool(illum_aware)
         self.log_rm = math.log(max(self.reg_max, 2))
-        self.fc1 = nn.Conv1d(6, hidden, kernel_size=1, bias=True)
+        in_ch = 8 if self.illum_aware else 6
+        self.fc1 = nn.Conv1d(in_ch, hidden, kernel_size=1, bias=True)
         self.act = nn.SiLU(inplace=True)
         self.fc2 = nn.Conv1d(hidden, nc, kernel_size=1, bias=True)
         nn.init.zeros_(self.fc2.weight)
         nn.init.zeros_(self.fc2.bias)
 
-    def forward(self, boxes: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, boxes: torch.Tensor, illum_feat: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         with torch.amp.autocast("cuda", enabled=False):
             bs, _, na = boxes.shape
             p = boxes.detach().float().view(bs, 4, self.reg_max, na).softmax(dim=2)
             top1 = p.max(dim=2).values
             top2_mean = p.topk(min(2, self.reg_max), dim=2).values.sum(dim=2).mean(dim=1, keepdim=True)
             sharp = 1.0 + (p * (p + 1e-7).log()).sum(dim=2).mean(dim=1, keepdim=True) / self.log_rm
-            feat = torch.cat([top1, top2_mean, sharp], dim=1) - 0.5
+            if self.illum_aware:
+                if illum_feat is None:
+                    il = torch.zeros((bs, 2, na), dtype=top1.dtype, device=top1.device)
+                else:
+                    il = illum_feat.detach().float() - 0.5
+                feat = torch.cat([top1 - 0.5, top2_mean - 0.5, sharp - 0.5, il], dim=1)
+            else:
+                feat = torch.cat([top1, top2_mean, sharp], dim=1) - 0.5
         return 2.0 * torch.tanh(self.fc2(self.act(self.fc1(feat.to(dtype=boxes.dtype)))))
 
 
@@ -1246,3 +1258,264 @@ class IoUPredHead(nn.Module):
 
     def forward(self, box_feat: torch.Tensor) -> torch.Tensor:
         return self.out(self.act(self.norm(self.conv1(box_feat))))
+
+
+# ==================================================================================================
+# LLOD-V5 Modules: DarkRetinex-Haar-GSCA (BN-free, Exact Zero-Init Identity)
+# ==================================================================================================
+
+
+def compute_retinex_glare_prior(x: torch.Tensor) -> torch.Tensor:
+    """
+    Compute a stateless FP32 stride-4 physics prior `[B, 4, H/4, W/4]` from RGB `[0, 1]`.
+    Channels:
+      - 0 `g_peak`: absolute bright saturation in dark scenes (in [0, 1])
+      - 1 `g_contrast`: local bright outlier contrast in dark scenes (in [0, 1])
+      - 2 `r_dark`: illumination-invariant Retinex log-reflectance edge/structure in dark regions
+      - 3 `dark_level`: smooth shadow activation mask (active strictly when l_loc < 0.40)
+    """
+    with torch.amp.autocast("cuda", enabled=False):
+        xf = x.detach().float()
+        r, g, b = xf[:, 0:1], xf[:, 1:2], xf[:, 2:3]
+        y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0)
+        y_scene = y.mean(dim=(2, 3), keepdim=True)
+        dark_scene = torch.sigmoid((0.45 - y_scene) * 8.0)
+
+        y4_max = F.max_pool2d(y, kernel_size=4, stride=4, ceil_mode=True)
+        y4_avg = F.avg_pool2d(y, kernel_size=4, stride=4, ceil_mode=True)
+        y4_bg = F.avg_pool2d(y4_avg, kernel_size=9, stride=1, padding=4)
+
+        g_peak = dark_scene * ((y4_max - 0.72) / 0.28).clamp(0.0, 1.0)
+        g_contrast = (
+            dark_scene
+            * ((y4_max - y4_bg - 0.22) / 0.65).clamp(0.0, 1.0)
+            * ((y4_max - 0.55) / 0.25).clamp(0.0, 1.0)
+        )
+
+        l_loc = 0.5 * F.avg_pool2d(y4_avg, kernel_size=5, stride=1, padding=2) + 0.5 * y4_bg
+        dark_level = (1.0 - 2.5 * l_loc).clamp(0.0, 1.0)
+        r_dark = dark_level * torch.tanh(2.0 * (torch.log(y4_avg + 0.02) - torch.log(l_loc + 0.02)))
+        return torch.cat([g_peak, g_contrast, r_dark, dark_level], dim=1)
+
+
+class RetinexIllumGate(nn.Module):
+    """
+    BN-free exact zero-init dual-branch illumination gate combining:
+      1. Multiplicative glare halo suppression (strictly identity when `g_support == 0`)
+      2. Retinex log-reflectance shadow feature recovery (strictly zero when `dark_level == 0`)
+    """
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.is_new_module = True
+        mid = max(16, channels // 16)
+
+        # Glare suppression branch
+        self.glare_sp = nn.Conv2d(3, 1, kernel_size=3, stride=1, padding=1, bias=True)
+        self.glare_ch = nn.Sequential(
+            nn.Conv2d(channels, mid, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.glare_gamma = nn.Parameter(torch.zeros(channels))
+
+        # Dark Retinex reflectance recovery branch
+        self.retinex_enc = nn.Sequential(
+            nn.Conv2d(2, 16, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.GroupNorm(4, 16),
+            nn.SiLU(inplace=True),
+        )
+        self.retinex_sp = nn.Conv2d(16, 1, kernel_size=1, bias=True)
+        self.retinex_ch = nn.Sequential(
+            nn.Conv2d(channels, mid, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.dark_scale_gamma = nn.Parameter(torch.zeros(channels))
+        self.retinex_bias = nn.Conv2d(16, channels, kernel_size=1, bias=True)
+        nn.init.zeros_(self.retinex_bias.weight)
+        nn.init.zeros_(self.retinex_bias.bias)
+
+    def forward(self, x: torch.Tensor, prior: torch.Tensor) -> torch.Tensor:
+        g = F.adaptive_max_pool2d(prior[:, 0:2], x.shape[-2:]).to(dtype=x.dtype)
+        rd = F.adaptive_avg_pool2d(prior[:, 2:4], x.shape[-2:]).to(dtype=x.dtype)
+
+        g_support = F.max_pool2d((g[:, 0:1] + g[:, 1:2]).clamp(0.0, 1.0), kernel_size=3, stride=1, padding=1)
+        feat_e = x.detach().abs().mean(dim=1, keepdim=True)
+        feat_e = (feat_e / (feat_e.mean(dim=(2, 3), keepdim=True) + 1e-5)).clamp(0.0, 5.0) * 0.2
+        sp_g = torch.sigmoid(self.glare_sp(torch.cat([g, feat_e * g_support], dim=1))) * g_support
+        x_gap = x.mean(dim=(2, 3), keepdim=True)
+        glare_atten = 0.9 * torch.tanh(self.glare_gamma.view(1, -1, 1, 1)) * sp_g * self.glare_ch(x_gap)
+
+        dark_w = rd[:, 1:2]
+        r_feat = self.retinex_enc(rd)
+        sp_d = torch.tanh(self.retinex_sp(r_feat)) * dark_w
+        dark_gain = 0.5 * torch.tanh(self.dark_scale_gamma.view(1, -1, 1, 1)) * sp_d * self.retinex_ch(x_gap)
+        dark_bias = self.retinex_bias(r_feat) * dark_w
+        return x * (1.0 - glare_atten + dark_gain) + dark_bias
+
+
+class HaarWaveletP2Bridge(nn.Module):
+    """
+    BN-free exact zero-init 2D orthogonal Haar wavelet bridge from Backbone P2 (1/4) to Neck N3 (1/8).
+    Separates LL (low-freq structure), LH/HL (directional edges, glare-suppressed), and HH
+    (diagonal high-freq shot noise, dark+glare gated with learnable init bias=-1.0).
+    """
+
+    def __init__(self, c_p2: int, c_n3: int, mid_ratio: float = 0.25):
+        super().__init__()
+        self.is_new_module = True
+        mid = max(16, int(round(c_p2 * mid_ratio)))
+        gn_mid = _gn_groups(mid, preferred=8)
+        gn_n3 = _gn_groups(c_n3, preferred=8)
+
+        self.pre_reduce = nn.Sequential(
+            nn.Conv2d(c_p2, mid, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_mid, mid),
+            nn.SiLU(inplace=True),
+        )
+        self.hh_gate = nn.Conv2d(2, mid, kernel_size=1, bias=True)
+        nn.init.zeros_(self.hh_gate.weight)
+        nn.init.constant_(self.hh_gate.bias, -1.0)
+
+        self.fuse = nn.Sequential(
+            nn.Conv2d(mid * 4, c_n3, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_n3, c_n3),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(c_n3, c_n3, kernel_size=3, stride=1, padding=1, groups=c_n3, bias=False),
+            nn.GroupNorm(gn_n3, c_n3),
+            nn.SiLU(inplace=True),
+        )
+        self.proj = nn.Conv2d(c_n3, c_n3, kernel_size=1, bias=True)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(
+        self,
+        feat_n3: torch.Tensor,
+        feat_p2: torch.Tensor,
+        prior: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        th, tw = feat_n3.shape[-2:]
+        p2 = self.pre_reduce(feat_p2)
+        h2, w2 = p2.shape[-2:]
+        if h2 % 2 != 0 or w2 % 2 != 0:
+            p2 = F.pad(p2, (0, w2 % 2, 0, h2 % 2), mode="replicate")
+
+        a = p2[..., 0::2, 0::2]
+        b = p2[..., 0::2, 1::2]
+        c = p2[..., 1::2, 0::2]
+        d = p2[..., 1::2, 1::2]
+        ll = 0.5 * (a + b + c + d)
+        lh = 0.5 * (a - b + c - d)
+        hl = 0.5 * (a + b - c - d)
+        hh = 0.5 * (a - b - c + d)
+
+        if prior is not None:
+            g_p3 = F.adaptive_max_pool2d(prior[:, 0:1], ll.shape[-2:]).to(dtype=ll.dtype)
+            d_p3 = F.adaptive_avg_pool2d(prior[:, 3:4], ll.shape[-2:]).to(dtype=ll.dtype)
+            glare_keep = (1.0 - g_p3).clamp(0.0, 1.0)
+            hh_keep = torch.sigmoid(self.hh_gate(torch.cat([d_p3, g_p3], dim=1)))
+            lh = lh * glare_keep
+            hl = hl * glare_keep
+            hh = hh * hh_keep * glare_keep
+
+        cat = torch.cat([ll, lh, hl, hh], dim=1)
+        if cat.shape[-2:] != (th, tw):
+            cat = F.interpolate(cat, size=(th, tw), mode="bilinear", align_corners=False)
+        return feat_n3 + self.proj(self.fuse(cat))
+
+
+class DarkSceneGlobalAttn(nn.Module):
+    """
+    BN-free exact zero-init spatial-reduction global self-attention with physics-aware
+    glare-key repulsion and dark-key attraction biases, fused with local DW 7x7 context + SE.
+    """
+
+    def __init__(self, channels: int, dim: int = 128, num_heads: int = 4, sr_ratio: int = 2):
+        super().__init__()
+        self.is_new_module = True
+        assert dim % num_heads == 0, f"dim ({dim}) must be divisible by num_heads ({num_heads})"
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.dim // self.num_heads
+        self.scale = self.head_dim ** -0.5
+        self.sr_ratio = int(sr_ratio)
+        gn_d = _gn_groups(self.dim, preferred=8)
+
+        self.q_proj = nn.Sequential(
+            nn.Conv2d(channels, self.dim, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_d, self.dim),
+        )
+        if self.sr_ratio > 1:
+            self.sr = nn.Sequential(
+                nn.Conv2d(
+                    channels,
+                    channels,
+                    kernel_size=self.sr_ratio,
+                    stride=self.sr_ratio,
+                    groups=channels,
+                    bias=False,
+                ),
+                nn.Conv2d(channels, self.dim, kernel_size=1, bias=False),
+                nn.GroupNorm(gn_d, self.dim),
+            )
+        else:
+            self.sr = nn.Sequential(
+                nn.Conv2d(channels, self.dim, kernel_size=1, bias=False),
+                nn.GroupNorm(gn_d, self.dim),
+            )
+
+        self.k_proj = nn.Conv2d(self.dim, self.dim, kernel_size=1, bias=False)
+        self.v_proj = nn.Conv2d(self.dim, self.dim, kernel_size=1, bias=False)
+        self.glare_key_bias = nn.Parameter(torch.zeros(self.num_heads))
+        self.dark_key_bias = nn.Parameter(torch.zeros(self.num_heads))
+
+        self.local_dw = nn.Conv2d(
+            self.dim, self.dim, kernel_size=7, stride=1, padding=3, groups=self.dim, bias=False
+        )
+        self.out_norm = nn.GroupNorm(gn_d, self.dim)
+        self.act = nn.SiLU(inplace=True)
+        se_mid = max(16, self.dim // 4)
+        self.se = nn.Sequential(
+            nn.Conv2d(self.dim, se_mid, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(se_mid, self.dim, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.proj = nn.Conv2d(self.dim, channels, kernel_size=1, bias=True)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, x: torch.Tensor, prior: Optional[torch.Tensor] = None) -> torch.Tensor:
+        b, _, h_in, w_in = x.shape
+        q_map = self.q_proj(x)
+        x_kv = x
+        if self.sr_ratio > 1 and (h_in % self.sr_ratio != 0 or w_in % self.sr_ratio != 0):
+            pad_h = (self.sr_ratio - h_in % self.sr_ratio) % self.sr_ratio
+            pad_w = (self.sr_ratio - w_in % self.sr_ratio) % self.sr_ratio
+            x_kv = F.pad(x_kv, (0, pad_w, 0, pad_h), mode="replicate")
+        kv_map = self.sr(x_kv)
+        hk, wk = kv_map.shape[-2:]
+
+        with torch.amp.autocast("cuda", enabled=False):
+            q = q_map.float().view(b, self.num_heads, self.head_dim, h_in * w_in)
+            k = self.k_proj(kv_map.float()).view(b, self.num_heads, self.head_dim, hk * wk)
+            v = self.v_proj(kv_map.float()).view(b, self.num_heads, self.head_dim, hk * wk)
+            logits = (q.transpose(-2, -1) @ k) * self.scale
+            if prior is not None:
+                g_kv = F.adaptive_max_pool2d(prior[:, 0:1].float(), (hk, wk)).flatten(2).unsqueeze(1)
+                d_kv = F.adaptive_avg_pool2d(prior[:, 3:4].float(), (hk, wk)).flatten(2).unsqueeze(1)
+                logits = (
+                    logits
+                    - (3.0 * torch.tanh(self.glare_key_bias).view(1, -1, 1, 1)) * g_kv
+                    + (2.0 * torch.tanh(self.dark_key_bias).view(1, -1, 1, 1)) * d_kv
+                )
+            attn = logits.softmax(dim=-1)
+            out_attn = (v @ attn.transpose(-2, -1)).view(b, self.dim, h_in, w_in).to(x.dtype)
+
+        h = self.act(self.out_norm(out_attn + self.local_dw(q_map)))
+        h = h * self.se(h.mean(dim=(2, 3), keepdim=True))
+        return x + self.proj(h)

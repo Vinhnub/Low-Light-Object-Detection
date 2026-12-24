@@ -785,6 +785,11 @@ def build_model(local_rank: int, num_classes: int):
         or opt.llod_neck_context
         or opt.llod_neck_ctx_v2
         or opt.llod_iou_head
+        or opt.llod_retinex_gate
+        or opt.llod_haar_p2
+        or opt.llod_neck_global_attn
+        or opt.llod_n3_context
+        or opt.llod_illum_dfl
     ):
         llod_cfg = {
             "stem": bool(opt.llod_stem),
@@ -800,6 +805,13 @@ def build_model(local_rank: int, num_classes: int):
             "dfl_conf": bool(opt.llod_dfl_conf),
             "iou_head": bool(opt.llod_iou_head),
             "iou_calib_gain": float(opt.llod_iou_calib_gain),
+            "retinex_gate": bool(opt.llod_retinex_gate),
+            "haar_p2": bool(opt.llod_haar_p2),
+            "neck_global_attn": bool(opt.llod_neck_global_attn),
+            "n3_context": bool(opt.llod_n3_context),
+            "illum_dfl": bool(opt.llod_illum_dfl),
+            "attn_n4_dim": int(opt.llod_attn_n4_dim),
+            "attn_n5_dim": int(opt.llod_attn_n5_dim),
         }
     if is_master():
         print(
@@ -998,6 +1010,7 @@ def build_rfdetr_kd(local_rank: int, raw_student: torch.nn.Module):
         box_conf_thr=opt.kd_rfdetr_box_conf_thr,
         fg_boost=opt.kd_rfdetr_fg_boost,
         feat_level_weights=lvl_ws,
+        bg_cls_weight=opt.kd_rfdetr_bg_weight,
     ).to(dev)
     rf_adp_ddp = (
         wrap_ddp(rf_kdl.adapters, local_rank)
@@ -1008,7 +1021,7 @@ def build_rfdetr_kd(local_rank: int, raw_student: torch.nn.Module):
         print(
             f"===> [RF-DETR KD] Loaded frozen RFDETRMedium (nc={opt.num_classes}) from '{opt.kd_rfdetr}' | "
             f"s_chs={s_chs} | feat={opt.kd_rfdetr_feat_weight} (lvls={lvl_ws}, fg_boost={opt.kd_rfdetr_fg_boost}), "
-            f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}), "
+            f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}, bg_w={opt.kd_rfdetr_bg_weight}), "
             f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr})"
         )
     return rf_teacher, rf_kdl, rf_adp_ddp
@@ -1268,9 +1281,11 @@ if __name__ == "__main__":
             f.write(
                 f"llod: stem={opt.llod_stem} (hdr_norm={opt.llod_hdr_norm}) | "
                 f"p2_bridge={opt.llod_p2_bridge} (sem_gate={opt.llod_p2_semantic_gate}, mid={opt.llod_p2_mid_ratio}) | "
-                f"contrast_gate={opt.llod_contrast_gate} | glare_knee={opt.llod_glare_knee} | "
+                f"haar_p2={opt.llod_haar_p2} | retinex_gate={opt.llod_retinex_gate} | "
+                f"neck_global_attn={opt.llod_neck_global_attn} (n4={opt.llod_attn_n4_dim}, n5={opt.llod_attn_n5_dim}) | "
+                f"n3_context={opt.llod_n3_context} | contrast_gate={opt.llod_contrast_gate} | glare_knee={opt.llod_glare_knee} | "
                 f"glare_suppress={opt.llod_glare_suppress} | neck_context={opt.llod_neck_context} (v2={opt.llod_neck_ctx_v2}) | "
-                f"dfl_conf={opt.llod_dfl_conf} | iou_head={opt.llod_iou_head} (gain={opt.llod_iou_calib_gain})\n"
+                f"dfl_conf={opt.llod_dfl_conf} (illum={opt.llod_illum_dfl}) | iou_head={opt.llod_iou_head} (gain={opt.llod_iou_calib_gain})\n"
             )
             f.write(
                 f"llod_loss: cls_loss_type={opt.cls_loss_type} "
@@ -1292,7 +1307,7 @@ if __name__ == "__main__":
                 f.write(
                     f"rfdetr_kd: teacher={os.path.basename(opt.kd_rfdetr)} | "
                     f"feat={opt.kd_rfdetr_feat_weight} (lvls={opt.kd_rfdetr_feat_levels}, fg_boost={opt.kd_rfdetr_fg_boost}) | "
-                    f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}) | "
+                    f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}, bg_w={opt.kd_rfdetr_bg_weight}) | "
                     f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr})\n"
                 )
             if opt.pseudo_labels_json:

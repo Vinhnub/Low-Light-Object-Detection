@@ -163,6 +163,35 @@ def _collect_llod_diagnostics(model: torch.nn.Module) -> Dict:
             }
             for h in iheads
         ]
+
+    rgates = getattr(model, "llod_retinex_gates", None)
+    if rgates is not None:
+        diag["retinex_gates"] = {
+            k: {
+                "glare_gamma_l2": round(float(g.glare_gamma.detach().float().norm().item()), 5),
+                "dark_scale_gamma_l2": round(float(g.dark_scale_gamma.detach().float().norm().item()), 5),
+                "retinex_bias_w_l2": round(float(g.retinex_bias.weight.detach().float().norm().item()), 5),
+            }
+            for k, g in rgates.items()
+        }
+
+    hp2 = getattr(model, "llod_haar_p2", None)
+    if hp2 is not None:
+        diag["haar_p2"] = {
+            "proj_w_l2": round(float(hp2.proj.weight.detach().float().norm().item()), 5),
+            "hh_gate_b_mean": round(float(hp2.hh_gate.bias.detach().float().mean().item()), 5),
+        }
+
+    nga = getattr(model, "llod_neck_global_attn", None)
+    if nga is not None:
+        diag["neck_global_attn"] = {
+            k: {
+                "proj_w_l2": round(float(blk.proj.weight.detach().float().norm().item()), 5),
+                "glare_key_bias": [round(float(v), 5) for v in (3.0 * np.tanh(blk.glare_key_bias.detach().float().cpu().numpy())).tolist()],
+                "dark_key_bias": [round(float(v), 5) for v in (2.0 * np.tanh(blk.dark_key_bias.detach().float().cpu().numpy())).tolist()],
+            }
+            for k, blk in nga.items()
+        }
     return diag
 
 

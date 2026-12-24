@@ -47,6 +47,7 @@ from .common import (
     Conv2,
     ConvTranspose,
     DarkContrastGate,
+    DarkSceneGlobalAttn,
     DFLConfidenceCalibrator,
     DWConv,
     DWConvTranspose2d,
@@ -56,6 +57,7 @@ from .common import (
     GlareKeyBias,
     GlareSoftKneeInput,
     GlareSuppressGate,
+    HaarWaveletP2Bridge,
     HDRDualRangeYCbCrStem,
     IoUPredHead,
     LightConv,
@@ -63,8 +65,10 @@ from .common import (
     NeckContextBlock,
     Proto,
     PSABlock,
+    RetinexIllumGate,
     SCDown,
     compute_glare_prior,
+    compute_retinex_glare_prior,
 )
 from .utils import (
     dist2bbox,
@@ -261,8 +265,21 @@ class Detect(nn.Module):
             dim=-1,
         )
         cal = getattr(self, "dfl_conf_calibrator", None)
+        pending_prior = getattr(self, "_pending_illum_prior", None)
+        self._pending_illum_prior = None
         if cal is not None and self.reg_max > 1:
-            scores = scores + cal(boxes)
+            illum_feat = None
+            if getattr(cal, "illum_aware", False) and pending_prior is not None:
+                # Channels: [dark_level (3), g_peak (0)]
+                dg = torch.cat([pending_prior[:, 3:4], pending_prior[:, 0:1]], dim=1)
+                illum_feat = torch.cat(
+                    [
+                        F.adaptive_avg_pool2d(dg, x[i].shape[-2:]).flatten(2)
+                        for i in range(self.nl)
+                    ],
+                    dim=-1,
+                )
+            scores = scores + (cal(boxes, illum_feat=illum_feat) if getattr(cal, "illum_aware", False) else cal(boxes))
         out = {"boxes": boxes, "scores": scores, "feats": x}
         if iou_logits is not None:
             out["iou"] = iou_logits
@@ -752,9 +769,26 @@ class BaseModel(nn.Module):
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
         x_raw = x
+        retinex_gates = getattr(self, "llod_retinex_gates", None)
+        haar_p2 = getattr(self, "llod_haar_p2", None)
+        neck_global_attn = getattr(self, "llod_neck_global_attn", None)
+        illum_dfl = bool(getattr(self, "llod_illum_dfl", False))
         glare_gates = getattr(self, "llod_glare_gates", None)
         glare_c2psa = bool(getattr(self, "llod_glare_c2psa", False))
-        glare_prior = compute_glare_prior(x_raw) if (glare_gates is not None or glare_c2psa) else None
+
+        need_retinex = (
+            retinex_gates is not None
+            or haar_p2 is not None
+            or neck_global_attn is not None
+            or illum_dfl
+        )
+        retinex_prior = compute_retinex_glare_prior(x_raw) if need_retinex else None
+        if retinex_prior is not None:
+            glare_prior = retinex_prior[:, 0:2]
+        elif glare_gates is not None or glare_c2psa:
+            glare_prior = compute_glare_prior(x_raw)
+        else:
+            glare_prior = None
 
         if getattr(self, "llod_glare_knee", None) is not None:
             x = self.llod_glare_knee(x)
@@ -764,6 +798,7 @@ class BaseModel(nn.Module):
         p2_bridge = getattr(self, "llod_p2_bridge", None)
         neck_context = getattr(self, "llod_neck_context", None)
         contrast_gates = getattr(self, "llod_contrast_gates", None)
+        n_layers = len(self.model)
         for m in self.model:
             if m.f != -1:
                 x = (
@@ -771,11 +806,15 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
+            if illum_dfl and retinex_prior is not None and m.i == n_layers - 1 and isinstance(m, Detect):
+                m._pending_illum_prior = retinex_prior
             if m.i == 10 and glare_prior is not None and glare_c2psa:
                 g_p5 = F.adaptive_max_pool2d(glare_prior[:, 0:1], x.shape[-2:])
                 x = m(x, glare_map=g_p5)
             else:
                 x = m(x)
+            if m.i == 16 and haar_p2 is not None and len(y) > 2 and y[2] is not None:
+                x = haar_p2(x, y[2], prior=retinex_prior)
             if m.i == 16 and p2_bridge is not None and len(y) > 2 and y[2] is not None:
                 x = p2_bridge(
                     x,
@@ -784,6 +823,10 @@ class BaseModel(nn.Module):
                 )
             if neck_context is not None and str(m.i) in neck_context:
                 x = neck_context[str(m.i)](x)
+            if neck_global_attn is not None and str(m.i) in neck_global_attn:
+                x = neck_global_attn[str(m.i)](x, prior=retinex_prior)
+            if retinex_gates is not None and str(m.i) in retinex_gates:
+                x = retinex_gates[str(m.i)](x, retinex_prior)
             if glare_gates is not None and str(m.i) in glare_gates:
                 x = glare_gates[str(m.i)](x, glare_prior)
             if contrast_gates is not None and str(m.i) in contrast_gates:
@@ -893,6 +936,10 @@ class DetectionModel(BaseModel):
         self.llod_glare_c2psa: bool = False
         self.llod_glare_knee: Optional[nn.Module] = None
         self.llod_neck_context: Optional[nn.ModuleDict] = None
+        self.llod_retinex_gates: Optional[nn.ModuleDict] = None
+        self.llod_haar_p2: Optional[nn.Module] = None
+        self.llod_neck_global_attn: Optional[nn.ModuleDict] = None
+        self.llod_illum_dfl: bool = False
 
         # Build strides
         m = self.model[-1]
@@ -927,6 +974,19 @@ class DetectionModel(BaseModel):
                     mid_ratio=float(self.llod_cfg.get("p2_mid_ratio", 0.25)),
                     semantic_gate=bool(self.llod_cfg.get("p2_semantic_gate", False)),
                 )
+            if self.llod_cfg.get("haar_p2", False):
+                self.save = sorted(set(self.save) | {2})
+                p2_mod = self.model[2]
+                c_p2 = (
+                    int(p2_mod.cv2.conv.out_channels)
+                    if hasattr(p2_mod, "cv2") and hasattr(p2_mod.cv2, "conv")
+                    else c_n3
+                )
+                self.llod_haar_p2 = HaarWaveletP2Bridge(
+                    c_p2=c_p2,
+                    c_n3=c_n3,
+                    mid_ratio=float(self.llod_cfg.get("p2_mid_ratio", 0.25)),
+                )
             if self.llod_cfg.get("neck_context", False):
                 ctx_v2 = bool(self.llod_cfg.get("neck_ctx_v2", False))
                 self.llod_neck_context = nn.ModuleDict(
@@ -934,6 +994,29 @@ class DetectionModel(BaseModel):
                         "16": NeckContextBlock(c_n3, dilated5=ctx_v2, use_se=ctx_v2),
                         "19": NeckContextBlock(c_n4, dilated5=ctx_v2, use_se=ctx_v2),
                         "22": NeckContextBlock(c_n5, dilated5=ctx_v2, use_se=ctx_v2),
+                    }
+                )
+            elif self.llod_cfg.get("n3_context", False):
+                self.llod_neck_context = nn.ModuleDict(
+                    {
+                        "16": NeckContextBlock(c_n3, dilated5=True, use_se=True),
+                    }
+                )
+            if self.llod_cfg.get("neck_global_attn", False):
+                self.llod_neck_global_attn = nn.ModuleDict(
+                    {
+                        "19": DarkSceneGlobalAttn(
+                            c_n4,
+                            dim=int(self.llod_cfg.get("attn_n4_dim", 128)),
+                            num_heads=4,
+                            sr_ratio=2,
+                        ),
+                        "22": DarkSceneGlobalAttn(
+                            c_n5,
+                            dim=int(self.llod_cfg.get("attn_n5_dim", 192)),
+                            num_heads=4,
+                            sr_ratio=1,
+                        ),
                     }
                 )
             if self.llod_cfg.get("contrast_gate", False):
@@ -944,6 +1027,25 @@ class DetectionModel(BaseModel):
                         "22": DarkContrastGate(c_n5),
                     }
                 )
+            if self.llod_cfg.get("retinex_gate", False):
+                b8_mod = self.model[8]
+                c_b8 = (
+                    int(b8_mod.cv2.conv.out_channels)
+                    if hasattr(b8_mod, "cv2") and hasattr(b8_mod.cv2, "conv")
+                    else c_n5
+                )
+                self.llod_retinex_gates = nn.ModuleDict(
+                    {
+                        "8": RetinexIllumGate(c_b8),
+                        "16": RetinexIllumGate(c_n3),
+                        "19": RetinexIllumGate(c_n4),
+                        "22": RetinexIllumGate(c_n5),
+                    }
+                )
+                for sub in self.model[10].modules():
+                    if isinstance(sub, Attention):
+                        sub.glare_key_bias = GlareKeyBias(sub.num_heads)
+                self.llod_glare_c2psa = True
             if self.llod_cfg.get("glare_suppress", False):
                 b8_mod = self.model[8]
                 c_b8 = (
@@ -964,7 +1066,14 @@ class DetectionModel(BaseModel):
                         sub.glare_key_bias = GlareKeyBias(sub.num_heads)
                 self.llod_glare_c2psa = True
             if self.llod_cfg.get("dfl_conf", False) and m.reg_max > 1:
-                m.dfl_conf_calibrator = DFLConfidenceCalibrator(reg_max=m.reg_max, nc=m.nc)
+                use_illum_dfl = bool(self.llod_cfg.get("illum_dfl", False))
+                m.dfl_conf_calibrator = DFLConfidenceCalibrator(
+                    reg_max=m.reg_max,
+                    nc=m.nc,
+                    hidden=(24 if use_illum_dfl else 16),
+                    illum_aware=use_illum_dfl,
+                )
+                self.llod_illum_dfl = use_illum_dfl
             if self.llod_cfg.get("iou_head", False):
                 c2_box = int(m.cv2[0][-1].in_channels)
                 m.iou_heads = nn.ModuleList(IoUPredHead(c2_box, hidden=32) for _ in range(m.nl))
