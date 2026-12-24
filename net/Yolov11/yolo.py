@@ -1047,9 +1047,15 @@ class DetectionModel(BaseModel):
                     }
                 )
             if self.llod_cfg.get("retinex_gate", False):
+                b2_mod = self.model[2]
                 b4_mod = self.model[4]
                 b6_mod = self.model[6]
                 b8_mod = self.model[8]
+                c_b2 = (
+                    int(b2_mod.cv2.conv.out_channels)
+                    if hasattr(b2_mod, "cv2") and hasattr(b2_mod.cv2, "conv")
+                    else c_n3
+                )
                 c_b4 = (
                     int(b4_mod.cv2.conv.out_channels)
                     if hasattr(b4_mod, "cv2") and hasattr(b4_mod.cv2, "conv")
@@ -1065,7 +1071,15 @@ class DetectionModel(BaseModel):
                     if hasattr(b8_mod, "cv2") and hasattr(b8_mod.cv2, "conv")
                     else c_n5
                 )
-                ch_map = {"4": c_b4, "6": c_b6, "8": c_b8, "16": c_n3, "19": c_n4, "22": c_n5}
+                ch_map = {
+                    "2": c_b2,
+                    "4": c_b4,
+                    "6": c_b6,
+                    "8": c_b8,
+                    "16": c_n3,
+                    "19": c_n4,
+                    "22": c_n5,
+                }
                 raw_rl = self.llod_cfg.get("retinex_layers", "")
                 if not raw_rl:
                     sel_layers = ["8", "16", "19", "22"]

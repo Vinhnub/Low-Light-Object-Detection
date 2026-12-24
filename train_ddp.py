@@ -303,6 +303,91 @@ def sync_backbone_freeze_state(trainable: bool, local_rank: int) -> None:
         model = wrap_ddp(raw_net, local_rank)
 
 
+def compute_rfdetr_kd_step(
+    preds,
+    imgs,
+    targets,
+    shapes,
+    assign_info,
+    teacher,
+    kd_loss_fn,
+    adapters_ddp,
+    clean_only: bool = False,
+):
+    """Run online RF-DETR KD on full batch or strictly on non-mosaic clean images (DDP-safe)."""
+    if not clean_only:
+        with torch.no_grad():
+            rf_out = teacher(imgs)
+        return kd_loss_fn(
+            preds,
+            rf_out,
+            assign_info=assign_info,
+            targets=targets,
+            img_hw=imgs.shape[-2:],
+            adapters_module=adapters_ddp,
+        )
+
+    bs = imgs.shape[0]
+    clean_list = [i for i, s in enumerate(shapes) if s is not None] if shapes is not None else list(range(bs))
+    if len(clean_list) == bs:
+        with torch.no_grad():
+            rf_out = teacher(imgs)
+        return kd_loss_fn(
+            preds,
+            rf_out,
+            assign_info=assign_info,
+            targets=targets,
+            img_hw=imgs.shape[-2:],
+            adapters_module=adapters_ddp,
+        )
+    if len(clean_list) == 0:
+        dummy = 0.0 * (preds["scores"].sum() + preds["boxes"].sum())
+        if adapters_ddp is not None:
+            for ta in adapters_ddp(preds["feats"]):
+                dummy = dummy + 0.0 * ta.sum()
+        return dummy, torch.zeros(3, device=imgs.device)
+
+    clean_idx = torch.tensor(clean_list, dtype=torch.long, device=imgs.device)
+    with torch.no_grad():
+        rf_out = teacher(imgs[clean_idx])
+    preds_c = {
+        "feats": [f[clean_idx] for f in preds["feats"]],
+        "scores": preds["scores"][clean_idx],
+        "boxes": preds["boxes"][clean_idx],
+    }
+    fg_m, t_sc, _t_sum, t_bb, anc_p, str_t = assign_info[:6]
+    t_sc_c = t_sc[clean_idx]
+    assign_c = (
+        fg_m[clean_idx],
+        t_sc_c,
+        t_sc_c.sum().clamp(min=1.0),
+        t_bb[clean_idx],
+        anc_p,
+        str_t,
+    )
+    if targets.numel() > 0:
+        remap = torch.full((bs,), -1, dtype=torch.long, device=targets.device)
+        remap[clean_idx] = torch.arange(clean_idx.numel(), device=targets.device)
+        nb = remap[targets[:, 0].long()]
+        keep = nb >= 0
+        tgt_c = targets[keep].clone()
+        if tgt_c.numel() > 0:
+            tgt_c[:, 0] = nb[keep].to(tgt_c.dtype)
+    else:
+        tgt_c = targets
+
+    rf_l, rf_items = kd_loss_fn(
+        preds_c,
+        rf_out,
+        assign_info=assign_c,
+        targets=tgt_c,
+        img_hw=imgs.shape[-2:],
+        adapters_module=adapters_ddp,
+    )
+    rf_l = rf_l * (float(bs) / float(clean_idx.numel()))
+    return rf_l, rf_items
+
+
 def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     model.train()
     keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
@@ -449,15 +534,16 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                         )
                         loss = loss + kd_l
                     if use_rfdetr:
-                        with torch.no_grad():
-                            rf_out = rfdetr_teacher(imgs)
-                        rf_l, rf_items = rfdetr_kd_loss(
+                        rf_l, rf_items = compute_rfdetr_kd_step(
                             preds,
-                            rf_out,
-                            assign_info=getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
-                            targets=targets,
-                            img_hw=imgs.shape[-2:],
-                            adapters_module=rfdetr_adapters_ddp,
+                            imgs,
+                            targets,
+                            shapes,
+                            getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
+                            rfdetr_teacher,
+                            rfdetr_kd_loss,
+                            rfdetr_adapters_ddp,
+                            clean_only=opt.kd_rfdetr_clean_only,
                         )
                         loss = loss + rf_l
                     loss = loss * loss_scale
@@ -483,15 +569,16 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
                     )
                     loss = loss + kd_l
                 if use_rfdetr:
-                    with torch.no_grad():
-                        rf_out = rfdetr_teacher(imgs)
-                    rf_l, rf_items = rfdetr_kd_loss(
+                    rf_l, rf_items = compute_rfdetr_kd_step(
                         preds,
-                        rf_out,
-                        assign_info=getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
-                        targets=targets,
-                        img_hw=imgs.shape[-2:],
-                        adapters_module=rfdetr_adapters_ddp,
+                        imgs,
+                        targets,
+                        shapes,
+                        getattr(getattr(criterion, "loss_fn", None), "last_assign", None),
+                        rfdetr_teacher,
+                        rfdetr_kd_loss,
+                        rfdetr_adapters_ddp,
+                        clean_only=opt.kd_rfdetr_clean_only,
                     )
                     loss = loss + rf_l
                 loss = loss * loss_scale
@@ -1028,7 +1115,8 @@ def build_rfdetr_kd(local_rank: int, raw_student: torch.nn.Module):
             f"===> [RF-DETR KD] Loaded frozen RFDETRMedium (nc={opt.num_classes}) from '{opt.kd_rfdetr}' | "
             f"s_chs={s_chs} | feat={opt.kd_rfdetr_feat_weight} (lvls={lvl_ws}, fg_boost={opt.kd_rfdetr_fg_boost}), "
             f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}, bg_w={opt.kd_rfdetr_bg_weight}), "
-            f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr})"
+            f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr}), "
+            f"clean_only={opt.kd_rfdetr_clean_only}"
         )
     return rf_teacher, rf_kdl, rf_adp_ddp
 
@@ -1315,7 +1403,8 @@ if __name__ == "__main__":
                     f"rfdetr_kd: teacher={os.path.basename(opt.kd_rfdetr)} | "
                     f"feat={opt.kd_rfdetr_feat_weight} (lvls={opt.kd_rfdetr_feat_levels}, fg_boost={opt.kd_rfdetr_fg_boost}) | "
                     f"cls={opt.kd_rfdetr_cls_weight} (conf_thr={opt.kd_rfdetr_conf_thr}, bg_w={opt.kd_rfdetr_bg_weight}) | "
-                    f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr})\n"
+                    f"box={opt.kd_rfdetr_box_weight} (box_conf_thr={opt.kd_rfdetr_box_conf_thr}) | "
+                    f"clean_only={opt.kd_rfdetr_clean_only}\n"
                 )
             if opt.pseudo_labels_json:
                 f.write(

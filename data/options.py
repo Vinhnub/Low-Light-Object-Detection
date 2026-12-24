@@ -622,6 +622,7 @@ def option():
     parser.add_argument("--kd_rfdetr_fg_boost", type=float, default=2.0, help="Foreground spatial weight boost for DINOv2 cosine KD")
     parser.add_argument("--kd_rfdetr_feat_levels", type=str, default="1.2,1.5,1.0", help="Comma-separated level weights for P3,P4,P5 DINOv2 feature KD")
     parser.add_argument("--kd_rfdetr_bg_weight", type=float, default=0.5, help="Background anchor weight for RF-DETR soft-cls KD")
+    parser.add_argument("--kd_rfdetr_clean_only", type=_str2bool, default=False, help="Apply online RF-DETR/DINOv2 KD strictly on non-mosaic clean single images in each batch")
     parser.add_argument("--pseudo_labels_json", type=str, default="", help="Optional train-only teacher pseudo-label JSON (augment=True only)")
     parser.add_argument("--pseudo_conf_thr", type=float, default=0.60, help="Min confidence for unannotated train-only pseudo-labels")
     parser.add_argument("--pseudo_iou_thr", type=float, default=0.25, help="Max IoU with GT below which a pseudo-label is appended")
