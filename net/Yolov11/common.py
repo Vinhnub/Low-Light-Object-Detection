@@ -1076,12 +1076,12 @@ def compute_glare_prior(x: torch.Tensor) -> torch.Tensor:
 
 
 class GlareKeyBias(nn.Module):
-    """Per-head learnable negative attention logit bias on glare keys inside C2PSA (zero-init)."""
+    """Per-head learnable attention logit bias on glare keys inside C2PSA (small non-zero init: 0.05)."""
 
     def __init__(self, num_heads: int):
         super().__init__()
         self.is_new_module = True
-        self.key_scale = nn.Parameter(torch.zeros(num_heads))
+        self.key_scale = nn.Parameter(torch.full((num_heads,), 0.05))
 
     def forward(self, g_key: torch.Tensor) -> torch.Tensor:
         return (3.0 * torch.tanh(self.key_scale.view(1, -1, 1, 1))) * g_key
@@ -1119,7 +1119,7 @@ class GlareSuppressGate(nn.Module):
 
 class DFLConfidenceCalibrator(nn.Module):
     """
-    BN-free exact zero-init box-sharpness to classification-logit residual calibrator.
+    BN-free small non-zero-init (0.05 scaled normal) box-sharpness to classification-logit residual calibrator.
     Extracts 6 DFL distribution statistics (per-side top-1 prob, mean top-2 mass, normalized sharpness),
     optionally plus 2 illumination priors (`dark_level`, `g_peak`) when `illum_aware=True`,
     and outputs a bounded residual logit shift in `[-2, 2]`.
@@ -1135,7 +1135,7 @@ class DFLConfidenceCalibrator(nn.Module):
         self.fc1 = nn.Conv1d(in_ch, hidden, kernel_size=1, bias=True)
         self.act = nn.SiLU(inplace=True)
         self.fc2 = nn.Conv1d(hidden, nc, kernel_size=1, bias=True)
-        nn.init.zeros_(self.fc2.weight)
+        nn.init.normal_(self.fc2.weight, mean=0.0, std=0.05 / math.sqrt(hidden))
         nn.init.zeros_(self.fc2.bias)
 
     def forward(
@@ -1196,7 +1196,7 @@ class GlareSoftKneeInput(nn.Module):
 
 class NeckContextBlock(nn.Module):
     """
-    BN-free exact zero-init multi-scale depthwise context block for Neck N3/N4/N5 feature maps.
+    BN-free small non-zero-init (0.08 scaled normal) multi-scale depthwise context block for Neck N3/N4/N5 feature maps.
     Defaults to `DW 7x7 + dilated DW 3x3 d=2` (Exp 5); when `dilated5=True` and `use_se=True`,
     uses `DW 7x7 + dilated DW 5x5 d=2` (effective RF 9x9) with channel SE gating.
     """
@@ -1229,7 +1229,7 @@ class NeckContextBlock(nn.Module):
         else:
             self.se = None
         self.proj = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
-        nn.init.zeros_(self.proj.weight)
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.08 / math.sqrt(channels))
         nn.init.zeros_(self.proj.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1300,7 +1300,7 @@ def compute_retinex_glare_prior(x: torch.Tensor) -> torch.Tensor:
 
 class RetinexIllumGate(nn.Module):
     """
-    BN-free exact zero-init dual-branch illumination gate combining:
+    BN-free small non-zero-init (0.08) dual-branch illumination gate combining:
       1. Multiplicative glare halo suppression (strictly identity when `g_support == 0`)
       2. Retinex log-reflectance shadow feature recovery (strictly zero when `dark_level == 0`)
     """
@@ -1318,7 +1318,7 @@ class RetinexIllumGate(nn.Module):
             nn.Conv2d(mid, channels, kernel_size=1, bias=True),
             nn.Sigmoid(),
         )
-        self.glare_gamma = nn.Parameter(torch.zeros(channels))
+        self.glare_gamma = nn.Parameter(torch.full((channels,), 0.08))
 
         # Dark Retinex reflectance recovery branch
         self.retinex_enc = nn.Sequential(
@@ -1333,9 +1333,9 @@ class RetinexIllumGate(nn.Module):
             nn.Conv2d(mid, channels, kernel_size=1, bias=True),
             nn.Sigmoid(),
         )
-        self.dark_scale_gamma = nn.Parameter(torch.zeros(channels))
+        self.dark_scale_gamma = nn.Parameter(torch.full((channels,), 0.08))
         self.retinex_bias = nn.Conv2d(16, channels, kernel_size=1, bias=True)
-        nn.init.zeros_(self.retinex_bias.weight)
+        nn.init.normal_(self.retinex_bias.weight, mean=0.0, std=0.08 / math.sqrt(16))
         nn.init.zeros_(self.retinex_bias.bias)
 
     def forward(self, x: torch.Tensor, prior: torch.Tensor) -> torch.Tensor:
@@ -1359,7 +1359,7 @@ class RetinexIllumGate(nn.Module):
 
 class HaarWaveletP2Bridge(nn.Module):
     """
-    BN-free exact zero-init 2D orthogonal Haar wavelet bridge from Backbone P2 (1/4) to Neck N3 (1/8).
+    BN-free small non-zero-init (0.05-0.08) 2D orthogonal Haar wavelet bridge from Backbone P2 (1/4) to Neck N3 (1/8).
     Separates LL (low-freq structure), LH/HL (directional edges, glare-suppressed), and HH
     (diagonal high-freq shot noise, dark+glare gated with learnable init bias=-1.0).
     """
@@ -1384,10 +1384,10 @@ class HaarWaveletP2Bridge(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.hh_gate = nn.Conv2d(2, mid, kernel_size=1, bias=True)
-        nn.init.zeros_(self.hh_gate.weight)
+        nn.init.normal_(self.hh_gate.weight, mean=0.0, std=0.05 / math.sqrt(2))
         nn.init.constant_(self.hh_gate.bias, -1.0)
         if self.use_retinex_haar:
-            self.dark_edge_gain = nn.Parameter(torch.zeros(1, mid, 1, 1))
+            self.dark_edge_gain = nn.Parameter(torch.full((1, mid, 1, 1), 0.08))
         else:
             self.dark_edge_gain = None
 
@@ -1401,7 +1401,7 @@ class HaarWaveletP2Bridge(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.proj = nn.Conv2d(c_n3, c_n3, kernel_size=1, bias=True)
-        nn.init.zeros_(self.proj.weight)
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.08 / math.sqrt(c_n3))
         nn.init.zeros_(self.proj.bias)
 
     def forward(
@@ -1463,7 +1463,7 @@ class HaarWaveletP2Bridge(nn.Module):
 
 class DarkSceneGlobalAttn(nn.Module):
     """
-    BN-free exact zero-init spatial-reduction global self-attention with physics-aware
+    BN-free small non-zero-init (0.05-0.08) spatial-reduction global self-attention with physics-aware
     glare-key repulsion and dark-key attraction biases, fused with local DW 7x7 context + SE.
     """
 
@@ -1503,8 +1503,8 @@ class DarkSceneGlobalAttn(nn.Module):
 
         self.k_proj = nn.Conv2d(self.dim, self.dim, kernel_size=1, bias=False)
         self.v_proj = nn.Conv2d(self.dim, self.dim, kernel_size=1, bias=False)
-        self.glare_key_bias = nn.Parameter(torch.zeros(self.num_heads))
-        self.dark_key_bias = nn.Parameter(torch.zeros(self.num_heads))
+        self.glare_key_bias = nn.Parameter(torch.full((self.num_heads,), 0.05))
+        self.dark_key_bias = nn.Parameter(torch.full((self.num_heads,), 0.05))
 
         self.local_dw = nn.Conv2d(
             self.dim, self.dim, kernel_size=7, stride=1, padding=3, groups=self.dim, bias=False
@@ -1519,7 +1519,7 @@ class DarkSceneGlobalAttn(nn.Module):
             nn.Sigmoid(),
         )
         self.proj = nn.Conv2d(self.dim, channels, kernel_size=1, bias=True)
-        nn.init.zeros_(self.proj.weight)
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.08 / math.sqrt(self.dim))
         nn.init.zeros_(self.proj.bias)
 
     def forward(self, x: torch.Tensor, prior: Optional[torch.Tensor] = None) -> torch.Tensor:
