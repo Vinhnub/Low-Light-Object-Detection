@@ -70,110 +70,6 @@ def _compact_metrics(res: Dict) -> Dict:
 
 def _collect_llod_diagnostics(model: torch.nn.Module) -> Dict:
     diag = {"llod_cfg": getattr(model, "llod_cfg", None)}
-    stem = getattr(model, "llod_stem_adapter", None)
-    if stem is not None:
-        k_dark = float((F.softplus(stem.raw_k_dark.detach().float()) + 1.0).item())
-        k_glare = float((F.softplus(stem.raw_k_glare.detach().float()) + 0.05).item())
-        stem_info = {
-            "k_dark": round(k_dark, 5),
-            "k_glare": round(k_glare, 5),
-            "proj_w_l2": round(float(stem.proj.weight.detach().float().norm().item()), 5),
-            "proj_b_l2": round(float(stem.proj.bias.detach().float().norm().item()), 5),
-        }
-        if hasattr(stem, "hdr_alpha"):
-            alpha = float(stem.hdr_alpha.detach().float().item())
-            stem_info["hdr_alpha"] = round(alpha, 5)
-            stem_info["hdr_alpha_tanh"] = round(float(np.tanh(alpha)), 5)
-        diag["stem"] = stem_info
-
-    p2b = getattr(model, "llod_p2_bridge", None)
-    if p2b is not None:
-        diag["p2_bridge"] = {
-            "proj_w_l2": round(float(p2b.proj.weight.detach().float().norm().item()), 5),
-            "proj_b_l2": round(float(p2b.proj.bias.detach().float().norm().item()), 5),
-        }
-
-    gates = getattr(model, "llod_contrast_gates", None)
-    if gates is not None:
-        g_info = {}
-        for k, g in gates.items():
-            rg = g.res_gamma.detach().float()
-            g_info[k] = {
-                "gamma_l2": round(float(rg.norm().item()), 5),
-                "gamma_mean": round(float(rg.mean().item()), 5),
-                "gamma_abs_max": round(float(rg.abs().max().item()), 5),
-            }
-        diag["contrast_gates"] = g_info
-
-    glare_gates = getattr(model, "llod_glare_gates", None)
-    if glare_gates is not None:
-        gg_info = {}
-        for k, g in glare_gates.items():
-            rg = g.res_gamma.detach().float()
-            gg_info[k] = {
-                "gamma_l2": round(float(rg.norm().item()), 5),
-                "gamma_mean": round(float(rg.mean().item()), 5),
-                "gamma_abs_max": round(float(rg.abs().max().item()), 5),
-            }
-        diag["glare_gates"] = gg_info
-
-    if getattr(model, "llod_glare_c2psa", False) and hasattr(model, "model") and len(model.model) > 10:
-        bias_list = []
-        for sub in model.model[10].modules():
-            gb = getattr(sub, "glare_key_bias", None)
-            if gb is not None:
-                ks = gb.key_scale.detach().float()
-                bias_list.append(
-                    {
-                        "key_scale": [round(float(v), 5) for v in ks.tolist()],
-                        "bias_3tanh": [round(float(3.0 * np.tanh(v)), 5) for v in ks.tolist()],
-                    }
-                )
-        diag["c2psa_glare_bias"] = bias_list
-
-    head = model.model[-1] if hasattr(model, "model") and len(model.model) else None
-    cal = getattr(head, "dfl_conf_calibrator", None) if head is not None else None
-    if cal is not None:
-        diag["dfl_conf"] = {
-            "fc2_w_l2": round(float(cal.fc2.weight.detach().float().norm().item()), 5),
-            "fc2_b_l2": round(float(cal.fc2.bias.detach().float().norm().item()), 5),
-        }
-
-    knee = getattr(model, "llod_glare_knee", None)
-    if knee is not None:
-        ka = float(knee.knee_alpha.detach().float().item())
-        diag["glare_knee"] = {
-            "knee_alpha": round(ka, 5),
-            "alpha_tanh": round(float(np.tanh(ka)), 5),
-        }
-
-    nctx = getattr(model, "llod_neck_context", None)
-    if nctx is not None:
-        diag["neck_context"] = {
-            k: round(float(blk.proj.weight.detach().float().norm().item()), 5)
-            for k, blk in nctx.items()
-        }
-
-    iheads = getattr(head, "iou_heads", None) if head is not None else None
-    if iheads is not None:
-        diag["iou_heads"] = [
-            {
-                "out_w_l2": round(float(h.out.weight.detach().float().norm().item()), 5),
-                "out_b_mean": round(float(h.out.bias.detach().float().mean().item()), 5),
-            }
-            for h in iheads
-        ]
-
-    rgates = getattr(model, "llod_retinex_gates", None)
-    if rgates is not None:
-        diag["retinex_gates"] = {
-            k: {
-                "glare_gamma_l2": round(float(g.glare_gamma.detach().float().norm().item()), 5),
-                "dark_scale_gamma_l2": round(float(g.dark_scale_gamma.detach().float().norm().item()), 5),
-                "retinex_bias_w_l2": round(float(g.retinex_bias.weight.detach().float().norm().item()), 5),
-            }
-            for k, g in rgates.items()
-        }
 
     hp2 = getattr(model, "llod_haar_p2", None)
     if hp2 is not None:
@@ -185,6 +81,13 @@ def _collect_llod_diagnostics(model: torch.nn.Module) -> Dict:
             hp2_info["dark_edge_gain_l2"] = round(float(hp2.dark_edge_gain.detach().float().norm().item()), 5)
         diag["haar_p2"] = hp2_info
 
+    nctx = getattr(model, "llod_neck_context", None)
+    if nctx is not None:
+        diag["neck_context"] = {
+            k: round(float(blk.proj.weight.detach().float().norm().item()), 5)
+            for k, blk in nctx.items()
+        }
+
     nga = getattr(model, "llod_neck_global_attn", None)
     if nga is not None:
         diag["neck_global_attn"] = {
@@ -194,6 +97,14 @@ def _collect_llod_diagnostics(model: torch.nn.Module) -> Dict:
                 "dark_key_bias": [round(float(v), 5) for v in (2.0 * np.tanh(blk.dark_key_bias.detach().float().cpu().numpy())).tolist()],
             }
             for k, blk in nga.items()
+        }
+
+    head = model.model[-1] if hasattr(model, "model") and len(model.model) else None
+    cal = getattr(head, "dfl_conf_calibrator", None) if head is not None else None
+    if cal is not None:
+        diag["dfl_conf"] = {
+            "fc2_w_l2": round(float(cal.fc2.weight.detach().float().norm().item()), 5),
+            "fc2_b_l2": round(float(cal.fc2.bias.detach().float().norm().item()), 5),
         }
     return diag
 

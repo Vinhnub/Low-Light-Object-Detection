@@ -775,49 +775,23 @@ def build_model(local_rank: int, num_classes: int):
     global l2sp_anchors
     llod_cfg = None
     if (
-        opt.llod_stem
-        or opt.llod_p2_bridge
-        or opt.llod_contrast_gate
-        or opt.llod_glare_suppress
-        or opt.llod_p2_semantic_gate
-        or opt.llod_dfl_conf
-        or opt.llod_glare_knee
-        or opt.llod_neck_context
-        or opt.llod_neck_ctx_v2
-        or opt.llod_iou_head
-        or opt.llod_retinex_gate
-        or opt.llod_haar_p2
+        opt.llod_haar_p2
         or opt.llod_neck_global_attn
         or opt.llod_n3_context
-        or opt.llod_illum_dfl
-        or opt.llod_haar_retinex
-        or opt.llod_fpn_p4_attn
+        or opt.llod_dfl_conf
     ):
         llod_cfg = {
-            "stem": bool(opt.llod_stem),
-            "hdr_norm": bool(opt.llod_hdr_norm),
-            "p2_bridge": bool(opt.llod_p2_bridge),
-            "p2_semantic_gate": bool(opt.llod_p2_semantic_gate),
-            "p2_mid_ratio": float(opt.llod_p2_mid_ratio),
-            "contrast_gate": bool(opt.llod_contrast_gate),
-            "glare_suppress": bool(opt.llod_glare_suppress),
-            "glare_knee": bool(opt.llod_glare_knee),
-            "neck_context": bool(opt.llod_neck_context),
-            "neck_ctx_v2": bool(opt.llod_neck_ctx_v2),
-            "dfl_conf": bool(opt.llod_dfl_conf),
-            "iou_head": bool(opt.llod_iou_head),
-            "iou_calib_gain": float(opt.llod_iou_calib_gain),
-            "retinex_gate": bool(opt.llod_retinex_gate),
-            "retinex_layers": str(opt.llod_retinex_layers),
             "haar_p2": bool(opt.llod_haar_p2),
             "haar_retinex": bool(opt.llod_haar_retinex),
+            "p2_mid_ratio": float(opt.llod_p2_mid_ratio),
             "neck_global_attn": bool(opt.llod_neck_global_attn),
             "fpn_p4_attn": bool(opt.llod_fpn_p4_attn),
-            "n3_context": bool(opt.llod_n3_context),
-            "illum_dfl": bool(opt.llod_illum_dfl),
             "attn_fpn4_dim": int(opt.llod_attn_fpn4_dim),
             "attn_n4_dim": int(opt.llod_attn_n4_dim),
             "attn_n5_dim": int(opt.llod_attn_n5_dim),
+            "n3_context": bool(opt.llod_n3_context),
+            "dfl_conf": bool(opt.llod_dfl_conf),
+            "illum_dfl": bool(opt.llod_illum_dfl),
         }
     if is_master():
         print(
@@ -1285,21 +1259,17 @@ if __name__ == "__main__":
                 f"new_lr_mult: {opt.new_lr_mult} | weight_decay: {opt.weight_decay}\n"
             )
             f.write(
-                f"llod: stem={opt.llod_stem} (hdr_norm={opt.llod_hdr_norm}) | "
-                f"p2_bridge={opt.llod_p2_bridge} (sem_gate={opt.llod_p2_semantic_gate}, mid={opt.llod_p2_mid_ratio}) | "
-                f"haar_p2={opt.llod_haar_p2} (retinex={opt.llod_haar_retinex}) | "
-                f"retinex_gate={opt.llod_retinex_gate} (layers={opt.llod_retinex_layers or 'all'}) | "
+                f"llod (LLOD-V5.2-Pruned): haar_p2={opt.llod_haar_p2} (retinex={opt.llod_haar_retinex}, mid={opt.llod_p2_mid_ratio}) | "
                 f"neck_global_attn={opt.llod_neck_global_attn} (fpn4={opt.llod_fpn_p4_attn}:{opt.llod_attn_fpn4_dim}, n4={opt.llod_attn_n4_dim}, n5={opt.llod_attn_n5_dim}) | "
-                f"n3_context={opt.llod_n3_context} | contrast_gate={opt.llod_contrast_gate} | glare_knee={opt.llod_glare_knee} | "
-                f"glare_suppress={opt.llod_glare_suppress} | neck_context={opt.llod_neck_context} (v2={opt.llod_neck_ctx_v2}) | "
-                f"dfl_conf={opt.llod_dfl_conf} (illum={opt.llod_illum_dfl}) | iou_head={opt.llod_iou_head} (gain={opt.llod_iou_calib_gain})\n"
+                f"n3_context={opt.llod_n3_context} | "
+                f"dfl_conf={opt.llod_dfl_conf} (illum={opt.llod_illum_dfl})\n"
             )
             f.write(
                 f"llod_loss: cls_loss_type={opt.cls_loss_type} "
                 f"(vfl_alpha={opt.vfl_alpha}, gamma={opt.vfl_gamma}, pos_pow={opt.vfl_pos_power}, neg_floor={opt.vfl_neg_floor}) | "
                 f"pos_conf_boost={opt.pos_conf_boost} | hard_neg_weight={opt.hard_neg_weight} | "
                 f"cls_confusion_weight={opt.cls_confusion_weight} | loc_fp_iou_thresh={opt.loc_fp_iou_thresh} | "
-                f"glare_neg_weight={opt.glare_neg_weight} | iou_head_weight={opt.iou_head_weight} | "
+                f"glare_neg_weight={opt.glare_neg_weight} | "
                 f"nwd_weight={opt.nwd_weight} | small_box_boost={opt.small_box_boost}\n"
             )
             if opt.kd_teacher:

@@ -23,7 +23,7 @@ from loss.loss_utils import (
     bbox_iou,
     smooth_BCE,
 )
-from net.Yolov11.common import compute_glare_prior
+from net.Yolov11.common import compute_retinex_glare_prior
 from net.Yolov11.utils import bbox2dist, dist2bbox, make_anchors, xywh2xyxy
 
 
@@ -67,7 +67,6 @@ DEFAULT_V11_HYP: Dict[str, Any] = {
     "hard_neg_weight": 0.0,     # Extra background BCE penalty on high-prob false positives (0 disables)
     "cls_confusion_weight": 0.0,# Extra foreground BCE weight on wrong-class channels (0 disables)
     "loc_fp_iou_thresh": 0.0,   # Bypass neg_blur on bg anchors overlapping GT >= thresh (0 disables)
-    "iou_head_weight": 0.0,     # Supervised IoUPredHead BCE loss weight (0 disables)
     "kd_bg_ignore_thr": 0.0,    # Softly forgive hard-0 bg BCE where teacher p_t >= thr (0 disables)
 }
 
@@ -112,7 +111,6 @@ def _resolve_v11_hyp(hyp: Optional[Union[Dict[str, Any], Any]] = None) -> Dict[s
         "hard_neg_weight",
         "cls_confusion_weight",
         "loc_fp_iou_thresh",
-        "iou_head_weight",
         "kd_bg_ignore_thr",
     )
     if isinstance(hyp, dict):
@@ -849,7 +847,6 @@ class YOLOv11DetectionLoss(nn.Module):
         self.hard_neg_weight = float(self.hyp.get("hard_neg_weight", 0.0))
         self.cls_confusion_weight = float(self.hyp.get("cls_confusion_weight", 0.0))
         self.loc_fp_iou_thresh = float(self.hyp.get("loc_fp_iou_thresh", 0.0))
-        self.iou_head_weight = float(self.hyp.get("iou_head_weight", 0.0))
         self.kd_bg_ignore_thr = float(self.hyp.get("kd_bg_ignore_thr", 0.0))
         self.bce = BlurredAsymmetricBCELoss(
             neg_margin=self.hyp.get("neg_margin", 0.0),
@@ -994,7 +991,7 @@ class YOLOv11DetectionLoss(nn.Module):
         # Optional per-anchor glare peak mask `[B, A, 1]` for background FP penalty
         glare_anchor = None
         if images is not None and self.glare_neg_weight > 0.0:
-            g4_peak = compute_glare_prior(images)[:, 0:1]
+            g4_peak = compute_retinex_glare_prior(images)[:, 0:1]
             glare_anchor = (
                 torch.cat(
                     [F.adaptive_max_pool2d(g4_peak, f.shape[-2:]).flatten(2) for f in feats],
@@ -1115,30 +1112,6 @@ class YOLOv11DetectionLoss(nn.Module):
         loss[0] *= self.hyp["box"]
         loss[1] *= self.hyp["cls"]
         loss[2] *= self.hyp["dfl"]
-
-        # Optional supervised IoUPredHead BCE loss (positive true IoU + hard/glare background = 0)
-        if "iou" in preds and preds["iou"] is not None and self.iou_head_weight > 0.0:
-            pred_iou_logits = preds["iou"].permute(0, 2, 1).contiguous().float().squeeze(-1)
-            loss_ih = 0.0 * pred_iou_logits.sum()
-            if fg_mask.any():
-                true_iou = bbox_iou(
-                    pred_bboxes[fg_mask].detach(),
-                    (target_bboxes / stride_tensor)[fg_mask],
-                    xywh=False,
-                ).squeeze(-1).clamp(0.0, 1.0)
-                loss_ih = loss_ih + F.binary_cross_entropy_with_logits(
-                    pred_iou_logits[fg_mask], true_iou, reduction="mean"
-                )
-            hard_bg = (~fg_mask) & (pred_scores.detach().sigmoid().amax(dim=-1) > 0.15)
-            if glare_anchor is not None:
-                hard_bg = hard_bg | ((~fg_mask) & (glare_anchor.squeeze(-1) > 0.1))
-            if hard_bg.any():
-                loss_ih = loss_ih + 0.5 * F.binary_cross_entropy_with_logits(
-                    pred_iou_logits[hard_bg],
-                    torch.zeros_like(pred_iou_logits[hard_bg]),
-                    reduction="mean",
-                )
-            loss[1] = loss[1] + self.iou_head_weight * loss_ih
 
         # Return (box, dfl_or_l1, cls) ordering so train.py logs [box, aux, cls] uniformly
         return loss.sum() * batch_size, torch.stack((loss[0], loss[2], loss[1])).detach()
