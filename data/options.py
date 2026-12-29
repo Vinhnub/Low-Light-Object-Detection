@@ -195,7 +195,55 @@ def option():
         "--unfreeze_isp_lr_mult",
         type=float,
         default=0.0,
-        help="Optional LR multiplier override applied to AdaptiveISPInputAdapter once backbone unfreezes (e.g. 1.0 to gently stabilize ISP after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult; no-op if no input_isp tier exists)",
+        help="Optional LR multiplier override applied to pre-stem (input_isp tier) once backbone unfreezes (e.g. 1.0 to gently stabilize after Stage-1 BN alignment turns off; <=0 keeps stem_lr_mult)",
+    )
+    parser.add_argument(
+        "--use_tensor_stem",
+        type=_str2bool,
+        default=True,
+        help="TensorGuard Pillar 1: AnscombeToneNormalizer pre-stem (Anscombe shadow lift + Naka-Rushton retinal adaptation + CCM + coherence-gated micro-denoising, default: True)",
+    )
+    parser.add_argument(
+        "--tensor_bn_align_weight",
+        type=float,
+        default=0.12,
+        help="Stage-1 frozen-BN self-alignment weight on L0-L2 when --use_tensor_stem is True (active ONLY during freeze_epochs to eliminate unfreeze shock; 0 disables, default: 0.12)",
+    )
+    parser.add_argument(
+        "--tensor_tv_weight",
+        type=float,
+        default=0.05,
+        help="Smoothness TV regularization weight on low-res Anscombe/Naka-Rushton tone maps when --use_tensor_stem is True (0 disables, default: 0.05)",
+    )
+    parser.add_argument(
+        "--tensor_stem_lr_mult",
+        type=float,
+        default=4.0,
+        help="Initial LR multiplier for AnscombeToneNormalizer during Stage-1 freeze (rescaled by --unfreeze_isp_lr_mult at unfreeze, default: 4.0)",
+    )
+    parser.add_argument(
+        "--use_tensor_c2psa",
+        type=_str2bool,
+        default=True,
+        help="TensorGuard Pillar 2: StructureGuidedC2PSA at L10 C2PSA (signed coherence key bias + glare floor + orientation Q-K affinity + unified foreground gain, default: True)",
+    )
+    parser.add_argument(
+        "--use_tensor_p2",
+        type=_str2bool,
+        default=True,
+        help="TensorGuard Pillar 3: AnisotropicTensorP2Bridge L2 160x160 -> L16 N3 80x80 (Weickert 4-way steerable anisotropic PDE + Z_tensor + z-standardized Pearson Cross-Attention, default: True)",
+    )
+    parser.add_argument(
+        "--use_tensor_neck",
+        type=_str2bool,
+        default=True,
+        help="TensorGuard Pillar 4: AnisotropicTensorPANNeck 4-way steerable orientation fusion at N4/N5 (reusing Z_tensor, default: True)",
+    )
+    parser.add_argument(
+        "--tensor_alpha_init",
+        type=float,
+        default=0.1,
+        help="Initial residual scale alpha for TensorGuard-YOLO11 modules (default: 0.1)",
     )
 
     # 3. Dataset paths & Selection

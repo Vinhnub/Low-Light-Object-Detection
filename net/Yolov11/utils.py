@@ -101,17 +101,20 @@ def smart_optimizer(
 
     isp_param_ids = set()
     new_param_ids = set()
+    _isp_cls_names = {"AdaptiveISPInputAdapter", "AnscombeToneNormalizer"}
     for mod in raw_model.modules():
-        if type(mod).__name__ == "AdaptiveISPInputAdapter":
+        if type(mod).__name__ in _isp_cls_names:
             for p in mod.parameters():
                 isp_param_ids.add(id(p))
-        if getattr(mod, "is_new_module", False) or type(mod).__name__ == "AdaptiveISPInputAdapter":
+        if getattr(mod, "is_new_module", False) or type(mod).__name__ in _isp_cls_names:
             for p in mod.parameters():
                 new_param_ids.add(id(p))
-    if getattr(raw_model, "input_adapter", None) is not None:
-        for p in raw_model.input_adapter.parameters():
-            isp_param_ids.add(id(p))
-            new_param_ids.add(id(p))
+    for _attr in ("input_adapter", "tensor_stem"):
+        _stem_mod = getattr(raw_model, _attr, None)
+        if _stem_mod is not None:
+            for p in _stem_mod.parameters():
+                isp_param_ids.add(id(p))
+                new_param_ids.add(id(p))
 
     bn_types = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
     no_decay_ids = set()

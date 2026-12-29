@@ -49,6 +49,17 @@ from .common import (
     TransformerLayer,
     autopad,
 )
+from .tensor_guard import (
+    AnisotropicTensorP2Bridge,
+    AnisotropicTensorPANNeck,
+    AnscombeToneNormalizer,
+    LayerNorm2d,
+    ScaleTensorFusion,
+    SteerableAnisoConv,
+    StructureGuidedC2PSA,
+    StructureTensorCueExtractor,
+    TensorStemBNAligner,
+)
 from .utils import (
     PRETRAINED_URLS,
     ModelEMA,
@@ -142,6 +153,16 @@ __all__ = [
     "TransformerLayer",
     "TransformerBlock",
     "C3TR",
+    # TensorGuard modules
+    "LayerNorm2d",
+    "StructureTensorCueExtractor",
+    "SteerableAnisoConv",
+    "AnscombeToneNormalizer",
+    "StructureGuidedC2PSA",
+    "AnisotropicTensorP2Bridge",
+    "ScaleTensorFusion",
+    "AnisotropicTensorPANNeck",
+    "TensorStemBNAligner",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

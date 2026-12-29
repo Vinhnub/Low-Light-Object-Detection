@@ -54,6 +54,13 @@ from .common import (
     PSABlock,
     SCDown,
 )
+from .tensor_guard import (
+    AnisotropicTensorP2Bridge,
+    AnisotropicTensorPANNeck,
+    AnscombeToneNormalizer,
+    StructureGuidedC2PSA,
+    StructureTensorCueExtractor,
+)
 from .utils import (
     dist2bbox,
     fuse_conv_and_bn,
@@ -694,6 +701,7 @@ def parse_model(
         t = str(m)[8:-2].replace("__main__.", "")
         m_.np = sum(x.numel() for x in m_.parameters())
         m_.i, m_.f, m_.type = i, f, t
+        m_.out_ch = c2
         save.extend(x % i for x in ([f] if isinstance(f, int) else f) if x != -1)
         layers.append(m_)
         if i == 0:
@@ -715,6 +723,25 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        tensor_extractor = getattr(self, "tensor_extractor", None)
+        tensor_stem = getattr(self, "tensor_stem", None)
+        tensor_c2psa = getattr(self, "tensor_c2psa", None)
+        tensor_p2 = getattr(self, "tensor_p2", None)
+        tensor_neck = getattr(self, "tensor_neck", None)
+        p2_src_idx = getattr(self, "_tensor_p2_src_idx", -1)
+        p2_dst_idx = getattr(self, "_tensor_p2_dst_idx", -1)
+        neck_idx = getattr(self, "_tensor_neck_idx", ())
+
+        cues_q: Optional[torch.Tensor] = None
+        p_global: Optional[torch.Tensor] = None
+        z_tensor: Optional[torch.Tensor] = None
+        neck_pyr: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+
+        if tensor_extractor is not None:
+            cues_q = tensor_extractor(x)
+            if tensor_stem is not None:
+                x = tensor_stem(x, cues_q, valid_mask=tensor_extractor.last_valid_mask)
+
         y = []
         for m in self.model:
             if m.f != -1:
@@ -723,7 +750,28 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
-            x = m(x)
+            if isinstance(m, C2PSA) and tensor_c2psa is not None and cues_q is not None:
+                x, p_global = tensor_c2psa(m, x, cues_q)
+            else:
+                x = m(x)
+
+            if (
+                tensor_p2 is not None
+                and cues_q is not None
+                and m.i == p2_dst_idx
+                and 0 <= p2_src_idx < len(y)
+                and y[p2_src_idx] is not None
+            ):
+                x, z_tensor = tensor_p2(x, y[p2_src_idx], cues_q, p_global=p_global)
+
+            if tensor_neck is not None and cues_q is not None and m.i in neck_idx:
+                scale_idx = neck_idx.index(m.i)
+                if neck_pyr is None:
+                    neck_pyr = tensor_neck.build_pyramid(cues_q, x.dtype, z_tensor=z_tensor)
+                x = tensor_neck.forward_scale(
+                    scale_idx, x, neck_pyr[scale_idx], cues_q, p_global=p_global
+                )
+
             y.append(x if m.i in self.save else None)
         return x
 
@@ -771,11 +819,51 @@ class DetectionModel(BaseModel):
       - A configuration dictionary.
     """
 
+    @staticmethod
+    def _load_yaml_file(path: Union[str, Path]) -> Dict[str, Any]:
+        """Load a YOLO YAML config with a pure-stdlib fallback if PyYAML is unavailable."""
+        try:
+            import yaml
+
+            with open(path, encoding="utf-8") as f:
+                return yaml.safe_load(f)
+        except ImportError:
+            text = Path(path).read_text(encoding="utf-8")
+            data: Dict[str, Any] = {}
+            section: Optional[str] = None
+            for raw_line in text.splitlines():
+                line = raw_line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line.endswith(":") and not line.startswith("-"):
+                    section = line[:-1].strip()
+                    data[section] = [] if section in {"backbone", "head"} else {}
+                elif line.startswith("-") and section in {"backbone", "head"}:
+                    item_str = line[1:].strip()
+                    data[section].append(ast.literal_eval(item_str))
+                elif ":" in line:
+                    k, v = [p.strip() for p in line.split(":", 1)]
+                    try:
+                        val = ast.literal_eval(v)
+                    except (ValueError, SyntaxError):
+                        val = v.strip("'\"")
+                    if section == "scales" and isinstance(data.get("scales"), dict):
+                        data["scales"][k] = val
+                    else:
+                        data[k] = val
+                        section = None
+            return data
+
     def __init__(
         self,
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_tensor_stem: bool = False,
+        use_tensor_c2psa: bool = False,
+        use_tensor_p2: bool = False,
+        use_tensor_neck: bool = False,
+        tensor_alpha_init: float = 0.1,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -785,11 +873,8 @@ class DetectionModel(BaseModel):
             and Path(cfg).suffix in {".yaml", ".yml"}
             and Path(cfg).exists()
         ):
-            import yaml
-
             self.yaml_file = Path(cfg).name
-            with open(cfg, encoding="utf-8") as f:
-                self.yaml = yaml.safe_load(f)
+            self.yaml = self._load_yaml_file(cfg)
             if "scale" not in self.yaml:
                 for s in ("n", "s", "m", "l", "x"):
                     if f"yolo11{s}" in self.yaml_file.lower() or f"yolov11{s}" in self.yaml_file.lower():
@@ -801,13 +886,10 @@ class DetectionModel(BaseModel):
             config_file = Path(__file__).parent / "configs" / f"yolov11{variant}.yaml"
             if config_file.exists():
                 try:
-                    import yaml
-
-                    with open(config_file, encoding="utf-8") as f:
-                        self.yaml = yaml.safe_load(f)
+                    self.yaml = self._load_yaml_file(config_file)
                     if "scale" not in self.yaml:
                         self.yaml["scale"] = variant
-                except ImportError:
+                except Exception:
                     self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
             else:
                 self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
@@ -817,11 +899,92 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.tensor_cfg: Dict[str, Any] = {
+            "use_tensor_stem": bool(use_tensor_stem),
+            "use_tensor_c2psa": bool(use_tensor_c2psa),
+            "use_tensor_p2": bool(use_tensor_p2),
+            "use_tensor_neck": bool(use_tensor_neck),
+            "tensor_alpha_init": float(tensor_alpha_init),
+        }
+        use_any_tensor = bool(
+            use_tensor_stem or use_tensor_c2psa or use_tensor_p2 or use_tensor_neck
+        )
+        self.tensor_extractor: Optional[StructureTensorCueExtractor] = (
+            StructureTensorCueExtractor() if use_any_tensor else None
+        )
+        self.tensor_stem: Optional[AnscombeToneNormalizer] = (
+            AnscombeToneNormalizer(in_channels=ch)
+            if (use_tensor_stem and ch == 3)
+            else None
+        )
+
+        c2psa_mod = next((mod for mod in self.model if isinstance(mod, C2PSA)), None)
+        if use_tensor_c2psa and c2psa_mod is not None:
+            c2psa_ch = int(c2psa_mod.cv2.conv.out_channels)
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.tensor_c2psa: Optional[StructureGuidedC2PSA] = StructureGuidedC2PSA(
+                feat_ch=c2psa_ch,
+                num_heads=c2psa_heads,
+                alpha_init=float(tensor_alpha_init),
+            )
+        else:
+            self.tensor_c2psa = None
+
+        m = self.model[-1]
+        self._tensor_p2_src_idx: int = -1
+        self._tensor_p2_dst_idx: int = -1
+        if (
+            use_tensor_p2
+            and isinstance(m, Detect)
+            and isinstance(m.f, (list, tuple))
+            and len(m.f) >= 3
+            and len(self.model) > 2
+        ):
+            p2_src_idx = 2  # L2 (P2/4, 160x160) in YOLOv11 backbone
+            n3_dst_idx = int(m.f[0])  # L16 (N3/8, 80x80) in vanilla YOLOv11
+            c_p2 = int(getattr(self.model[p2_src_idx], "out_ch", 0))
+            c_n3 = int(m.cv2[0][0].conv.in_channels)
+            if c_p2 > 0 and c_n3 > 0:
+                self._tensor_p2_src_idx = p2_src_idx
+                self._tensor_p2_dst_idx = n3_dst_idx
+                if p2_src_idx not in self.save:
+                    self.save = sorted(set(self.save) | {p2_src_idx})
+                self.tensor_p2: Optional[AnisotropicTensorP2Bridge] = AnisotropicTensorP2Bridge(
+                    c_n3=c_n3,
+                    c_p2=c_p2,
+                    alpha_init=float(tensor_alpha_init),
+                )
+            else:
+                self.tensor_p2 = None
+        else:
+            self.tensor_p2 = None
+
+        self._tensor_neck_idx: Tuple[int, ...] = ()
+        if (
+            use_tensor_neck
+            and isinstance(m, Detect)
+            and isinstance(m.f, (list, tuple))
+            and len(m.f) >= 3
+        ):
+            neck_channels = tuple(int(branch[0].conv.in_channels) for branch in m.cv2[:3])
+            self._tensor_neck_idx = (int(m.f[0]), int(m.f[1]), int(m.f[2]))
+            self.tensor_neck: Optional[AnisotropicTensorPANNeck] = AnisotropicTensorPANNeck(
+                neck_channels=neck_channels,
+                alpha_init=float(tensor_alpha_init),
+                include_n3=(self.tensor_p2 is None),
+                has_p2_tensor=(self.tensor_p2 is not None),
+            )
+        else:
+            self.tensor_neck = None
+
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
         # Build strides
-        m = self.model[-1]
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
@@ -834,18 +997,22 @@ class DetectionModel(BaseModel):
                     out = out["one2many"]
                 return out["feats"]
 
-            self.model.eval()
+            self.eval()
             m.training = True
-            m.stride = torch.tensor(
-                [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
-            )
+            with torch.no_grad():
+                m.stride = torch.tensor(
+                    [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
+                )
             self.stride = m.stride
-            self.model.train()
+            self.train()
             m.bias_init()
         else:
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_tensor_priors"):
+                mod.reset_tensor_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1002,6 +1169,9 @@ class YOLOv11Backbone(nn.Module):
         d = lambda n: max(round(n * depth_multiple), 1)
 
         self.out_channels = (c(512), c(512), c(1024))
+        self.p2_channels = c(256)
+        self._last_p2: Optional[torch.Tensor] = None
+        self._last_p_global: Optional[torch.Tensor] = None
 
         # Layer 0: P1/2
         self.stem = Conv(in_channels, c(64), k=3, s=2)
@@ -1033,13 +1203,23 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        tensor_c2psa: Optional[StructureGuidedC2PSA] = None,
+        cues_q: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)      # P1/2
-        x = self.stage1(x)    # P2/4
-        p3 = self.stage2(x)   # P3/8
+        p2 = self.stage1(x)   # P2/4
+        self._last_p2 = p2
+        p3 = self.stage2(p2)  # P3/8
         p4 = self.stage3(p3)  # P4/16
-        p5 = self.stage4(p4)  # P5/32
+        self._last_p_global = None
+        if tensor_c2psa is not None and cues_q is not None:
+            p5 = self.stage4[2](self.stage4[1](self.stage4[0](p4)))
+            p5, p_glob = tensor_c2psa(self.stage4[3], p5, cues_q)
+            self._last_p_global = p_glob
+        else:
+            p5 = self.stage4(p4)  # P5/32
         return p3, p4, p5
 
 
@@ -1083,7 +1263,13 @@ class YOLOv11Neck(nn.Module):
         self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 22 (N5/32)
 
     def forward(
-        self, features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        self,
+        features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        p2: Optional[torch.Tensor] = None,
+        cues_q: Optional[torch.Tensor] = None,
+        p_global: Optional[torch.Tensor] = None,
+        tensor_p2: Optional[AnisotropicTensorP2Bridge] = None,
+        tensor_neck: Optional[AnisotropicTensorPANNeck] = None,
     ) -> List[torch.Tensor]:
         p3, p4, p5 = features
 
@@ -1091,9 +1277,23 @@ class YOLOv11Neck(nn.Module):
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
 
+        z_tensor: Optional[torch.Tensor] = None
+        if tensor_p2 is not None and p2 is not None and cues_q is not None:
+            n3, z_tensor = tensor_p2(n3, p2, cues_q, p_global=p_global)
+
+        neck_pyr: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        if tensor_neck is not None and cues_q is not None:
+            neck_pyr = tensor_neck.build_pyramid(cues_q, n3.dtype, z_tensor=z_tensor)
+            n3 = tensor_neck.forward_scale(0, n3, neck_pyr[0], cues_q, p_global=p_global)
+
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
+        if tensor_neck is not None and neck_pyr is not None and cues_q is not None:
+            n4 = tensor_neck.forward_scale(1, n4, neck_pyr[1], cues_q, p_global=p_global)
+
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
+        if tensor_neck is not None and neck_pyr is not None and cues_q is not None:
+            n5 = tensor_neck.forward_scale(2, n5, neck_pyr[2], cues_q, p_global=p_global)
 
         return [n3, n4, n5]
 
@@ -1113,6 +1313,11 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_tensor_stem: bool = False,
+        use_tensor_c2psa: bool = False,
+        use_tensor_p2: bool = False,
+        use_tensor_neck: bool = False,
+        tensor_alpha_init: float = 0.1,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1149,6 +1354,59 @@ class YOLOv11(nn.Module):
             ch=self.neck.out_channels,
         )
 
+        self.tensor_cfg: Dict[str, Any] = {
+            "use_tensor_stem": bool(use_tensor_stem),
+            "use_tensor_c2psa": bool(use_tensor_c2psa),
+            "use_tensor_p2": bool(use_tensor_p2),
+            "use_tensor_neck": bool(use_tensor_neck),
+            "tensor_alpha_init": float(tensor_alpha_init),
+        }
+        use_any_tensor = bool(
+            use_tensor_stem or use_tensor_c2psa or use_tensor_p2 or use_tensor_neck
+        )
+        self.tensor_extractor: Optional[StructureTensorCueExtractor] = (
+            StructureTensorCueExtractor() if use_any_tensor else None
+        )
+        self.tensor_stem: Optional[AnscombeToneNormalizer] = (
+            AnscombeToneNormalizer(in_channels=in_channels)
+            if (use_tensor_stem and in_channels == 3)
+            else None
+        )
+        c2psa_mod = self.backbone.stage4[3]
+        c2psa_heads = (
+            int(c2psa_mod.m[0].attn.num_heads)
+            if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+            else max(int(c2psa_mod.c) // 64, 1)
+        )
+        self.tensor_c2psa: Optional[StructureGuidedC2PSA] = (
+            StructureGuidedC2PSA(
+                feat_ch=self.backbone.out_channels[2],
+                num_heads=c2psa_heads,
+                alpha_init=float(tensor_alpha_init),
+            )
+            if use_tensor_c2psa
+            else None
+        )
+        self.tensor_p2: Optional[AnisotropicTensorP2Bridge] = (
+            AnisotropicTensorP2Bridge(
+                c_n3=self.neck.out_channels[0],
+                c_p2=self.backbone.p2_channels,
+                alpha_init=float(tensor_alpha_init),
+            )
+            if use_tensor_p2
+            else None
+        )
+        self.tensor_neck: Optional[AnisotropicTensorPANNeck] = (
+            AnisotropicTensorPANNeck(
+                neck_channels=self.neck.out_channels,
+                alpha_init=float(tensor_alpha_init),
+                include_n3=(self.tensor_p2 is None),
+                has_p2_tensor=(self.tensor_p2 is not None),
+            )
+            if use_tensor_neck
+            else None
+        )
+
         # Build strides & initialize head biases
         s = 256
         self.head.inplace = inplace
@@ -1162,6 +1420,9 @@ class YOLOv11(nn.Module):
         self.train()
         self.head.bias_init()
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_tensor_priors"):
+                mod.reset_tensor_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1174,13 +1435,24 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
-        backbone_feats = self.backbone(x)
-        neck_feats = self.neck(backbone_feats)
+        cues_q: Optional[torch.Tensor] = None
+        if self.tensor_extractor is not None:
+            cues_q = self.tensor_extractor(x)
+            if self.tensor_stem is not None:
+                x = self.tensor_stem(x, cues_q, valid_mask=self.tensor_extractor.last_valid_mask)
+        backbone_feats = self.backbone(x, tensor_c2psa=self.tensor_c2psa, cues_q=cues_q)
+        neck_feats = self.neck(
+            backbone_feats,
+            p2=self.backbone._last_p2,
+            cues_q=cues_q,
+            p_global=self.backbone._last_p_global,
+            tensor_p2=self.tensor_p2,
+            tensor_neck=self.tensor_neck,
+        )
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
-        neck_feats = self.neck((p3, p4, p5))
+        _, neck_feats = self.extract_features(x)
         return self.head(neck_feats)
 
     def fuse(self):

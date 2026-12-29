@@ -27,7 +27,7 @@ from data.data import *
 from data.options import option
 from data.scheduler import *
 from data.util import DARKFACE_CLASSES, EXDARK_CLASSES, xywhn2xyxy
-from eval import eval
+from eval import eval, package_best_artifacts
 from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
@@ -39,6 +39,7 @@ from net import (
     non_max_suppression,
     smart_optimizer,
 )
+from net.Yolov11.tensor_guard import TensorStemBNAligner
 
 opt = option().parse_args()
 if opt.box_weight is None:
@@ -223,6 +224,13 @@ def set_backbone_bn_momentum(net: torch.nn.Module, momentum: float) -> None:
 def train(epoch, backbone_frozen: bool = False):
     model.train()
     keep_frozen_backbone_bn_eval(model, backbone_frozen or opt.freeze_backbone_bn)
+    raw_net = de_parallel(model)
+    tensor_stem = getattr(raw_net, "tensor_stem", None)
+    bn_align_active = bool(
+        bn_aligner is not None and backbone_frozen and opt.tensor_bn_align_weight > 0
+    )
+    if bn_aligner is not None:
+        bn_aligner.set_active(bn_align_active)
     # Disable mosaic in the final 15 epochs to align training with real un-mosaicked validation images
     if hasattr(training_data_loader, "dataset") and hasattr(training_data_loader.dataset, "mosaic"):
         if epoch > max(1, opt.nEpochs - 15) and training_data_loader.dataset.mosaic:
@@ -260,6 +268,12 @@ def train(epoch, backbone_frozen: bool = False):
             with torch.amp.autocast("cuda"):
                 preds = model(imgs)
                 loss, loss_items = criterion(preds, targets)
+                if bn_align_active:
+                    loss = loss + float(opt.tensor_bn_align_weight) * bn_aligner.pop_loss(device)
+                if tensor_stem is not None:
+                    tv_loss = tensor_stem.pop_tv_loss()
+                    if tv_loss is not None and opt.tensor_tv_weight > 0:
+                        loss = loss + float(opt.tensor_tv_weight) * tv_loss
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
@@ -269,6 +283,12 @@ def train(epoch, backbone_frozen: bool = False):
         else:
             preds = model(imgs)
             loss, loss_items = criterion(preds, targets)
+            if bn_align_active:
+                loss = loss + float(opt.tensor_bn_align_weight) * bn_aligner.pop_loss(device)
+            if tensor_stem is not None:
+                tv_loss = tensor_stem.pop_tv_loss()
+                if tv_loss is not None and opt.tensor_tv_weight > 0:
+                    loss = loss + float(opt.tensor_tv_weight) * tv_loss
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
@@ -313,6 +333,8 @@ def train(epoch, backbone_frozen: bool = False):
             loss_items_last10.zero_()
             pic_last_10 = 0
             try:
+                if bn_aligner is not None:
+                    bn_aligner.set_active(False)
                 save_training_visual_sample(
                     imgs,
                     targets,
@@ -323,6 +345,8 @@ def train(epoch, backbone_frozen: bool = False):
             except Exception as e:
                 print(f"[Warn] Could not save training preview image: {e}")
 
+    if bn_aligner is not None:
+        bn_aligner.set_active(False)
     lbox_mean, lobj_mean, lcls_mean = (
         (loss_items_acc / pic_cnt).detach().cpu().tolist() if pic_cnt > 0 else [0.0, 0.0, 0.0]
     )
@@ -340,20 +364,36 @@ def checkpoint(epoch, lr=None, tag=None):
     os.makedirs("./weights", exist_ok=True)
     os.makedirs(opt.save_folder, exist_ok=True)
 
-    filename = f"epoch_{epoch}.pth" if tag is None else f"{tag}.pth"
+    filename = "last.pth" if tag is None else f"{tag}.pth"
     model_out_path = os.path.join(opt.save_folder, filename)
     current_lr = lr if lr is not None else optimizer.param_groups[0]["lr"]
-    eval_model = ema.ema if (ema is not None) else model
-    checkpoint_dict = {
-        "epoch": epoch,
-        "model_name": opt.model,
-        "num_classes": len(class_names),
-        "state_dict": eval_model.state_dict(),
-        "model_state_dict": model.state_dict(),
-        "ema_updates": ema.updates if (ema is not None) else 0,
-        "lr": current_lr,
-        "optimizer": optimizer.state_dict(),
-    }
+    raw_m = de_parallel(model)
+    eval_model = ema.ema if (ema is not None) else raw_m
+    tensor_cfg = getattr(raw_m, "tensor_cfg", None)
+    cfg_rel = opt.cfg if opt.cfg else ""
+    if tag is not None:
+        checkpoint_dict = {
+            "epoch": epoch,
+            "model_name": opt.model,
+            "cfg": cfg_rel,
+            "num_classes": len(class_names),
+            "tensor_cfg": tensor_cfg,
+            "state_dict": eval_model.state_dict(),
+            "lr": current_lr,
+        }
+    else:
+        checkpoint_dict = {
+            "epoch": epoch,
+            "model_name": opt.model,
+            "cfg": cfg_rel,
+            "num_classes": len(class_names),
+            "tensor_cfg": tensor_cfg,
+            "state_dict": eval_model.state_dict(),
+            "model_state_dict": raw_m.state_dict(),
+            "ema_updates": ema.updates if (ema is not None) else 0,
+            "lr": current_lr,
+            "optimizer": optimizer.state_dict(),
+        }
     torch.save(checkpoint_dict, model_out_path)
     print(
         "Checkpoint saved to {} (epoch: {}, lr: {:.8f})".format(
@@ -451,7 +491,12 @@ def load_datasets():
 
 
 def build_model(num_classes: int):
-    print(f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular})")
+    print(
+        f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
+        f"tensor_stem={opt.use_tensor_stem}, tensor_c2psa={opt.use_tensor_c2psa}, "
+        f"tensor_p2={opt.use_tensor_p2}, tensor_neck={opt.use_tensor_neck}, "
+        f"alpha_init={opt.tensor_alpha_init})"
+    )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
     net = build_yolo_model(
         model_name=opt.model,
@@ -460,6 +505,11 @@ def build_model(num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_tensor_stem=opt.use_tensor_stem,
+        use_tensor_c2psa=opt.use_tensor_c2psa,
+        use_tensor_p2=opt.use_tensor_p2,
+        use_tensor_neck=opt.use_tensor_neck,
+        tensor_alpha_init=opt.tensor_alpha_init,
     )
 
     if opt.gpu_mode:
@@ -474,8 +524,11 @@ def build_model(num_classes: int):
     elif opt.start_epoch > 0:
         ckpt_path = os.path.join(opt.save_folder, f"epoch_{opt.start_epoch}.pth")
         if not os.path.exists(ckpt_path):
+            last_path = os.path.join(opt.save_folder, "last.pth")
             alt_path = f"./weights/train/epoch_{opt.start_epoch}.pth"
-            if os.path.exists(alt_path):
+            if os.path.exists(last_path):
+                ckpt_path = last_path
+            elif os.path.exists(alt_path):
                 ckpt_path = alt_path
             else:
                 raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
@@ -523,6 +576,7 @@ def make_scheduler(lr=None):
         lr=train_lr,
         momentum=opt.momentum,
         decay=opt.weight_decay,
+        isp_lr_mult=opt.tensor_stem_lr_mult,
         backbone_lr_mult=opt.backbone_lr_mult,
         verbose=True,
     )
@@ -652,6 +706,20 @@ if __name__ == "__main__":
     criterion = init_loss()
     scaler = torch.amp.GradScaler("cuda", enabled=(opt.amp and opt.gpu_mode))
     ema = ModelEMA(model) if opt.ema else None
+    bn_aligner = (
+        TensorStemBNAligner(model, num_layers=3)
+        if (
+            getattr(de_parallel(model), "tensor_stem", None) is not None
+            and opt.tensor_bn_align_weight > 0
+        )
+        else None
+    )
+    if bn_aligner is not None:
+        print(
+            f"===> [TensorGuard] TensorStemBNAligner hooked {bn_aligner.num_hooks} L0-L2 BNs "
+            f"(w={opt.tensor_bn_align_weight}, tv_w={opt.tensor_tv_weight}, "
+            f"active during Stage-1 freeze Ep 1..{opt.freeze_epochs})."
+        )
     if (
         ema is not None
         and checkpoint_data is not None
@@ -676,6 +744,7 @@ if __name__ == "__main__":
     best_map50 = 0.0
     best_map75 = 0.0
     best_map50_95 = 0.0
+    best_fitness = 0.0
     best_model_path = None
     last_model_path = None
 
@@ -721,6 +790,13 @@ if __name__ == "__main__":
             f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
             f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
             f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
+        )
+        f.write(
+            f"tensor_guard: stem={opt.use_tensor_stem} "
+            f"(bn_align_w={opt.tensor_bn_align_weight}, tv_w={opt.tensor_tv_weight}, "
+            f"stem_lr_mult={opt.tensor_stem_lr_mult}) | "
+            f"c2psa={opt.use_tensor_c2psa} | p2={opt.use_tensor_p2} | "
+            f"neck={opt.use_tensor_neck} | alpha_init={opt.tensor_alpha_init}\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(
@@ -851,15 +927,13 @@ if __name__ == "__main__":
             note_list = []
             if cur_p > best_precision:
                 best_precision = cur_p
-                checkpoint(epoch, lr=current_lr, tag="best_Precision")
                 note_list.append("Best Precision")
             if cur_r > best_recall:
                 best_recall = cur_r
-                checkpoint(epoch, lr=current_lr, tag="best_Recall")
                 note_list.append("Best Recall")
             if cur_map50 > best_map50:
                 best_map50 = cur_map50
-                best_model_path = checkpoint(epoch, lr=current_lr, tag="best_mAP50")
+                checkpoint(epoch, lr=current_lr, tag="best_mAP50")
                 note_list.append("Best mAP@0.50")
             if cur_map75 > best_map75:
                 best_map75 = cur_map75
@@ -869,6 +943,11 @@ if __name__ == "__main__":
                 best_map50_95 = cur_map50_95
                 checkpoint(epoch, lr=current_lr, tag="best_mAP50_95")
                 note_list.append("Best mAP@50:95")
+            cur_fitness = 0.3 * cur_map50 + 0.7 * cur_map50_95
+            if cur_fitness > best_fitness:
+                best_fitness = cur_fitness
+                best_model_path = checkpoint(epoch, lr=current_lr, tag="best_fitness")
+                note_list.append("Best Fitness")
             note_str = ", ".join(note_list) if note_list else "-"
 
             with open(metrics_md_path, "a", encoding="utf-8") as f:
@@ -929,3 +1008,4 @@ if __name__ == "__main__":
                 f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                 f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
             )
+    package_best_artifacts(opt.save_folder, [metrics_md_path])
