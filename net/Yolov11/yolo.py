@@ -58,8 +58,11 @@ from .tensor_guard import (
     AnisotropicTensorP2Bridge,
     AnisotropicTensorPANNeck,
     AnscombeToneNormalizer,
+    ParallelDarkVisionPyramid,
     StructureGuidedC2PSA,
     StructureTensorCueExtractor,
+    TaskAlignedContextHead,
+    TopDownFPNBridge,
 )
 from .utils import (
     dist2bbox,
@@ -181,6 +184,9 @@ class Detect(nn.Module):
         self.no = nc + self.reg_max * 4
         self.stride = torch.zeros(self.nl)
         c2, c3 = max((16, ch[0] // 4, self.reg_max * 4)), max(ch[0], min(self.nc, 100))
+        self.box_mid_ch = c2
+        self.cls_mid_ch = c3
+        self.task_align_head: Optional[nn.Module] = None
         self.cv2 = nn.ModuleList(
             nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1))
             for x in ch
@@ -234,6 +240,20 @@ class Detect(nn.Module):
         if box_head is None or cls_head is None:
             return {}
         bs = x[0].shape[0]
+        task_align = getattr(self, "task_align_head", None)
+        if task_align is not None and self.nl >= 3:
+            box_feats = [box_head[i][1](box_head[i][0](x[i])) for i in range(self.nl)]
+            cls_feats = [cls_head[i][1](cls_head[i][0](x[i])) for i in range(self.nl)]
+            box_feats, cls_feats = task_align(box_feats, cls_feats)
+            boxes = torch.cat(
+                [box_head[i][2](box_feats[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)],
+                dim=-1,
+            )
+            scores = torch.cat(
+                [cls_head[i][2](cls_feats[i]).view(bs, self.nc, -1) for i in range(self.nl)],
+                dim=-1,
+            )
+            return {"boxes": boxes, "scores": scores, "feats": x}
         boxes = torch.cat(
             [box_head[i](x[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)],
             dim=-1,
@@ -725,22 +745,32 @@ class BaseModel(nn.Module):
     ):
         tensor_extractor = getattr(self, "tensor_extractor", None)
         tensor_stem = getattr(self, "tensor_stem", None)
+        dark_pyramid = getattr(self, "dark_pyramid", None)
         tensor_c2psa = getattr(self, "tensor_c2psa", None)
+        tensor_fpn = getattr(self, "tensor_fpn", None)
         tensor_p2 = getattr(self, "tensor_p2", None)
         tensor_neck = getattr(self, "tensor_neck", None)
+        fp4_idx = getattr(self, "_tensor_fp4_idx", -1)
         p2_src_idx = getattr(self, "_tensor_p2_src_idx", -1)
         p2_dst_idx = getattr(self, "_tensor_p2_dst_idx", -1)
         neck_idx = getattr(self, "_tensor_neck_idx", ())
 
         cues_q: Optional[torch.Tensor] = None
         p_global: Optional[torch.Tensor] = None
-        z_tensor: Optional[torch.Tensor] = None
-        neck_pyr: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        d3: Optional[torch.Tensor] = None
+        d4: Optional[torch.Tensor] = None
+        d5: Optional[torch.Tensor] = None
 
         if tensor_extractor is not None:
-            cues_q = tensor_extractor(x)
+            raw_x = x
+            cues_q = tensor_extractor(raw_x)
             if tensor_stem is not None:
-                x = tensor_stem(x, cues_q, valid_mask=tensor_extractor.last_valid_mask)
+                x = tensor_stem(raw_x, cues_q, valid_mask=tensor_extractor.last_valid_mask)
+            if dark_pyramid is not None:
+                post_cues = tensor_extractor.extract_post_stem_cues(raw_x, x, cues_q.shape[-2:])
+                d3, d4, d5 = dark_pyramid(
+                    tensor_extractor.last_dark_view, cues_q, post_cues, dtype=x.dtype
+                )
 
         y = []
         for m in self.model:
@@ -751,26 +781,30 @@ class BaseModel(nn.Module):
                     else [x if j == -1 else y[j] for j in m.f]
                 )
             if isinstance(m, C2PSA) and tensor_c2psa is not None and cues_q is not None:
-                x, p_global = tensor_c2psa(m, x, cues_q)
+                x, p_global = tensor_c2psa(m, x, cues_q, d5=d5)
             else:
                 x = m(x)
+
+            if tensor_fpn is not None and cues_q is not None and d4 is not None and m.i == fp4_idx:
+                x = tensor_fpn(x, d4, cues_q, p_global=p_global)
 
             if (
                 tensor_p2 is not None
                 and cues_q is not None
+                and d3 is not None
                 and m.i == p2_dst_idx
                 and 0 <= p2_src_idx < len(y)
                 and y[p2_src_idx] is not None
             ):
-                x, z_tensor = tensor_p2(x, y[p2_src_idx], cues_q, p_global=p_global)
+                x = tensor_p2(x, y[p2_src_idx], cues_q, d3=d3, p_global=p_global)
 
             if tensor_neck is not None and cues_q is not None and m.i in neck_idx:
                 scale_idx = neck_idx.index(m.i)
-                if neck_pyr is None:
-                    neck_pyr = tensor_neck.build_pyramid(cues_q, x.dtype, z_tensor=z_tensor)
-                x = tensor_neck.forward_scale(
-                    scale_idx, x, neck_pyr[scale_idx], cues_q, p_global=p_global
-                )
+                dark_s = (d3, d4, d5)[scale_idx]
+                if dark_s is not None:
+                    x = tensor_neck.forward_scale(
+                        scale_idx, x, dark_s, cues_q, p_global=p_global
+                    )
 
             y.append(x if m.i in self.save else None)
         return x
@@ -861,8 +895,10 @@ class DetectionModel(BaseModel):
         nc: Optional[int] = None,
         use_tensor_stem: bool = False,
         use_tensor_c2psa: bool = False,
+        use_tensor_fpn: bool = False,
         use_tensor_p2: bool = False,
         use_tensor_neck: bool = False,
+        use_tensor_head: bool = False,
         tensor_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -902,15 +938,21 @@ class DetectionModel(BaseModel):
         self.tensor_cfg: Dict[str, Any] = {
             "use_tensor_stem": bool(use_tensor_stem),
             "use_tensor_c2psa": bool(use_tensor_c2psa),
+            "use_tensor_fpn": bool(use_tensor_fpn),
             "use_tensor_p2": bool(use_tensor_p2),
             "use_tensor_neck": bool(use_tensor_neck),
+            "use_tensor_head": bool(use_tensor_head),
             "tensor_alpha_init": float(tensor_alpha_init),
         }
-        use_any_tensor = bool(
-            use_tensor_stem or use_tensor_c2psa or use_tensor_p2 or use_tensor_neck
+        use_any_cues = bool(
+            use_tensor_stem
+            or use_tensor_c2psa
+            or use_tensor_fpn
+            or use_tensor_p2
+            or use_tensor_neck
         )
         self.tensor_extractor: Optional[StructureTensorCueExtractor] = (
-            StructureTensorCueExtractor() if use_any_tensor else None
+            StructureTensorCueExtractor() if use_any_cues else None
         )
         self.tensor_stem: Optional[AnscombeToneNormalizer] = (
             AnscombeToneNormalizer(in_channels=ch)
@@ -929,12 +971,37 @@ class DetectionModel(BaseModel):
             self.tensor_c2psa: Optional[StructureGuidedC2PSA] = StructureGuidedC2PSA(
                 feat_ch=c2psa_ch,
                 num_heads=c2psa_heads,
+                dark_ch=96,
                 alpha_init=float(tensor_alpha_init),
             )
         else:
             self.tensor_c2psa = None
 
         m = self.model[-1]
+        self._tensor_fp4_idx: int = -1
+        if (
+            use_tensor_fpn
+            and isinstance(m, Detect)
+            and isinstance(m.f, (list, tuple))
+            and len(m.f) >= 3
+        ):
+            cand_fp4 = int(m.f[0]) - 3  # L13 (F_P4, 40x40) in vanilla YOLOv11
+            if 0 <= cand_fp4 < len(self.model):
+                c_fp4 = int(getattr(self.model[cand_fp4], "out_ch", 0))
+                if c_fp4 > 0:
+                    self._tensor_fp4_idx = cand_fp4
+                    self.tensor_fpn: Optional[TopDownFPNBridge] = TopDownFPNBridge(
+                        feat_ch=c_fp4,
+                        dark_ch=64,
+                        alpha_init=float(tensor_alpha_init),
+                    )
+                else:
+                    self.tensor_fpn = None
+            else:
+                self.tensor_fpn = None
+        else:
+            self.tensor_fpn = None
+
         self._tensor_p2_src_idx: int = -1
         self._tensor_p2_dst_idx: int = -1
         if (
@@ -956,6 +1023,7 @@ class DetectionModel(BaseModel):
                 self.tensor_p2: Optional[AnisotropicTensorP2Bridge] = AnisotropicTensorP2Bridge(
                     c_n3=c_n3,
                     c_p2=c_p2,
+                    dark_ch=40,
                     alpha_init=float(tensor_alpha_init),
                 )
             else:
@@ -974,12 +1042,39 @@ class DetectionModel(BaseModel):
             self._tensor_neck_idx = (int(m.f[0]), int(m.f[1]), int(m.f[2]))
             self.tensor_neck: Optional[AnisotropicTensorPANNeck] = AnisotropicTensorPANNeck(
                 neck_channels=neck_channels,
+                dark_channels=(40, 64, 96),
                 alpha_init=float(tensor_alpha_init),
                 include_n3=(self.tensor_p2 is None),
-                has_p2_tensor=(self.tensor_p2 is not None),
             )
         else:
             self.tensor_neck = None
+
+        need_d5 = bool(self.tensor_c2psa is not None or self.tensor_neck is not None)
+        need_d4 = bool(need_d5 or self.tensor_fpn is not None or self.tensor_neck is not None)
+        need_d3 = bool(need_d4 or self.tensor_p2 is not None or self.tensor_neck is not None)
+        self.dark_pyramid: Optional[ParallelDarkVisionPyramid] = (
+            ParallelDarkVisionPyramid(
+                in_ch=13,
+                d3_ch=40,
+                d4_ch=64,
+                d5_ch=96,
+                need_d3=need_d3,
+                need_d4=need_d4,
+                need_d5=need_d5,
+            )
+            if need_d3
+            else None
+        )
+
+        if use_tensor_head and isinstance(m, Detect) and m.nl >= 3:
+            m.task_align_head = TaskAlignedContextHead(
+                box_ch=m.box_mid_ch,
+                cls_ch=m.cls_mid_ch,
+                ctx_dim=64,
+                joint_ch=64,
+                num_heads=4,
+                alpha_init=float(tensor_alpha_init),
+            )
 
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
@@ -1207,6 +1302,7 @@ class YOLOv11Backbone(nn.Module):
         x: torch.Tensor,
         tensor_c2psa: Optional[StructureGuidedC2PSA] = None,
         cues_q: Optional[torch.Tensor] = None,
+        d5: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)      # P1/2
         p2 = self.stage1(x)   # P2/4
@@ -1216,7 +1312,7 @@ class YOLOv11Backbone(nn.Module):
         self._last_p_global = None
         if tensor_c2psa is not None and cues_q is not None:
             p5 = self.stage4[2](self.stage4[1](self.stage4[0](p4)))
-            p5, p_glob = tensor_c2psa(self.stage4[3], p5, cues_q)
+            p5, p_glob = tensor_c2psa(self.stage4[3], p5, cues_q, d5=d5)
             self._last_p_global = p_glob
         else:
             p5 = self.stage4(p4)  # P5/32
@@ -1246,6 +1342,7 @@ class YOLOv11Neck(nn.Module):
         c3_out = c(256)
         c4_out = c(512)
         c5_out = c(1024)
+        self.fp4_channels = c4_fpn
         self.out_channels = (c3_out, c4_out, c5_out)
 
         # Top-down FPN pathway
@@ -1267,33 +1364,35 @@ class YOLOv11Neck(nn.Module):
         features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         p2: Optional[torch.Tensor] = None,
         cues_q: Optional[torch.Tensor] = None,
+        dark_feats: Optional[Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]] = None,
         p_global: Optional[torch.Tensor] = None,
+        tensor_fpn: Optional[TopDownFPNBridge] = None,
         tensor_p2: Optional[AnisotropicTensorP2Bridge] = None,
         tensor_neck: Optional[AnisotropicTensorPANNeck] = None,
     ) -> List[torch.Tensor]:
         p3, p4, p5 = features
+        d3, d4, d5 = dark_feats if dark_feats is not None else (None, None, None)
 
         # Top-down FPN
         f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
+        if tensor_fpn is not None and d4 is not None and cues_q is not None:
+            f_p4 = tensor_fpn(f_p4, d4, cues_q, p_global=p_global)
+
         n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        if tensor_p2 is not None and p2 is not None and cues_q is not None and d3 is not None:
+            n3 = tensor_p2(n3, p2, cues_q, d3=d3, p_global=p_global)
 
-        z_tensor: Optional[torch.Tensor] = None
-        if tensor_p2 is not None and p2 is not None and cues_q is not None:
-            n3, z_tensor = tensor_p2(n3, p2, cues_q, p_global=p_global)
-
-        neck_pyr: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
-        if tensor_neck is not None and cues_q is not None:
-            neck_pyr = tensor_neck.build_pyramid(cues_q, n3.dtype, z_tensor=z_tensor)
-            n3 = tensor_neck.forward_scale(0, n3, neck_pyr[0], cues_q, p_global=p_global)
+        if tensor_neck is not None and cues_q is not None and d3 is not None:
+            n3 = tensor_neck.forward_scale(0, n3, d3, cues_q, p_global=p_global)
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
-        if tensor_neck is not None and neck_pyr is not None and cues_q is not None:
-            n4 = tensor_neck.forward_scale(1, n4, neck_pyr[1], cues_q, p_global=p_global)
+        if tensor_neck is not None and d4 is not None and cues_q is not None:
+            n4 = tensor_neck.forward_scale(1, n4, d4, cues_q, p_global=p_global)
 
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
-        if tensor_neck is not None and neck_pyr is not None and cues_q is not None:
-            n5 = tensor_neck.forward_scale(2, n5, neck_pyr[2], cues_q, p_global=p_global)
+        if tensor_neck is not None and d5 is not None and cues_q is not None:
+            n5 = tensor_neck.forward_scale(2, n5, d5, cues_q, p_global=p_global)
 
         return [n3, n4, n5]
 
@@ -1315,8 +1414,10 @@ class YOLOv11(nn.Module):
         inplace: bool = True,
         use_tensor_stem: bool = False,
         use_tensor_c2psa: bool = False,
+        use_tensor_fpn: bool = False,
         use_tensor_p2: bool = False,
         use_tensor_neck: bool = False,
+        use_tensor_head: bool = False,
         tensor_alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -1357,15 +1458,21 @@ class YOLOv11(nn.Module):
         self.tensor_cfg: Dict[str, Any] = {
             "use_tensor_stem": bool(use_tensor_stem),
             "use_tensor_c2psa": bool(use_tensor_c2psa),
+            "use_tensor_fpn": bool(use_tensor_fpn),
             "use_tensor_p2": bool(use_tensor_p2),
             "use_tensor_neck": bool(use_tensor_neck),
+            "use_tensor_head": bool(use_tensor_head),
             "tensor_alpha_init": float(tensor_alpha_init),
         }
-        use_any_tensor = bool(
-            use_tensor_stem or use_tensor_c2psa or use_tensor_p2 or use_tensor_neck
+        use_any_cues = bool(
+            use_tensor_stem
+            or use_tensor_c2psa
+            or use_tensor_fpn
+            or use_tensor_p2
+            or use_tensor_neck
         )
         self.tensor_extractor: Optional[StructureTensorCueExtractor] = (
-            StructureTensorCueExtractor() if use_any_tensor else None
+            StructureTensorCueExtractor() if use_any_cues else None
         )
         self.tensor_stem: Optional[AnscombeToneNormalizer] = (
             AnscombeToneNormalizer(in_channels=in_channels)
@@ -1382,15 +1489,26 @@ class YOLOv11(nn.Module):
             StructureGuidedC2PSA(
                 feat_ch=self.backbone.out_channels[2],
                 num_heads=c2psa_heads,
+                dark_ch=96,
                 alpha_init=float(tensor_alpha_init),
             )
             if use_tensor_c2psa
+            else None
+        )
+        self.tensor_fpn: Optional[TopDownFPNBridge] = (
+            TopDownFPNBridge(
+                feat_ch=self.neck.fp4_channels,
+                dark_ch=64,
+                alpha_init=float(tensor_alpha_init),
+            )
+            if use_tensor_fpn
             else None
         )
         self.tensor_p2: Optional[AnisotropicTensorP2Bridge] = (
             AnisotropicTensorP2Bridge(
                 c_n3=self.neck.out_channels[0],
                 c_p2=self.backbone.p2_channels,
+                dark_ch=40,
                 alpha_init=float(tensor_alpha_init),
             )
             if use_tensor_p2
@@ -1399,13 +1517,38 @@ class YOLOv11(nn.Module):
         self.tensor_neck: Optional[AnisotropicTensorPANNeck] = (
             AnisotropicTensorPANNeck(
                 neck_channels=self.neck.out_channels,
+                dark_channels=(40, 64, 96),
                 alpha_init=float(tensor_alpha_init),
                 include_n3=(self.tensor_p2 is None),
-                has_p2_tensor=(self.tensor_p2 is not None),
             )
             if use_tensor_neck
             else None
         )
+        need_d5 = bool(self.tensor_c2psa is not None or self.tensor_neck is not None)
+        need_d4 = bool(need_d5 or self.tensor_fpn is not None or self.tensor_neck is not None)
+        need_d3 = bool(need_d4 or self.tensor_p2 is not None or self.tensor_neck is not None)
+        self.dark_pyramid: Optional[ParallelDarkVisionPyramid] = (
+            ParallelDarkVisionPyramid(
+                in_ch=13,
+                d3_ch=40,
+                d4_ch=64,
+                d5_ch=96,
+                need_d3=need_d3,
+                need_d4=need_d4,
+                need_d5=need_d5,
+            )
+            if need_d3
+            else None
+        )
+        if use_tensor_head and self.head.nl >= 3:
+            self.head.task_align_head = TaskAlignedContextHead(
+                box_ch=self.head.box_mid_ch,
+                cls_ch=self.head.cls_mid_ch,
+                ctx_dim=64,
+                joint_ch=64,
+                num_heads=4,
+                alpha_init=float(tensor_alpha_init),
+            )
 
         # Build strides & initialize head biases
         s = 256
@@ -1436,16 +1579,31 @@ class YOLOv11(nn.Module):
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
         cues_q: Optional[torch.Tensor] = None
+        dark_feats: Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]] = (
+            None,
+            None,
+            None,
+        )
         if self.tensor_extractor is not None:
-            cues_q = self.tensor_extractor(x)
+            raw_x = x
+            cues_q = self.tensor_extractor(raw_x)
             if self.tensor_stem is not None:
-                x = self.tensor_stem(x, cues_q, valid_mask=self.tensor_extractor.last_valid_mask)
-        backbone_feats = self.backbone(x, tensor_c2psa=self.tensor_c2psa, cues_q=cues_q)
+                x = self.tensor_stem(raw_x, cues_q, valid_mask=self.tensor_extractor.last_valid_mask)
+            if self.dark_pyramid is not None:
+                post_cues = self.tensor_extractor.extract_post_stem_cues(raw_x, x, cues_q.shape[-2:])
+                dark_feats = self.dark_pyramid(
+                    self.tensor_extractor.last_dark_view, cues_q, post_cues, dtype=x.dtype
+                )
+        backbone_feats = self.backbone(
+            x, tensor_c2psa=self.tensor_c2psa, cues_q=cues_q, d5=dark_feats[2]
+        )
         neck_feats = self.neck(
             backbone_feats,
             p2=self.backbone._last_p2,
             cues_q=cues_q,
+            dark_feats=dark_feats,
             p_global=self.backbone._last_p_global,
+            tensor_fpn=self.tensor_fpn,
             tensor_p2=self.tensor_p2,
             tensor_neck=self.tensor_neck,
         )

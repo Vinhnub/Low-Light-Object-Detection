@@ -625,7 +625,8 @@ def build_model(local_rank: int, num_classes: int):
         print(
             f"===> Building model: {opt.model} (num_classes={num_classes}, modular={opt.modular}, "
             f"tensor_stem={opt.use_tensor_stem}, tensor_c2psa={opt.use_tensor_c2psa}, "
-            f"tensor_p2={opt.use_tensor_p2}, tensor_neck={opt.use_tensor_neck}, "
+            f"tensor_fpn={opt.use_tensor_fpn}, tensor_p2={opt.use_tensor_p2}, "
+            f"tensor_neck={opt.use_tensor_neck}, tensor_head={opt.use_tensor_head}, "
             f"alpha_init={opt.tensor_alpha_init})"
         )
     cfg_path = opt.cfg if (opt.cfg and os.path.exists(opt.cfg)) else None
@@ -638,8 +639,10 @@ def build_model(local_rank: int, num_classes: int):
         end2end=opt.end2end,
         use_tensor_stem=opt.use_tensor_stem,
         use_tensor_c2psa=opt.use_tensor_c2psa,
+        use_tensor_fpn=opt.use_tensor_fpn,
         use_tensor_p2=opt.use_tensor_p2,
         use_tensor_neck=opt.use_tensor_neck,
+        use_tensor_head=opt.use_tensor_head,
         tensor_alpha_init=opt.tensor_alpha_init,
     )
 
@@ -939,11 +942,12 @@ if __name__ == "__main__":
                 f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
             )
             f.write(
-                f"tensor_guard: stem={opt.use_tensor_stem} "
+                f"tensor_guard_v2: stem={opt.use_tensor_stem} "
                 f"(bn_align_w={opt.tensor_bn_align_weight}, tv_w={opt.tensor_tv_weight}, "
                 f"stem_lr_mult={opt.tensor_stem_lr_mult}) | "
-                f"c2psa={opt.use_tensor_c2psa} | p2={opt.use_tensor_p2} | "
-                f"neck={opt.use_tensor_neck} | alpha_init={opt.tensor_alpha_init}\n"
+                f"c2psa={opt.use_tensor_c2psa} | fpn={opt.use_tensor_fpn} | "
+                f"p2={opt.use_tensor_p2} | neck={opt.use_tensor_neck} | "
+                f"head={opt.use_tensor_head} | alpha_init={opt.tensor_alpha_init}\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(

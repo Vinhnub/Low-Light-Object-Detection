@@ -43,8 +43,10 @@ def benchmark_model(
     iters: int = 100,
     use_tensor_stem: bool = True,
     use_tensor_c2psa: bool = True,
+    use_tensor_fpn: bool = True,
     use_tensor_p2: bool = True,
     use_tensor_neck: bool = True,
+    use_tensor_head: bool = True,
     tensor_alpha_init: float = 0.1,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -55,8 +57,10 @@ def benchmark_model(
         modular=modular,
         use_tensor_stem=use_tensor_stem,
         use_tensor_c2psa=use_tensor_c2psa,
+        use_tensor_fpn=use_tensor_fpn,
         use_tensor_p2=use_tensor_p2,
         use_tensor_neck=use_tensor_neck,
+        use_tensor_head=use_tensor_head,
         tensor_alpha_init=tensor_alpha_init,
     ).to(device)
     x = torch.rand(1, 3, img_size, img_size, device=device)
@@ -111,8 +115,10 @@ if __name__ == "__main__":
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--use_tensor_stem", type=_str2bool, default=True)
     parser.add_argument("--use_tensor_c2psa", type=_str2bool, default=True)
+    parser.add_argument("--use_tensor_fpn", type=_str2bool, default=True)
     parser.add_argument("--use_tensor_p2", type=_str2bool, default=True)
     parser.add_argument("--use_tensor_neck", type=_str2bool, default=True)
+    parser.add_argument("--use_tensor_head", type=_str2bool, default=True)
     parser.add_argument("--tensor_alpha_init", type=float, default=0.1)
     args = parser.parse_args()
 
@@ -129,7 +135,9 @@ if __name__ == "__main__":
             iters=args.iters,
             use_tensor_stem=args.use_tensor_stem,
             use_tensor_c2psa=args.use_tensor_c2psa,
+            use_tensor_fpn=args.use_tensor_fpn,
             use_tensor_p2=args.use_tensor_p2,
             use_tensor_neck=args.use_tensor_neck,
+            use_tensor_head=args.use_tensor_head,
             tensor_alpha_init=args.tensor_alpha_init,
         )

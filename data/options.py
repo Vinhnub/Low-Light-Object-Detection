@@ -225,19 +225,31 @@ def option():
         "--use_tensor_c2psa",
         type=_str2bool,
         default=True,
-        help="TensorGuard Pillar 2: StructureGuidedC2PSA at L10 C2PSA (signed coherence key bias + glare floor + orientation Q-K affinity + unified foreground gain, default: True)",
+        help="TensorGuard Pillar 3a: StructureGuidedC2PSA at L10 C2PSA (signed coherence key bias + glare floor + orientation Q-K affinity + D5 dark pyramid, default: True)",
+    )
+    parser.add_argument(
+        "--use_tensor_fpn",
+        type=_str2bool,
+        default=True,
+        help="TensorGuard Pillar 3b: TopDownFPNBridge at L13 F_P4 (40x40) fusing ParallelDarkVisionPyramid D4 before N3 & N4 (default: True)",
     )
     parser.add_argument(
         "--use_tensor_p2",
         type=_str2bool,
         default=True,
-        help="TensorGuard Pillar 3: AnisotropicTensorP2Bridge L2 160x160 -> L16 N3 80x80 (Weickert 4-way steerable anisotropic PDE + Z_tensor + z-standardized Pearson Cross-Attention, default: True)",
+        help="TensorGuard Pillar 3c: AnisotropicTensorP2Bridge L2 160x160 -> L16 N3 80x80 (Weickert 4-way steerable anisotropic PDE + D3 + max/avg cues + Pearson Cross-Attention, default: True)",
     )
     parser.add_argument(
         "--use_tensor_neck",
         type=_str2bool,
         default=True,
-        help="TensorGuard Pillar 4: AnisotropicTensorPANNeck 4-way steerable orientation fusion at N4/N5 (reusing Z_tensor, default: True)",
+        help="TensorGuard Pillar 3d: AnisotropicTensorPANNeck 4-way steerable dark-context fusion at N4/N5 (reusing D4/D5, default: True)",
+    )
+    parser.add_argument(
+        "--use_tensor_head",
+        type=_str2bool,
+        default=True,
+        help="TensorGuard Pillar 4: TaskAlignedContextHead inside Detect (Cross-Scale Global Scene Prototypes across [N3,N4,N5] + Bidirectional Box<->Cls alignment, 100%% COCO compatible, default: True)",
     )
     parser.add_argument(
         "--tensor_alpha_init",
