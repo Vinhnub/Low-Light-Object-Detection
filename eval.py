@@ -112,10 +112,8 @@ def build_eval_model(
     _valid_tensor_keys = {
         "use_tensor_stem",
         "use_tensor_c2psa",
-        "use_tensor_fpn",
         "use_tensor_p2",
         "use_tensor_neck",
-        "use_tensor_head",
         "tensor_alpha_init",
     }
     extra_kwargs = {}

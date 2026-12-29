@@ -54,14 +54,11 @@ from .tensor_guard import (
     AnisotropicTensorPANNeck,
     AnscombeToneNormalizer,
     LayerNorm2d,
-    ParallelDarkVisionPyramid,
     ScaleTensorFusion,
     SteerableAnisoConv,
     StructureGuidedC2PSA,
     StructureTensorCueExtractor,
-    TaskAlignedContextHead,
     TensorStemBNAligner,
-    TopDownFPNBridge,
 )
 from .utils import (
     PRETRAINED_URLS,
@@ -161,13 +158,10 @@ __all__ = [
     "StructureTensorCueExtractor",
     "SteerableAnisoConv",
     "AnscombeToneNormalizer",
-    "ParallelDarkVisionPyramid",
     "StructureGuidedC2PSA",
-    "TopDownFPNBridge",
     "AnisotropicTensorP2Bridge",
     "ScaleTensorFusion",
     "AnisotropicTensorPANNeck",
-    "TaskAlignedContextHead",
     "TensorStemBNAligner",
     # Heads & Models
     "YOLOV11_SCALES",

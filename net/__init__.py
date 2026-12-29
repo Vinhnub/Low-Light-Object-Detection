@@ -117,10 +117,8 @@ def build_yolo_model(
     end2end: Optional[bool] = None,
     use_tensor_stem: Optional[bool] = None,
     use_tensor_c2psa: Optional[bool] = None,
-    use_tensor_fpn: Optional[bool] = None,
     use_tensor_p2: Optional[bool] = None,
     use_tensor_neck: Optional[bool] = None,
-    use_tensor_head: Optional[bool] = None,
     tensor_alpha_init: Optional[float] = None,
 ) -> nn.Module:
     """
@@ -141,14 +139,10 @@ def build_yolo_model(
                 kwargs["use_tensor_stem"] = use_tensor_stem
             if use_tensor_c2psa is not None:
                 kwargs["use_tensor_c2psa"] = use_tensor_c2psa
-            if use_tensor_fpn is not None:
-                kwargs["use_tensor_fpn"] = use_tensor_fpn
             if use_tensor_p2 is not None:
                 kwargs["use_tensor_p2"] = use_tensor_p2
             if use_tensor_neck is not None:
                 kwargs["use_tensor_neck"] = use_tensor_neck
-            if use_tensor_head is not None:
-                kwargs["use_tensor_head"] = use_tensor_head
             if tensor_alpha_init is not None:
                 kwargs["tensor_alpha_init"] = tensor_alpha_init
             return Yolov11.DetectionModel(**kwargs)
@@ -168,14 +162,10 @@ def build_yolo_model(
             kwargs["use_tensor_stem"] = use_tensor_stem
         if use_tensor_c2psa is not None:
             kwargs["use_tensor_c2psa"] = use_tensor_c2psa
-        if use_tensor_fpn is not None:
-            kwargs["use_tensor_fpn"] = use_tensor_fpn
         if use_tensor_p2 is not None:
             kwargs["use_tensor_p2"] = use_tensor_p2
         if use_tensor_neck is not None:
             kwargs["use_tensor_neck"] = use_tensor_neck
-        if use_tensor_head is not None:
-            kwargs["use_tensor_head"] = use_tensor_head
         if tensor_alpha_init is not None:
             kwargs["tensor_alpha_init"] = tensor_alpha_init
     return builder(**kwargs)
