@@ -733,6 +733,9 @@ class BaseModel(nn.Module):
         neck_idx = getattr(self, "_tensor_neck_idx", ())
 
         cues_q: Optional[torch.Tensor] = None
+        grad_160: Optional[torch.Tensor] = None
+        raw_x: Optional[torch.Tensor] = None
+        norm_x: Optional[torch.Tensor] = None
         p_global: Optional[torch.Tensor] = None
         z_tensor: Optional[torch.Tensor] = None
         neck_pyr: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
@@ -740,10 +743,12 @@ class BaseModel(nn.Module):
         if tensor_extractor is not None:
             raw_x = x
             cues_raw = tensor_extractor(raw_x)
+            grad_160 = tensor_extractor.last_grad_160
             if tensor_stem is not None:
                 x = tensor_stem(raw_x, cues_raw, valid_mask=tensor_extractor.last_valid_mask)
+            norm_x = x
             if tensor_c2psa is not None or tensor_p2 is not None or tensor_neck is not None:
-                post_cues = tensor_extractor.extract_post_stem_cues(raw_x, x, cues_raw.shape[-2:])
+                post_cues = tensor_extractor.extract_post_stem_cues(raw_x, norm_x, cues_raw.shape[-2:])
                 cues_q = torch.cat((cues_raw, post_cues), dim=1)
             else:
                 cues_q = cues_raw
@@ -757,7 +762,7 @@ class BaseModel(nn.Module):
                     else [x if j == -1 else y[j] for j in m.f]
                 )
             if isinstance(m, C2PSA) and tensor_c2psa is not None and cues_q is not None:
-                x, p_global = tensor_c2psa(m, x, cues_q)
+                x, p_global = tensor_c2psa(m, x, cues_q, raw_img=raw_x, norm_img=norm_x)
             else:
                 x = m(x)
 
@@ -768,7 +773,9 @@ class BaseModel(nn.Module):
                 and 0 <= p2_src_idx < len(y)
                 and y[p2_src_idx] is not None
             ):
-                x, z_tensor = tensor_p2(x, y[p2_src_idx], cues_q, p_global=p_global)
+                x, z_tensor = tensor_p2(
+                    x, y[p2_src_idx], cues_q, grad_160=grad_160, p_global=p_global
+                )
 
             if tensor_neck is not None and cues_q is not None and m.i in neck_idx:
                 scale_idx = neck_idx.index(m.i)
@@ -1213,6 +1220,8 @@ class YOLOv11Backbone(nn.Module):
         x: torch.Tensor,
         tensor_c2psa: Optional[StructureGuidedC2PSA] = None,
         cues_q: Optional[torch.Tensor] = None,
+        raw_img: Optional[torch.Tensor] = None,
+        norm_img: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)      # P1/2
         p2 = self.stage1(x)   # P2/4
@@ -1222,7 +1231,9 @@ class YOLOv11Backbone(nn.Module):
         self._last_p_global = None
         if tensor_c2psa is not None and cues_q is not None:
             p5 = self.stage4[2](self.stage4[1](self.stage4[0](p4)))
-            p5, p_glob = tensor_c2psa(self.stage4[3], p5, cues_q)
+            p5, p_glob = tensor_c2psa(
+                self.stage4[3], p5, cues_q, raw_img=raw_img, norm_img=norm_img
+            )
             self._last_p_global = p_glob
         else:
             p5 = self.stage4(p4)  # P5/32
@@ -1273,6 +1284,7 @@ class YOLOv11Neck(nn.Module):
         features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         p2: Optional[torch.Tensor] = None,
         cues_q: Optional[torch.Tensor] = None,
+        grad_160: Optional[torch.Tensor] = None,
         p_global: Optional[torch.Tensor] = None,
         tensor_p2: Optional[AnisotropicTensorP2Bridge] = None,
         tensor_neck: Optional[AnisotropicTensorPANNeck] = None,
@@ -1285,7 +1297,7 @@ class YOLOv11Neck(nn.Module):
 
         z_tensor: Optional[torch.Tensor] = None
         if tensor_p2 is not None and p2 is not None and cues_q is not None:
-            n3, z_tensor = tensor_p2(n3, p2, cues_q, p_global=p_global)
+            n3, z_tensor = tensor_p2(n3, p2, cues_q, grad_160=grad_160, p_global=p_global)
 
         neck_pyr: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         if tensor_neck is not None and cues_q is not None:
@@ -1442,27 +1454,35 @@ class YOLOv11(nn.Module):
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
         cues_q: Optional[torch.Tensor] = None
+        grad_160: Optional[torch.Tensor] = None
+        raw_x: Optional[torch.Tensor] = None
+        norm_x: Optional[torch.Tensor] = None
         if self.tensor_extractor is not None:
             raw_x = x
             cues_raw = self.tensor_extractor(raw_x)
+            grad_160 = self.tensor_extractor.last_grad_160
             if self.tensor_stem is not None:
                 x = self.tensor_stem(raw_x, cues_raw, valid_mask=self.tensor_extractor.last_valid_mask)
+            norm_x = x
             if (
                 self.tensor_c2psa is not None
                 or self.tensor_p2 is not None
                 or self.tensor_neck is not None
             ):
                 post_cues = self.tensor_extractor.extract_post_stem_cues(
-                    raw_x, x, cues_raw.shape[-2:]
+                    raw_x, norm_x, cues_raw.shape[-2:]
                 )
                 cues_q = torch.cat((cues_raw, post_cues), dim=1)
             else:
                 cues_q = cues_raw
-        backbone_feats = self.backbone(x, tensor_c2psa=self.tensor_c2psa, cues_q=cues_q)
+        backbone_feats = self.backbone(
+            x, tensor_c2psa=self.tensor_c2psa, cues_q=cues_q, raw_img=raw_x, norm_img=norm_x
+        )
         neck_feats = self.neck(
             backbone_feats,
             p2=self.backbone._last_p2,
             cues_q=cues_q,
+            grad_160=grad_160,
             p_global=self.backbone._last_p_global,
             tensor_p2=self.tensor_p2,
             tensor_neck=self.tensor_neck,

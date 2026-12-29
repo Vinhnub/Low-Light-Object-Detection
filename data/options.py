@@ -206,20 +206,26 @@ def option():
     parser.add_argument(
         "--tensor_bn_align_weight",
         type=float,
-        default=0.12,
-        help="Stage-1 frozen-BN self-alignment weight on L0-L2 when --use_tensor_stem is True (active ONLY during freeze_epochs to eliminate unfreeze shock; 0 disables, default: 0.12)",
+        default=0.15,
+        help="Stage-1 frozen-BN self-alignment weight on L0-L2 when --use_tensor_stem is True (active ONLY during freeze_epochs to eliminate unfreeze shock; 0 disables, default: 0.15 matching S7)",
     )
     parser.add_argument(
         "--tensor_tv_weight",
         type=float,
         default=0.05,
-        help="Smoothness TV regularization weight on low-res Anscombe/Naka-Rushton tone maps when --use_tensor_stem is True (0 disables, default: 0.05)",
+        help="Smoothness TV regularization weight on low-res Anscombe/Naka-Rushton tone maps when --use_tensor_stem is True (0 disables, default: 0.05 matching S7)",
+    )
+    parser.add_argument(
+        "--tensor_edge_weight",
+        type=float,
+        default=0.15,
+        help="Edge orientation & one-sided sharpness preservation regularization weight for AnscombeToneNormalizer (0 disables, default: 0.15 matching S7)",
     )
     parser.add_argument(
         "--tensor_stem_lr_mult",
         type=float,
-        default=4.0,
-        help="Initial LR multiplier for AnscombeToneNormalizer during Stage-1 freeze (rescaled by --unfreeze_isp_lr_mult at unfreeze, default: 4.0)",
+        default=5.0,
+        help="Initial LR multiplier for AnscombeToneNormalizer during Stage-1 freeze (rescaled by --unfreeze_isp_lr_mult at unfreeze, default: 5.0 matching S7)",
     )
     parser.add_argument(
         "--use_tensor_c2psa",
