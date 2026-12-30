@@ -722,7 +722,7 @@ if __name__ == "__main__":
     )
     if bn_aligner is not None:
         print(
-            f"===> [TensorGuard v3] TensorStemBNAligner hooked {bn_aligner.num_hooks} L0-L2 BNs "
+            f"===> [TensorGuard v4] TensorStemBNAligner hooked {bn_aligner.num_hooks} L0-L2 BNs "
             f"(w={opt.tensor_bn_align_weight}, tv_w={opt.tensor_tv_weight}, edge_w={opt.tensor_edge_weight}, "
             f"active during Stage-1 freeze Ep 1..{opt.freeze_epochs})."
         )
@@ -798,7 +798,7 @@ if __name__ == "__main__":
             f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
         )
         f.write(
-            f"tensor_guard_v3: stem={opt.use_tensor_stem} "
+            f"tensor_guard_v4: stem={opt.use_tensor_stem} "
             f"(bn_align_w={opt.tensor_bn_align_weight}, tv_w={opt.tensor_tv_weight}, "
             f"edge_w={opt.tensor_edge_weight}, stem_lr_mult={opt.tensor_stem_lr_mult}) | "
             f"c2psa={opt.use_tensor_c2psa} | p2={opt.use_tensor_p2} | "

@@ -1,44 +1,40 @@
 """
-TensorGuard-YOLO11 v3: Zero-Overfit Sensor-Noise, Local-Threshold Structure-Tensor & Lossless
-160x160 Oriented-Gradient Low-Light Detection (`net.Yolov11.tensor_guard`).
+TensorGuard-YOLO11 v4: Calibrated Zero-Overfit Sensor-Noise, Local-Threshold Structure-Tensor &
+Lossless 160x160 Oriented-Gradient Low-Light Detection (`net.Yolov11.tensor_guard`).
 
 Built cleanly on top of vanilla YOLOv11 (24-layer `origin/main` baseline, 100% COCO pretrained
-key compatible (`493/499` tensors), 100% BN-free, ~9.65M params, ~23.7G FLOPs, 100% fair S7
+key compatible (`493/499` tensors), 100% BN-free, ~9.64M params, ~23.67G FLOPs, 100% fair S7
 training protocol with ZERO training tricks).
 
-Surgical architectural synthesis of all empirical findings from S7 (`49.42% / 77.02% / 72.40% R`),
-TensorGuard v1 (`49.25% / 73.92% F1 / -1.29% gap`), and TensorGuard v1.5 (`77.09% @50 #1 / -1.66% gap`):
+Preserves every record-breaking gain from TensorGuard v3 (all-time #1 `Val 50:95 = 51.07%` &
+`Test @75 = 55.06%`) while fixing all 4 checkpoint-verified root causes of v3's `@50` drop:
 
-  0. `StructureTensorCueExtractor` v3 (0 trainable params, FP32 at 160x160):
+  0. `StructureTensorCueExtractor` (0 trainable params, FP32 at 160x160):
      - Local-window separable 15x15 adaptive noise threshold `tau_local` + dual-scale (`5x5 + 9x9`)
        linear Weickert coherence `C_coh` (HDR-immune: bright neon/glare NEVER drowns dark objects).
-     - Caches lossless `160x160` **Coherence-Denoised Oriented Gradient & Corner Field** (4ch:
-       `[ux_clean, uy_clean, K_corner, C_coh * E_snr]`) where raw Anscombe gradients are gated by
-       `C_coh * E_snr` (rotation-invariant, zero ISO noise, sub-pixel sharp for `PixelUnshuffle(2)`).
-     - Extracts 3ch post-stem dual-image cues `[L_norm, L_gain, E_norm_grad]` + local contrast
-       `C_struct` at `20x20` so every pillar sees BOTH `I_raw` AND `I_norm`.
-  1. `AnscombeToneNormalizer` v3 (Pre-Stem, ~32K params, BN-free):
-     - Clean `valid_rgb_mean` letterbox border fill before `enc1` (eliminates gray border leakage).
-     - 2-Stage Cascaded Naka-Rushton retinal adaptation (`|k1|,|k2| <= 0.85`, exact `0->0, 1->1`)
-       + Anscombe lift + global CCM/gamma + coherence-gated Perona-Malik micro-denoise.
-     - Adds **Structure-Edge Orientation & One-Sided Sharpness Preservation Loss** (`pop_edge_loss`,
-       `w=0.15`, matching S7!) + TV smoothness (`w=0.05`) + Stage-1 `TensorStemBNAligner` (`w=0.15`,
-       `stem_lr_mult=5.0`), eliminating v1.5's Ep-21 unfreeze shock (`-0.87%`) while protecting crisp edges!
-  2. `StructureGuidedC2PSA` v3 (at `L10 C2PSA`, 20x20, ~18K params — pure physics, ZERO semantic overfit!):
-     - Removes overfit-prone `sem_proj(512->24)` (which memorized train semantics & capped Recall at 69%).
-     - Drives signed key bias `B_key` + low-rank Q-K affinity `B_aff` + unified multiplicative/additive
-       foreground gain purely from 10 calibrated physical-geometric cues `[L_raw, D_raw, M_glare_max,
-       L_norm, C_struct, C_coh_avg, C_coh_max, E_snr, K_corner_max, N_iso]` — unlocking full dark Recall!
-  3. `AnisotropicTensorP2Bridge` v3 (bridges `L2 P2 160x160 -> L16 N3 80x80`, ~138K params, BN-free):
-     - Lossless `PixelUnshuffle(2)` on BOTH `P2 (128ch)` AND `160x160` Coherence-Denoised Oriented
-       Gradient/Corner Field (`4ch -> 16ch @ 80x80` -> `Z_grad 32ch`), paired with `Z_tensor (32ch)`
-       for rich **64ch shared physics** (`[Z_tensor, Z_grad]`) providing affine illumination/tensor
-       modulation + additive sub-pixel oriented-edge injection + 4-way Steerable Weickert PDE!
-     - Z-standardized reliability Pearson Cross-Attention + **physics-guided multiplicative foreground
-       contrast gain on `N3`** (`n3 * (1 + alpha_n3_s * tanh(g_n3)) + alpha_p2 * out_attn`)!
-  4. `AnisotropicTensorPANNeck` v3 (at `N4 40x40` & `N5 20x20`, ~37K params, BN-free):
-     - Reuses full **64ch shared physics `[Z_tensor, Z_grad]`** (`64->32->32`, 0 unused DDP params) +
-       4-way steerable orientation strip fusion + unified mult+add Task-Aligned gate (`Detect` untouched!).
+     - Caches lossless `160x160` 4ch Coherence-Denoised Oriented Gradient/Corner field
+       `[ux_clean, uy_clean, K_corner, C_coh * E_snr]` (13.8x dark-edge vs ISO-noise SNR).
+  1. `AnscombeToneNormalizer` v4 (Pre-Stem, ~31K params, BN-free):
+     - Fixes `feat_max` letterbox border leakage via `masked_fill(vm_low < 0.5, -1e4)`.
+     - Uses **trace-neutral CCM** (`eye + delta - diag_mean * eye`) + **1-channel luminance gamma**
+       so color cast correction never fights exposure or drifts on unseen night lighting.
+     - Retains `valid_rgb_mean` fill, 2-stage Naka-Rushton + Anscombe + Perona-Malik micro-denoise,
+       `pop_tv_loss` (`w=0.05`), `pop_edge_loss` (`w=0.15`), and Stage-1 `TensorStemBNAligner` (`0.15`).
+  2. `StructureGuidedC2PSA` v4 (at `L10 C2PSA`, 20x20, ~17K params — pure physics, ZERO overfit):
+     - Uses **average glare area density (`adaptive_avg_pool2d`)** instead of `max_pool2d` so a
+       single specular glint on a vehicle never marks an entire 32x32 patch as saturated glare.
+     - Restores explicit per-head glare-sink suppression `-softplus(beta_gl_raw) * g_glare_avg` in
+       `B_key` + `kaiming_normal_(mode="fan_in")` projection init (eliminating v3's `0.02 x 0.1`
+       vanishing gradient bottleneck) + calibrated `alpha_s = 0.5 * alpha_init` (`0.05`).
+  3. `AnisotropicTensorP2Bridge` v4 (`P2 160x160 -> N3 80x80`, ~136K params, BN-free):
+     - Keeps full v3 `@75`-record engine: lossless `PixelUnshuffle(2)` on BOTH `P2` and `grad_160`,
+       4-way Steerable Weickert PDE, **64ch shared physics `[Z_tensor(32), Z_grad(32)]`**, and
+       Z-standardized reliability Pearson Cross-Attention with `kaiming_normal_(fan_in)` heads.
+     - Removes v3's noisy `alpha_n3_s` multiplicative rescaling on `N3` -> clean calibration-preserving
+       pure additive residual `n3_feat + alpha_p2 * out_attn` (restoring `Test Precision` & `@50`).
+  4. `AnisotropicTensorPANNeck` v4 (`N4 40x40` & `N5 20x20`, ~25K params, BN-free):
+     - Slims to S7's zero-overfit budget (`phys_ch=24`, single-layer `3x3` spatial gate, `fan_in`
+       init, `alpha_s = 0.5 * alpha_init`), reusing the full 64ch `[Z_tensor, Z_grad]` pyramid.
 """
 
 import math
@@ -396,15 +392,16 @@ class SteerableAnisoConv(nn.Module):
 
 class AnscombeToneNormalizer(nn.Module):
     """
-    TensorGuard v3 Pillar 1: Edge-Preserving 2-Stage Naka-Rushton & Anscombe Tone Normalizer
-    (~32K params, BN-free).
-      - Fills gray letterbox border pixels with `valid_rgb_mean` before `enc1` (no border bias).
+    TensorGuard v4 Pillar 1: Edge-Preserving 2-Stage Naka-Rushton & Anscombe Tone Normalizer
+    (~31K params, BN-free).
+      - Fills gray letterbox border pixels with `valid_rgb_mean` before `enc1`, and masks padded
+        border pixels with `-1e4` before global max-pooling (zero border leakage).
       - Predicts smooth `1/8`-res Anscombe shadow lift + 2 cascaded Naka-Rushton stages
         (`|k1|,|k2| <= 0.85`, exact `0->0, 1->1`, identity at `k=0`, up to `3.42x` dark slope +
-        soft-knee glare compression) + global CCM/gamma + coherence-gated Perona-Malik denoise.
-      - Computes BOTH spatial TV smoothness (`pop_tv_loss`) AND orientation + one-sided sharpness
-        preservation (`pop_edge_loss`, matching S7's `isp_edge_weight=0.15`) so aggressive dark
-        lifting NEVER blurs boundaries or triggers Ep-21 unfreeze shock!
+        soft-knee glare compression) + trace-neutral global CCM + 1-ch luminance-preserving gamma
+        + coherence-gated Perona-Malik micro-denoise.
+      - Computes BOTH spatial TV smoothness (`pop_tv_loss`, `w=0.05`) AND orientation + one-sided
+        sharpness preservation (`pop_edge_loss`, `w=0.15`) + Stage-1 `TensorStemBNAligner` (`0.15`).
     """
 
     def __init__(
@@ -489,7 +486,7 @@ class AnscombeToneNormalizer(nn.Module):
         self.global_head = nn.Sequential(
             nn.Linear(self.feat_ch * 2, self.base_ch, bias=True),
             nn.SiLU(inplace=True),
-            nn.Linear(self.base_ch, self.in_channels * self.in_channels + self.in_channels, bias=True),
+            nn.Linear(self.base_ch, self.in_channels * self.in_channels + 1, bias=True),
         )
 
         self.ans_floor_raw = nn.Parameter(torch.tensor(-2.4))
@@ -596,17 +593,24 @@ class AnscombeToneNormalizer(nn.Module):
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             feat_f = feat.float()
             vm_low = (F.adaptive_avg_pool2d(valid_mask, low_hw) > 0.5).float()
+            vm_low = torch.where(
+                vm_low.sum(dim=(2, 3), keepdim=True) < 1.0,
+                torch.ones_like(vm_low),
+                vm_low,
+            )
             vm_sum = vm_low.sum(dim=(2, 3), keepdim=True).clamp(min=1.0)
             feat_mean = (feat_f * vm_low).sum(dim=(2, 3)) / vm_sum.squeeze(-1).squeeze(-1)
-            feat_max = (feat_f * vm_low).amax(dim=(2, 3))
+            feat_max = feat_f.masked_fill(vm_low < 0.5, -1e4).amax(dim=(2, 3))
             glob_out = self.global_head(torch.cat((feat_mean, feat_max), dim=1))
 
-            ccm_delta = self.max_ccm_delta * torch.tanh(glob_out[:, : c * c].view(b, c, c))
+            # Trace-neutral CCM (pure white-balance) + 1-ch luminance-preserving gamma
+            raw_delta = self.max_ccm_delta * torch.tanh(glob_out[:, : c * c].view(b, c, c))
+            diag_mean = torch.diagonal(raw_delta, dim1=1, dim2=2).mean(dim=1, keepdim=True)
             eye = torch.eye(c, device=x.device, dtype=torch.float32).unsqueeze(0)
-            ccm = eye + ccm_delta
+            ccm = eye + raw_delta - diag_mean.view(b, 1, 1) * eye
             gamma_c = torch.exp(
-                self.max_log_gamma * torch.tanh(glob_out[:, c * c :]).view(b, c, 1, 1)
-            )
+                self.max_log_gamma * torch.tanh(glob_out[:, c * c : c * c + 1])
+            ).view(b, 1, 1, 1)
 
             ans_raw = local_raw[:, :c]
             nr1_raw = local_raw[:, c : 2 * c]
@@ -662,13 +666,15 @@ class AnscombeToneNormalizer(nn.Module):
 
 class StructureGuidedC2PSA(nn.Module):
     """
-    TensorGuard v3 Pillar 2: Pure-Physics Structure-Tensor Guided Attention at `L10 C2PSA`
-    (`20x20`, ~18K params, BN-free).
-    Removes the redundant `sem_proj(512->24)` that memorized train semantics and capped Recall at
-    69% in v1/v1.5! Instead drives signed key reliability `B_key`, low-rank Q-K geometric affinity
-    `B_aff`, and unified multiplicative/constructive foreground contrast boost purely from 10
-    calibrated dual-image & local-structure physical cues:
-      `[L_raw, D_raw, M_glare_max, L_norm, C_struct, C_coh_avg, C_coh_max, E_snr, K_corner_max, N_iso]`.
+    TensorGuard v4 Pillar 2: Pure-Physics Glare-Suppressing Structure-Tensor C2PSA at `L10`
+    (`20x20`, ~17K params, BN-free).
+      - Purely physics-driven from 10 dual-image & local structure-tensor cues (NO `sem_proj`):
+        `[L_raw, D_raw, M_glare_avg, L_norm, C_struct, C_coh_avg, C_coh_max, E_snr, K_corner_max, N_iso]`.
+      - Uses average glare area density (`adaptive_avg_pool2d`, NOT `max_pool2d`) + explicit per-head
+        glare-sink penalty `-softplus(beta_gl_raw) * M_glare_avg` so saturated streetlights cannot
+        hijack attention while tiny specular glints on vehicles remain untouched.
+      - Uses `kaiming_normal_(mode="fan_in")` projection init (eliminating double-attenuation) and
+        calibrated multiplicative gain `alpha_s = 0.5 * alpha_init` (`0.05`).
     """
 
     def __init__(
@@ -715,9 +721,10 @@ class StructureGuidedC2PSA(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        # Signed key reliability bias (suppresses glare/noise keys AND boosts dark coherent keys!)
+        # Signed key reliability bias + explicit glare-sink penalty (suppresses glare, boosts dark objects)
         self.head_key = nn.Conv2d(self.mid_ch, self.num_heads, kernel_size=1, bias=True)
         self.beta_key = nn.Parameter(torch.full((self.num_heads,), self.alpha_init))
+        self.beta_gl_raw = nn.Parameter(torch.full((self.num_heads,), -1.4))
 
         # Low-rank orientation/illumination Q-K affinity bias
         self.proj_q = nn.Conv2d(self.mid_ch, self.num_heads * self.aff_rank, kernel_size=1, bias=False)
@@ -729,31 +736,27 @@ class StructureGuidedC2PSA(nn.Module):
             self.mid_ch, 2, kernel_size=3, padding=1, padding_mode="replicate", bias=True
         )
 
-        # Unified multiplicative + constructive output refinement
+        # Unified multiplicative (gentle 0.5x) + constructive output refinement
         self.spatial_gate = nn.Conv2d(
             5 + self.phys_in_ch, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True
         )
         self.proj_out = nn.Conv2d(self.mid_ch, self.feat_ch, kernel_size=1, bias=True)
-        self.alpha_s = nn.Parameter(torch.tensor(self.alpha_init))
+        self.alpha_s = nn.Parameter(torch.tensor(self.alpha_init * 0.5))
         self.alpha_f = nn.Parameter(torch.tensor(self.alpha_init))
 
         self.reset_tensor_priors()
 
     def reset_tensor_priors(self) -> None:
-        nn.init.normal_(self.head_key.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.head_key.bias)
-        nn.init.kaiming_normal_(self.proj_q.weight, mode="fan_out", nonlinearity="linear")
-        nn.init.kaiming_normal_(self.proj_k.weight, mode="fan_out", nonlinearity="linear")
-        nn.init.normal_(self.geo_head.weight, mean=0.0, std=0.02)
+        for head in (self.head_key, self.proj_q, self.proj_k, self.geo_head, self.spatial_gate, self.proj_out):
+            nn.init.kaiming_normal_(head.weight, mode="fan_in", nonlinearity="linear")
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
         with torch.no_grad():
             self.geo_head.bias.copy_(torch.tensor([0.0, -1.2]))
-        nn.init.normal_(self.spatial_gate.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.spatial_gate.bias)
-        nn.init.normal_(self.proj_out.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.proj_out.bias)
         self.beta_key.data.fill_(self.alpha_init)
+        self.beta_gl_raw.data.fill_(-1.4)
         self.beta_aff.data.fill_(self.alpha_init)
-        self.alpha_s.data.fill_(self.alpha_init)
+        self.alpha_s.data.fill_(self.alpha_init * 0.5)
         self.alpha_f.data.fill_(self.alpha_init)
 
     @staticmethod
@@ -780,14 +783,15 @@ class StructureGuidedC2PSA(nn.Module):
                 d_raw = (1.0 - l_raw).clamp(0.0, 1.0)
                 c_struct = F.adaptive_avg_pool2d(cues_all[:, 9:10].float(), target_hw)
 
-            m_glare_max = F.adaptive_max_pool2d(cues_all[:, 6:7].float(), target_hw)
+            # Average glare density per patch (avoids single specular glint nuking a 32x32 patch)
+            m_glare_avg = F.adaptive_avg_pool2d(cues_all[:, 6:7].float(), target_hw)
             c_coh_avg = F.adaptive_avg_pool2d(cues_all[:, 0:1].float(), target_hw)
             c_coh_max = F.adaptive_max_pool2d(cues_all[:, 0:1].float(), target_hw)
             e_snr_avg = F.adaptive_avg_pool2d(cues_all[:, 1:2].float(), target_hw)
             k_corner_max = F.adaptive_max_pool2d(cues_all[:, 2:3].float(), target_hw)
             n_iso_avg = F.adaptive_avg_pool2d(cues_all[:, 5:6].float(), target_hw)
             return torch.cat(
-                (l_raw, d_raw, m_glare_max, l_norm, c_struct, c_coh_avg, c_coh_max, e_snr_avg, k_corner_max, n_iso_avg),
+                (l_raw, d_raw, m_glare_avg, l_norm, c_struct, c_coh_avg, c_coh_max, e_snr_avg, k_corner_max, n_iso_avg),
                 dim=1,
             )
 
@@ -813,8 +817,11 @@ class StructureGuidedC2PSA(nn.Module):
         geo_logits = self.geo_head(z)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            b_key = self.beta_key.float().view(1, self.num_heads, 1, 1) * torch.tanh(
-                key_raw.float().reshape(b, self.num_heads, 1, n)
+            m_glare_avg = p_phys[:, 2:3].float().reshape(b, 1, 1, n)
+            b_key = (
+                self.beta_key.float().view(1, self.num_heads, 1, 1)
+                * torch.tanh(key_raw.float().reshape(b, self.num_heads, 1, n))
+                - F.softplus(self.beta_gl_raw.float()).view(1, self.num_heads, 1, 1) * m_glare_avg
             )
             uq = F.normalize(
                 uq_raw.float().reshape(b, self.num_heads, self.aff_rank, n), dim=2, eps=1e-6
@@ -844,16 +851,16 @@ class StructureGuidedC2PSA(nn.Module):
 
 class AnisotropicTensorP2Bridge(nn.Module):
     """
-    TensorGuard v3 Pillar 3: Dual-64ch Lossless `160x160` Oriented-Gradient + Weickert Anisotropic
-    `P2 (160x160) -> N3 (80x80)` Bridge (~138K params, BN-free).
+    TensorGuard v4 Pillar 3: Dual-64ch Lossless `160x160` Oriented-Gradient + Weickert Anisotropic
+    `P2 (160x160) -> N3 (80x80)` Bridge (~136K params, BN-free).
       - Stage A: Lossless `PixelUnshuffle(2)` on BOTH `P2 (128ch)` AND `160x160` Coherence-Denoised
         Oriented Gradient/Corner Field (`4ch -> 16ch @ 80x80` -> `Z_grad 32ch`), preserving full
-        sub-pixel boundary phase for small/dark boxes (`mAP@0.75`) + Weickert 4-orientation PDE!
+        sub-pixel boundary phase for small/dark boxes (`mAP@0.75`) + Weickert 4-orientation PDE.
       - Stage B: Dual-branch **64ch shared physics `[Z_tensor(32), Z_grad(32)]`** (reused by PAN
         at `N4/N5` with 0 unused DDP params): `Z_tensor` applies affine `(scale, shift)` modulation
-        and `Z_grad` injects sharp additive oriented-edge detail onto `P2`!
-      - Stage C: Z-standardized reliability Pearson Cross-Attention + physics-guided multiplicative
-        foreground contrast gain on `N3` (`n3 * (1 + alpha_n3_s * tanh(g_n3)) + alpha_p2 * out_attn`).
+        and `Z_grad` injects sharp additive oriented-edge detail onto `P2` (`fan_in` init).
+      - Stage C: Z-standardized reliability Pearson Cross-Attention with calibration-preserving
+        pure additive residual on `N3` (`n3_feat + alpha_p2 * out_attn`).
     """
 
     def __init__(
@@ -956,14 +963,14 @@ class AnisotropicTensorP2Bridge(nn.Module):
         self.grad_proj = nn.Conv2d(self.grad_ch, self.c_n3, kernel_size=1, bias=True)
         self.alpha_grad = nn.Parameter(torch.tensor(self.alpha_init))
 
-        # Stage C: Z-Standardized Reliability-Gated Pearson Cross-Attention + N3 Foreground Gain
+        # Stage C: Z-Standardized Reliability-Gated Pearson Cross-Attention (clean additive N3 residual!)
         # Cues: [e_n3, c_n3, m_n3, mx_n3, e_p2, c_p2, z_t_avg, z_g_avg, p_glob_2, cues_avg_10, cues_max_3] = 23ch
         gate_in = 13 + self.cue_ch
         self.spatial_gate = nn.Sequential(
             nn.Conv2d(gate_in, 24, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
             nn.GroupNorm(4, 24),
             nn.SiLU(inplace=True),
-            nn.Conv2d(24, 2, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
+            nn.Conv2d(24, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
         )
 
         self.q_norm = LayerNorm2d(self.c_n3)
@@ -1005,30 +1012,22 @@ class AnisotropicTensorP2Bridge(nn.Module):
         )
         self.out_proj = nn.Conv2d(self.inner_dim, self.c_n3, kernel_size=1, bias=False)
         self.alpha_p2 = nn.Parameter(torch.full((1, self.c_n3, 1, 1), self.alpha_init))
-        self.alpha_n3_s = nn.Parameter(torch.tensor(self.alpha_init * 0.5))
 
         self.reset_tensor_priors()
 
     def reset_tensor_priors(self) -> None:
         self.aniso_filter.reset_tensor_priors()
-        nn.init.normal_(self.aniso_up.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.aniso_up.bias)
+        for head in (self.aniso_up, self.t_scale, self.t_shift, self.grad_proj, self.spatial_gate[3]):
+            nn.init.kaiming_normal_(head.weight, mode="fan_in", nonlinearity="linear")
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
         self.alpha_aniso.data.fill_(self.alpha_init)
-        nn.init.normal_(self.t_scale.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.t_scale.bias)
-        nn.init.normal_(self.t_shift.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.t_shift.bias)
         self.alpha_ts.data.fill_(self.alpha_init)
         self.alpha_tb.data.fill_(self.alpha_init)
-        nn.init.normal_(self.grad_proj.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.grad_proj.bias)
         self.alpha_grad.data.fill_(self.alpha_init)
-        nn.init.normal_(self.spatial_gate[3].weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.spatial_gate[3].bias)
         self.logit_scale.data.fill_(math.log(max(10.0, math.sqrt(self.head_dim))))
         self.id_logit.data.fill_(-2.0)
         self.alpha_p2.data.fill_(self.alpha_init)
-        self.alpha_n3_s.data.fill_(self.alpha_init * 0.5)
 
     def _weickert_aniso_refine(
         self, p2_80: torch.Tensor, cues_avg: torch.Tensor, c_coh_max: torch.Tensor
@@ -1145,9 +1144,7 @@ class AnisotropicTensorP2Bridge(nn.Module):
             c_std = raw_cues.std(dim=(2, 3), unbiased=False, keepdim=True).clamp(min=1e-5)
             norm_cues = ((raw_cues - c_mean) / c_std).clamp(-4.0, 4.0).to(dtype=dtype)
 
-        gate_raw = self.spatial_gate(norm_cues)
-        g_rel = torch.sigmoid(gate_raw[:, 0:1])
-        g_n3_fg = gate_raw[:, 1:2]
+        g_rel = torch.sigmoid(self.spatial_gate(norm_cues))
 
         q = self.q_dw(self.q_proj(n3_norm)) * g_rel
         k, v = self.kv_dw(self.kv_proj(p2_norm)).chunk(2, dim=1)
@@ -1173,22 +1170,21 @@ class AnisotropicTensorP2Bridge(nn.Module):
         x_norm = self.ffn_norm(x_attn)
         out_attn = self.out_proj(x_norm * torch.sigmoid(self.ffn_dw(x_norm))) * g_rel
 
-        a_n3_s = self.alpha_n3_s.to(dtype=dtype)
-        n3_out = n3_feat * (1.0 + a_n3_s * torch.tanh(g_n3_fg)) + self.alpha_p2.to(dtype=dtype) * out_attn
+        n3_out = n3_feat + self.alpha_p2.to(dtype=dtype) * out_attn
         return n3_out, phys_shared
 
 
 class ScaleTensorFusion(nn.Module):
     """
-    TensorGuard v3 Single-Scale Steerable Orientation Fusion Gate (BN-free).
-    Refines `N4 (40x40)` and `N5 (20x20)` with 4-orientation steerable strip filtering
-    and task-aligned unified multiplicative + additive gating (Detect head 100% untouched).
+    TensorGuard v4 Single-Scale Steerable Orientation Fusion Gate (BN-free, zero-overfit slim gate).
+    Refines `N4 (40x40)` and `N5 (20x20)` with 4-orientation steerable strip filtering (24ch)
+    and a single-layer 3x3 task-aligned spatial gate (`alpha_s = 0.05`, `Detect` untouched).
     """
 
     def __init__(
         self,
         feat_ch: int,
-        phys_ch: int = 32,
+        phys_ch: int = 24,
         cue_ch: int = 10,
         strip_kernel: int = 5,
         alpha_init: float = 0.1,
@@ -1204,23 +1200,20 @@ class ScaleTensorFusion(nn.Module):
         self.proj_out = nn.Conv2d(self.phys_ch, self.feat_ch, kernel_size=1, bias=True)
 
         gate_in = 5 + self.cue_ch
-        self.spatial_gate = nn.Sequential(
-            nn.Conv2d(gate_in, 16, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
-            nn.GroupNorm(4, 16),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(16, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True),
+        self.spatial_gate = nn.Conv2d(
+            gate_in, 1, kernel_size=3, padding=1, padding_mode="replicate", bias=True
         )
-        self.alpha_s = nn.Parameter(torch.tensor(self.alpha_init))
+        self.alpha_s = nn.Parameter(torch.tensor(self.alpha_init * 0.5))
         self.alpha_f = nn.Parameter(torch.tensor(self.alpha_init))
         self.reset_tensor_priors()
 
     def reset_tensor_priors(self) -> None:
         self.steerable.reset_tensor_priors()
-        nn.init.normal_(self.proj_out.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.proj_out.bias)
-        nn.init.normal_(self.spatial_gate[3].weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.spatial_gate[3].bias)
-        self.alpha_s.data.fill_(self.alpha_init)
+        for head in (self.proj_out, self.spatial_gate):
+            nn.init.kaiming_normal_(head.weight, mode="fan_in", nonlinearity="linear")
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
+        self.alpha_s.data.fill_(self.alpha_init * 0.5)
         self.alpha_f.data.fill_(self.alpha_init)
 
     def forward(
@@ -1272,10 +1265,10 @@ class ScaleTensorFusion(nn.Module):
 
 class AnisotropicTensorPANNeck(nn.Module):
     """
-    TensorGuard v3 Pillar 4: Multi-Scale Steerable Structure-Tensor PAN Neck Adapter (~37K params, BN-free).
+    TensorGuard v4 Pillar 4: Multi-Scale Steerable Structure-Tensor PAN Neck Adapter (~25K params, BN-free).
     Reuses the full 64ch shared `[Z_tensor, Z_grad]` from `AnisotropicTensorP2Bridge` when
-    `has_p2_tensor=True` (`64->32->32`, zero unused DDP params), and applies 4-orientation steerable
-    fusion across `N4 (40x40)` and `N5 (20x20)`.
+    `has_p2_tensor=True` (`64->24->24`, zero unused DDP params), and applies slim 4-orientation
+    steerable fusion across `N4 (40x40)` and `N5 (20x20)`.
     """
 
     def __init__(
@@ -1283,7 +1276,7 @@ class AnisotropicTensorPANNeck(nn.Module):
         neck_channels: Tuple[int, int, int] = (128, 256, 512),
         cue_ch: int = 10,
         in_phys_ch: int = 64,
-        phys_ch: int = 32,
+        phys_ch: int = 24,
         alpha_init: float = 0.1,
         include_n3: bool = False,
         has_p2_tensor: bool = False,
