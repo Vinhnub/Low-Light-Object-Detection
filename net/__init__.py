@@ -115,12 +115,28 @@ def build_yolo_model(
     cfg: Optional[str] = None,
     modular: bool = False,
     end2end: Optional[bool] = None,
+    use_mef_stem: bool = False,
+    use_ibn_lora: bool = False,
+    use_dysample: bool = False,
+    use_mef_c2psa: bool = False,
+    use_mef_p2_pan: bool = False,
+    mef_alpha_init: float = 0.1,
+    mef_lora_rank: int = 24,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
     """
     key = normalize_model_name(model_name)
     family = get_model_family(cfg if cfg else key)
+    mef_kwargs: Dict[str, Any] = {
+        "use_mef_stem": bool(use_mef_stem),
+        "use_ibn_lora": bool(use_ibn_lora),
+        "use_dysample": bool(use_dysample),
+        "use_mef_c2psa": bool(use_mef_c2psa),
+        "use_mef_p2_pan": bool(use_mef_p2_pan),
+        "mef_alpha_init": float(mef_alpha_init),
+        "mef_lora_rank": int(mef_lora_rank),
+    }
 
     if cfg is not None and str(cfg).lower() not in {"none", ""}:
         if family == "yolov26":
@@ -129,7 +145,7 @@ def build_yolo_model(
                 kwargs["end2end"] = end2end
             return Yolov26.DetectionModel(**kwargs)
         if family == "yolov11":
-            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
+            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes, **mef_kwargs)
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
     if key not in MODEL_BUILDERS:
@@ -141,6 +157,8 @@ def build_yolo_model(
     kwargs = {"num_classes": num_classes, "in_channels": in_channels, "modular": modular}
     if family == "yolov26" and end2end is not None:
         kwargs["end2end"] = end2end
+    elif family == "yolov11":
+        kwargs.update(mef_kwargs)
     return builder(**kwargs)
 
 

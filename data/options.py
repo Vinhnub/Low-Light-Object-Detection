@@ -198,6 +198,50 @@ def option():
         help="Optional LR multiplier override applied to AdaptiveISPInputAdapter once backbone unfreezes (e.g. 1.0 to gently stabilize ISP after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult; no-op if no input_isp tier exists)",
     )
 
+    # 2b. MEF-LoRA-YOLO11 Architecture Flags (100% BN-free, 100% COCO-compatible, ZERO aux losses)
+    parser.add_argument(
+        "--use_mef_stem",
+        type=_str2bool,
+        default=False,
+        help="Enable Shared-Weight Multi-Exposure HDR Feature-Space Stem (3 virtual brackets through L0-L2 + analytical Mertens convex P2 fusion; default: False)",
+    )
+    parser.add_argument(
+        "--use_ibn_lora",
+        type=_str2bool,
+        default=False,
+        help="Enable Inside-Backbone Valid-Masked IBN-Res (P2/P3/P4) + Illumination-Conditioned Dark-DyLoRA (L4/L6/L8; default: False)",
+    )
+    parser.add_argument(
+        "--use_dysample",
+        type=_str2bool,
+        default=False,
+        help="Replace blocky nn.Upsample(nearest) at FPN L11 & L14 with DySample2x content-aware sub-pixel upsampling (default: False)",
+    )
+    parser.add_argument(
+        "--use_mef_c2psa",
+        type=_str2bool,
+        default=False,
+        help="Enable Exposure-Aware Glare-Suppressing C2PSA adapter at L10 (default: False)",
+    )
+    parser.add_argument(
+        "--use_mef_p2_pan",
+        type=_str2bool,
+        default=False,
+        help="Enable Lossless P2_HDR->N3 Pearson Cross-Attention + Slim 24ch PAN N4/N5 Fusion (default: False)",
+    )
+    parser.add_argument(
+        "--mef_alpha_init",
+        type=float,
+        default=0.1,
+        help="Initial residual scale for MEF-LoRA-YOLO11 C2PSA/P2/PAN adapters (default: 0.1)",
+    )
+    parser.add_argument(
+        "--mef_lora_rank",
+        type=int,
+        default=24,
+        help="Low-rank bottleneck dimension for Inside-Backbone Dark-DyLoRA adapters (default: 24)",
+    )
+
     # 3. Dataset paths & Selection
     parser.add_argument(
         "--dataset",

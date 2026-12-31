@@ -106,6 +106,37 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    mef_kwargs = {}
+    if isinstance(ckpt_meta, dict):
+        mef_cfg = ckpt_meta.get("mef_cfg")
+        if isinstance(mef_cfg, dict):
+            mef_kwargs = {
+                "use_mef_stem": bool(mef_cfg.get("use_mef_stem", False)),
+                "use_ibn_lora": bool(mef_cfg.get("use_ibn_lora", False)),
+                "use_dysample": bool(mef_cfg.get("use_dysample", False)),
+                "use_mef_c2psa": bool(mef_cfg.get("use_mef_c2psa", False)),
+                "use_mef_p2_pan": bool(mef_cfg.get("use_mef_p2_pan", False)),
+                "mef_alpha_init": float(mef_cfg.get("mef_alpha_init", 0.1)),
+                "mef_lora_rank": int(mef_cfg.get("mef_lora_rank", 24)),
+            }
+        else:
+            sd = ckpt_meta.get("state_dict") if isinstance(ckpt_meta.get("state_dict"), dict) else {}
+            keys = list(sd.keys())
+            if any(k.startswith("mef_") for k in keys):
+                lora_rank = 24
+                for k, v in sd.items():
+                    if k.endswith("mef_lora.4.down.weight") and hasattr(v, "shape"):
+                        lora_rank = int(v.shape[0])
+                        break
+                mef_kwargs = {
+                    "use_mef_stem": any(k.startswith("mef_stem.") for k in keys),
+                    "use_ibn_lora": any(k.startswith("mef_lora.") or k.startswith("mef_ibn.") for k in keys),
+                    "use_dysample": any(k.startswith("mef_dysample.") for k in keys),
+                    "use_mef_c2psa": any(k.startswith("mef_c2psa.") for k in keys),
+                    "use_mef_p2_pan": any(k.startswith("mef_p2.") or k.startswith("mef_pan.") for k in keys),
+                    "mef_lora_rank": lora_rank,
+                }
+
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +144,7 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        **mef_kwargs,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)

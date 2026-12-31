@@ -49,6 +49,18 @@ from .common import (
     TransformerLayer,
     autopad,
 )
+from .mef_lora import (
+    DomainInvariantIBNRes,
+    DySample2x,
+    ExposureAwareC2PSA,
+    IlluminationConditionedLoRA,
+    LayerNorm2d,
+    MEFP2N3CrossFusion,
+    MultiExposureHDRStem,
+    SceneContextEncoder,
+    SlimMEFPANFusion,
+    SlimScaleAxialFusion,
+)
 from .utils import (
     PRETRAINED_URLS,
     ModelEMA,
@@ -142,6 +154,17 @@ __all__ = [
     "TransformerLayer",
     "TransformerBlock",
     "C3TR",
+    # MEF-LoRA-YOLO11 modules
+    "LayerNorm2d",
+    "MultiExposureHDRStem",
+    "DomainInvariantIBNRes",
+    "SceneContextEncoder",
+    "IlluminationConditionedLoRA",
+    "DySample2x",
+    "ExposureAwareC2PSA",
+    "MEFP2N3CrossFusion",
+    "SlimScaleAxialFusion",
+    "SlimMEFPANFusion",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

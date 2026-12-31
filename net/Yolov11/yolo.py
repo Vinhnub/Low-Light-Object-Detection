@@ -54,6 +54,17 @@ from .common import (
     PSABlock,
     SCDown,
 )
+from .mef_lora import (
+    DomainInvariantIBNRes,
+    DySample2x,
+    ExposureAwareC2PSA,
+    IlluminationConditionedLoRA,
+    MEFP2N3CrossFusion,
+    MultiExposureHDRStem,
+    SceneContextEncoder,
+    SlimMEFPANFusion,
+    build_fallback_mef_cues,
+)
 from .utils import (
     dist2bbox,
     fuse_conv_and_bn,
@@ -715,6 +726,40 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        mef_stem = getattr(self, "mef_stem", None)
+        mef_scene_enc = getattr(self, "mef_scene_enc", None)
+        mef_ibn = getattr(self, "mef_ibn", None)
+        mef_lora = getattr(self, "mef_lora", None)
+        mef_dysample = getattr(self, "mef_dysample", None)
+        mef_c2psa = getattr(self, "mef_c2psa", None)
+        mef_p2 = getattr(self, "mef_p2", None)
+        mef_pan = getattr(self, "mef_pan", None)
+
+        p2_src_idx = int(getattr(self, "_mef_p2_src_idx", 2))
+        neck_idx = getattr(self, "_mef_neck_idx", ())
+        need_cues = any(
+            mod is not None for mod in (mef_stem, mef_ibn, mef_lora, mef_c2psa, mef_p2, mef_pan)
+        )
+
+        raw_x: Optional[torch.Tensor] = x if need_cues else None
+        mef_meta: Optional[dict] = None
+        valid_mask: Optional[torch.Tensor] = None
+        z_emb: Optional[torch.Tensor] = None
+        mef_cues: Optional[torch.Tensor] = None
+        p2_hdr: Optional[torch.Tensor] = None
+        z_mef_80: Optional[torch.Tensor] = None
+        pan_p20: Optional[torch.Tensor] = None
+
+        if mef_stem is not None:
+            x, mef_meta = mef_stem.build_brackets(raw_x)
+            valid_mask = mef_meta["valid_mask"]
+            if mef_scene_enc is not None:
+                z_emb = mef_scene_enc(mef_meta["z_scene"].to(dtype=raw_x.dtype))
+        elif need_cues and raw_x is not None:
+            valid_mask, z_scene, mef_cues = build_fallback_mef_cues(raw_x)
+            if mef_scene_enc is not None:
+                z_emb = mef_scene_enc(z_scene.to(dtype=raw_x.dtype))
+
         y = []
         for m in self.model:
             if m.f != -1:
@@ -723,7 +768,35 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
-            x = m(x)
+
+            key = str(m.i)
+            if mef_dysample is not None and key in mef_dysample:
+                x = mef_dysample[key](x)
+            elif isinstance(m, C2PSA) and mef_c2psa is not None and mef_cues is not None:
+                x = mef_c2psa(m, x, mef_cues, raw_img=raw_x)
+            elif mef_lora is not None and key in mef_lora and z_emb is not None:
+                x = m(x) + mef_lora[key](x, z_emb)
+            else:
+                x = m(x)
+
+            if m.i == p2_src_idx:
+                if mef_stem is not None and mef_meta is not None:
+                    x, mef_cues = mef_stem.fuse_p2(x, mef_meta)
+                if mef_ibn is not None and key in mef_ibn and mef_cues is not None and valid_mask is not None:
+                    x = mef_ibn[key](x, mef_cues, valid_mask)
+                p2_hdr = x
+            elif mef_ibn is not None and key in mef_ibn and mef_cues is not None and valid_mask is not None:
+                x = mef_ibn[key](x, mef_cues, valid_mask)
+
+            if len(neck_idx) == 3:
+                if m.i == neck_idx[0] and mef_p2 is not None and p2_hdr is not None and mef_cues is not None:
+                    x, z_mef_80 = mef_p2(x, p2_hdr, mef_cues)
+                elif m.i == neck_idx[1] and mef_pan is not None and mef_cues is not None:
+                    pan_p40, pan_p20 = mef_pan.build_n4_n5(z_mef_80, mef_cues, x.dtype)
+                    x = mef_pan.fuse_n4(x, pan_p40, mef_cues)
+                elif m.i == neck_idx[2] and mef_pan is not None and pan_p20 is not None and mef_cues is not None:
+                    x = mef_pan.fuse_n5(x, pan_p20, mef_cues)
+
             y.append(x if m.i in self.save else None)
         return x
 
@@ -771,11 +844,52 @@ class DetectionModel(BaseModel):
       - A configuration dictionary.
     """
 
+    @staticmethod
+    def _load_yaml_file(path: Union[str, Path]) -> Dict[str, Any]:
+        """Load a YOLO YAML config with a pure-stdlib fallback if PyYAML is unavailable."""
+        try:
+            import yaml
+
+            with open(path, encoding="utf-8") as f:
+                return yaml.safe_load(f)
+        except ImportError:
+            text = Path(path).read_text(encoding="utf-8")
+            data: Dict[str, Any] = {}
+            section: Optional[str] = None
+            for raw_line in text.splitlines():
+                line = raw_line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line.endswith(":") and not line.startswith("-"):
+                    section = line[:-1].strip()
+                    data[section] = [] if section in {"backbone", "head"} else {}
+                elif line.startswith("-") and section in {"backbone", "head"}:
+                    data[section].append(ast.literal_eval(line[1:].strip()))
+                elif ":" in line:
+                    k, v = [p.strip() for p in line.split(":", 1)]
+                    try:
+                        val = ast.literal_eval(v)
+                    except (ValueError, SyntaxError):
+                        val = v.strip("'\"")
+                    if section == "scales" and isinstance(data.get("scales"), dict):
+                        data["scales"][k] = val
+                    else:
+                        data[k] = val
+                        section = None
+            return data
+
     def __init__(
         self,
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_mef_stem: bool = False,
+        use_ibn_lora: bool = False,
+        use_dysample: bool = False,
+        use_mef_c2psa: bool = False,
+        use_mef_p2_pan: bool = False,
+        mef_alpha_init: float = 0.1,
+        mef_lora_rank: int = 24,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -785,11 +899,8 @@ class DetectionModel(BaseModel):
             and Path(cfg).suffix in {".yaml", ".yml"}
             and Path(cfg).exists()
         ):
-            import yaml
-
             self.yaml_file = Path(cfg).name
-            with open(cfg, encoding="utf-8") as f:
-                self.yaml = yaml.safe_load(f)
+            self.yaml = self._load_yaml_file(cfg)
             if "scale" not in self.yaml:
                 for s in ("n", "s", "m", "l", "x"):
                     if f"yolo11{s}" in self.yaml_file.lower() or f"yolov11{s}" in self.yaml_file.lower():
@@ -801,13 +912,10 @@ class DetectionModel(BaseModel):
             config_file = Path(__file__).parent / "configs" / f"yolov11{variant}.yaml"
             if config_file.exists():
                 try:
-                    import yaml
-
-                    with open(config_file, encoding="utf-8") as f:
-                        self.yaml = yaml.safe_load(f)
+                    self.yaml = self._load_yaml_file(config_file)
                     if "scale" not in self.yaml:
                         self.yaml["scale"] = variant
-                except ImportError:
+                except Exception:
                     self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
             else:
                 self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
@@ -817,11 +925,117 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.mef_cfg: Dict[str, Any] = {
+            "use_mef_stem": bool(use_mef_stem),
+            "use_ibn_lora": bool(use_ibn_lora),
+            "use_dysample": bool(use_dysample),
+            "use_mef_c2psa": bool(use_mef_c2psa),
+            "use_mef_p2_pan": bool(use_mef_p2_pan),
+            "mef_alpha_init": float(mef_alpha_init),
+            "mef_lora_rank": int(mef_lora_rank),
+        }
+
+        def _layer_out_ch(mod: nn.Module, fallback: int) -> int:
+            if hasattr(mod, "cv2") and hasattr(mod.cv2, "conv"):
+                return int(mod.cv2.conv.out_channels)
+            if hasattr(mod, "conv"):
+                return int(mod.conv.out_channels)
+            return int(fallback)
+
+        def _layer_in_ch(mod: nn.Module, fallback: int) -> int:
+            if hasattr(mod, "cv1") and hasattr(mod.cv1, "conv"):
+                return int(mod.cv1.conv.in_channels)
+            if hasattr(mod, "conv"):
+                return int(mod.conv.in_channels)
+            return int(fallback)
+
+        self._mef_p2_src_idx = 2
+        p2_ch = _layer_out_ch(self.model[2], 128) if len(self.model) > 2 else 128
+        p3_in = _layer_in_ch(self.model[4], 128) if len(self.model) > 4 else 128
+        p3_out = _layer_out_ch(self.model[4], 256) if len(self.model) > 4 else 256
+        p4_in = _layer_in_ch(self.model[6], 256) if len(self.model) > 6 else 256
+        p4_out = _layer_out_ch(self.model[6], 256) if len(self.model) > 6 else 256
+        p5_in = _layer_in_ch(self.model[8], 512) if len(self.model) > 8 else 512
+        p5_out = _layer_out_ch(self.model[8], 512) if len(self.model) > 8 else 512
+
+        # Pillar 1: Shared-Weight Multi-Exposure Feature-Space HDR Stem
+        self.mef_stem: Optional[MultiExposureHDRStem] = (
+            MultiExposureHDRStem(p2_channels=p2_ch) if (use_mef_stem and ch == 3) else None
+        )
+
+        # Pillar 2: Inside-Backbone IBN-Res (P2, P3, P4) + Dark-DyLoRA (L4, L6, L8)
+        if use_ibn_lora and len(self.model) > 8:
+            self.mef_scene_enc: Optional[SceneContextEncoder] = SceneContextEncoder(in_dim=8, embed_dim=24)
+            self.mef_ibn: Optional[nn.ModuleDict] = nn.ModuleDict(
+                {
+                    "2": DomainInvariantIBNRes(p2_ch, alpha_init=0.05),
+                    "4": DomainInvariantIBNRes(p3_out, alpha_init=0.05),
+                    "6": DomainInvariantIBNRes(p4_out, alpha_init=0.05),
+                }
+            )
+            self.mef_lora: Optional[nn.ModuleDict] = nn.ModuleDict(
+                {
+                    "4": IlluminationConditionedLoRA(p3_in, p3_out, rank=mef_lora_rank, scene_dim=24),
+                    "6": IlluminationConditionedLoRA(p4_in, p4_out, rank=mef_lora_rank, scene_dim=24),
+                    "8": IlluminationConditionedLoRA(p5_in, p5_out, rank=mef_lora_rank, scene_dim=24),
+                }
+            )
+        else:
+            self.mef_scene_enc = None
+            self.mef_ibn = None
+            self.mef_lora = None
+
+        # Pillar 3: DySample2x replacing FPN nn.Upsample layers (L11 & L14)
+        if use_dysample:
+            dys_dict: Dict[str, nn.Module] = {}
+            for idx_u, mod_u in enumerate(self.model):
+                if isinstance(mod_u, nn.Upsample) and idx_u > 0:
+                    prev_idx = mod_u.f if isinstance(mod_u.f, int) and mod_u.f >= 0 else idx_u - 1
+                    u_ch = _layer_out_ch(self.model[prev_idx], 256)
+                    dys_dict[str(idx_u)] = DySample2x(u_ch, groups=2, max_offset=0.35)
+            self.mef_dysample: Optional[nn.ModuleDict] = nn.ModuleDict(dys_dict) if dys_dict else None
+        else:
+            self.mef_dysample = None
+
+        # Pillar 4: Exposure-Aware Glare-Suppressing C2PSA (L10)
+        c2psa_mod = next((mod for mod in self.model if isinstance(mod, C2PSA)), None)
+        if use_mef_c2psa and c2psa_mod is not None:
+            c2psa_ch = int(c2psa_mod.cv2.conv.out_channels)
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.mef_c2psa: Optional[ExposureAwareC2PSA] = ExposureAwareC2PSA(
+                feat_ch=c2psa_ch, num_heads=c2psa_heads, alpha_init=float(mef_alpha_init)
+            )
+        else:
+            self.mef_c2psa = None
+
+        # Pillar 5: P2_HDR -> N3 Cross-Attention + Slim PAN N4/N5 Fusion (Detect untouched!)
+        m = self.model[-1]
+        if isinstance(m, Detect) and isinstance(m.f, (list, tuple)) and len(m.f) == 3:
+            self._mef_neck_idx = tuple(int(i) for i in m.f)
+            neck_chs = tuple(int(m.cv2[k][0].conv.in_channels) for k in range(3))
+        else:
+            self._mef_neck_idx = ()
+            neck_chs = (128, 256, 512)
+
+        if use_mef_p2_pan and len(self._mef_neck_idx) == 3:
+            self.mef_p2: Optional[MEFP2N3CrossFusion] = MEFP2N3CrossFusion(
+                c_n3=neck_chs[0], c_p2=p2_ch, alpha_init=float(mef_alpha_init)
+            )
+            self.mef_pan: Optional[SlimMEFPANFusion] = SlimMEFPANFusion(
+                neck_channels=neck_chs, alpha_init=float(mef_alpha_init), has_mef_p2=True
+            )
+        else:
+            self.mef_p2 = None
+            self.mef_pan = None
+
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
         # Build strides
-        m = self.model[-1]
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
@@ -834,18 +1048,22 @@ class DetectionModel(BaseModel):
                     out = out["one2many"]
                 return out["feats"]
 
-            self.model.eval()
+            self.eval()
             m.training = True
-            m.stride = torch.tensor(
-                [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
-            )
+            with torch.no_grad():
+                m.stride = torch.tensor(
+                    [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
+                )
             self.stride = m.stride
-            self.model.train()
+            self.train()
             m.bias_init()
         else:
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_mef_priors"):
+                mod.reset_mef_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1001,7 +1219,10 @@ class YOLOv11Backbone(nn.Module):
         c = lambda x: make_divisible(min(x, max_channels) * width_multiple, 8)
         d = lambda n: max(round(n * depth_multiple), 1)
 
+        self.p2_channels = c(256)
         self.out_channels = (c(512), c(512), c(1024))
+        self._last_p2: Optional[torch.Tensor] = None
+        self._last_mef_cues: Optional[torch.Tensor] = None
 
         # Layer 0: P1/2
         self.stem = Conv(in_channels, c(64), k=3, s=2)
@@ -1033,13 +1254,63 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        mef_stem: Optional[MultiExposureHDRStem] = None,
+        mef_scene_enc: Optional[SceneContextEncoder] = None,
+        mef_ibn: Optional[nn.ModuleDict] = None,
+        mef_lora: Optional[nn.ModuleDict] = None,
+        mef_c2psa: Optional[ExposureAwareC2PSA] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        need_cues = any(mod is not None for mod in (mef_stem, mef_ibn, mef_lora, mef_c2psa))
+        raw_x = x if need_cues else None
+        mef_meta: Optional[dict] = None
+        valid_mask: Optional[torch.Tensor] = None
+        z_emb: Optional[torch.Tensor] = None
+        mef_cues: Optional[torch.Tensor] = None
+
+        if mef_stem is not None:
+            x, mef_meta = mef_stem.build_brackets(raw_x)
+            valid_mask = mef_meta["valid_mask"]
+            if mef_scene_enc is not None:
+                z_emb = mef_scene_enc(mef_meta["z_scene"].to(dtype=raw_x.dtype))
+        elif need_cues and raw_x is not None:
+            valid_mask, z_scene, mef_cues = build_fallback_mef_cues(raw_x)
+            if mef_scene_enc is not None:
+                z_emb = mef_scene_enc(z_scene.to(dtype=raw_x.dtype))
+
         x = self.stem(x)      # P1/2
-        x = self.stage1(x)    # P2/4
-        p3 = self.stage2(x)   # P3/8
-        p4 = self.stage3(p3)  # P4/16
-        p5 = self.stage4(p4)  # P5/32
+        p2 = self.stage1(x)   # P2/4
+        if mef_stem is not None and mef_meta is not None:
+            p2, mef_cues = mef_stem.fuse_p2(p2, mef_meta)
+        if mef_ibn is not None and "2" in mef_ibn and mef_cues is not None and valid_mask is not None:
+            p2 = mef_ibn["2"](p2, mef_cues, valid_mask)
+        self._last_p2 = p2
+        self._last_mef_cues = mef_cues
+
+        s2_in = self.stage2[0](p2)
+        p3 = self.stage2[1](s2_in) + (
+            mef_lora["4"](s2_in, z_emb) if (mef_lora is not None and "4" in mef_lora and z_emb is not None) else 0.0
+        )
+        if mef_ibn is not None and "4" in mef_ibn and mef_cues is not None and valid_mask is not None:
+            p3 = mef_ibn["4"](p3, mef_cues, valid_mask)
+
+        s3_in = self.stage3[0](p3)
+        p4 = self.stage3[1](s3_in) + (
+            mef_lora["6"](s3_in, z_emb) if (mef_lora is not None and "6" in mef_lora and z_emb is not None) else 0.0
+        )
+        if mef_ibn is not None and "6" in mef_ibn and mef_cues is not None and valid_mask is not None:
+            p4 = mef_ibn["6"](p4, mef_cues, valid_mask)
+
+        s4_in = self.stage4[0](p4)
+        p5 = self.stage4[1](s4_in) + (
+            mef_lora["8"](s4_in, z_emb) if (mef_lora is not None and "8" in mef_lora and z_emb is not None) else 0.0
+        )
+        p5 = self.stage4[2](p5)
+        if mef_c2psa is not None and mef_cues is not None:
+            p5 = mef_c2psa(self.stage4[3], p5, mef_cues, raw_img=raw_x)
+        else:
+            p5 = self.stage4[3](p5)
         return p3, p4, p5
 
 
@@ -1083,17 +1354,36 @@ class YOLOv11Neck(nn.Module):
         self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 22 (N5/32)
 
     def forward(
-        self, features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        self,
+        features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        mef_dysample: Optional[nn.ModuleDict] = None,
+        mef_p2: Optional[MEFP2N3CrossFusion] = None,
+        mef_pan: Optional[SlimMEFPANFusion] = None,
+        p2_hdr: Optional[torch.Tensor] = None,
+        mef_cues: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         p3, p4, p5 = features
 
-        # Top-down FPN
-        f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
-        n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        # Top-down FPN (with optional DySample2x replacing nearest upsampling)
+        up1 = mef_dysample["11"](p5) if (mef_dysample is not None and "11" in mef_dysample) else self.upsample1(p5)
+        f_p4 = self.c3k2_p4(torch.cat([up1, p4], dim=1))
+        up2 = mef_dysample["14"](f_p4) if (mef_dysample is not None and "14" in mef_dysample) else self.upsample2(f_p4)
+        n3 = self.c3k2_p3(torch.cat([up2, p3], dim=1))
+
+        z_mef_80: Optional[torch.Tensor] = None
+        if mef_p2 is not None and p2_hdr is not None and mef_cues is not None:
+            n3, z_mef_80 = mef_p2(n3, p2_hdr, mef_cues)
 
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
+        pan_p20: Optional[torch.Tensor] = None
+        if mef_pan is not None and mef_cues is not None:
+            pan_p40, pan_p20 = mef_pan.build_n4_n5(z_mef_80, mef_cues, n4.dtype)
+            n4 = mef_pan.fuse_n4(n4, pan_p40, mef_cues)
+
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
+        if mef_pan is not None and pan_p20 is not None and mef_cues is not None:
+            n5 = mef_pan.fuse_n5(n5, pan_p20, mef_cues)
 
         return [n3, n4, n5]
 
@@ -1113,6 +1403,13 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_mef_stem: bool = False,
+        use_ibn_lora: bool = False,
+        use_dysample: bool = False,
+        use_mef_c2psa: bool = False,
+        use_mef_p2_pan: bool = False,
+        mef_alpha_init: float = 0.1,
+        mef_lora_rank: int = 24,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1127,6 +1424,15 @@ class YOLOv11(nn.Module):
         self.variant = variant
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
+        self.mef_cfg: Dict[str, Any] = {
+            "use_mef_stem": bool(use_mef_stem),
+            "use_ibn_lora": bool(use_ibn_lora),
+            "use_dysample": bool(use_dysample),
+            "use_mef_c2psa": bool(use_mef_c2psa),
+            "use_mef_p2_pan": bool(use_mef_p2_pan),
+            "mef_alpha_init": float(mef_alpha_init),
+            "mef_lora_rank": int(mef_lora_rank),
+        }
 
         self.backbone = YOLOv11Backbone(
             in_channels=in_channels,
@@ -1149,6 +1455,68 @@ class YOLOv11(nn.Module):
             ch=self.neck.out_channels,
         )
 
+        p2_ch = self.backbone.p2_channels
+        p3_out, p4_out, p5_out = self.backbone.out_channels
+        p3_in = int(self.backbone.stage2[1].cv1.conv.in_channels)
+        p4_in = int(self.backbone.stage3[1].cv1.conv.in_channels)
+        p5_in = int(self.backbone.stage4[1].cv1.conv.in_channels)
+
+        self.mef_stem: Optional[MultiExposureHDRStem] = (
+            MultiExposureHDRStem(p2_channels=p2_ch) if (use_mef_stem and in_channels == 3) else None
+        )
+        if use_ibn_lora:
+            self.mef_scene_enc: Optional[SceneContextEncoder] = SceneContextEncoder(in_dim=8, embed_dim=24)
+            self.mef_ibn: Optional[nn.ModuleDict] = nn.ModuleDict(
+                {
+                    "2": DomainInvariantIBNRes(p2_ch, alpha_init=0.05),
+                    "4": DomainInvariantIBNRes(p3_out, alpha_init=0.05),
+                    "6": DomainInvariantIBNRes(p4_out, alpha_init=0.05),
+                }
+            )
+            self.mef_lora: Optional[nn.ModuleDict] = nn.ModuleDict(
+                {
+                    "4": IlluminationConditionedLoRA(p3_in, p3_out, rank=mef_lora_rank, scene_dim=24),
+                    "6": IlluminationConditionedLoRA(p4_in, p4_out, rank=mef_lora_rank, scene_dim=24),
+                    "8": IlluminationConditionedLoRA(p5_in, p5_out, rank=mef_lora_rank, scene_dim=24),
+                }
+            )
+        else:
+            self.mef_scene_enc = None
+            self.mef_ibn = None
+            self.mef_lora = None
+
+        self.mef_dysample: Optional[nn.ModuleDict] = (
+            nn.ModuleDict(
+                {
+                    "11": DySample2x(p5_out, groups=2, max_offset=0.35),
+                    "14": DySample2x(self.neck.out_channels[1], groups=2, max_offset=0.35),
+                }
+            )
+            if use_dysample
+            else None
+        )
+        c2psa_mod = self.backbone.stage4[3]
+        c2psa_heads = (
+            int(c2psa_mod.m[0].attn.num_heads)
+            if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+            else max(int(c2psa_mod.c) // 64, 1)
+        )
+        self.mef_c2psa: Optional[ExposureAwareC2PSA] = (
+            ExposureAwareC2PSA(feat_ch=p5_out, num_heads=c2psa_heads, alpha_init=float(mef_alpha_init))
+            if use_mef_c2psa
+            else None
+        )
+        self.mef_p2: Optional[MEFP2N3CrossFusion] = (
+            MEFP2N3CrossFusion(c_n3=self.neck.out_channels[0], c_p2=p2_ch, alpha_init=float(mef_alpha_init))
+            if use_mef_p2_pan
+            else None
+        )
+        self.mef_pan: Optional[SlimMEFPANFusion] = (
+            SlimMEFPANFusion(neck_channels=self.neck.out_channels, alpha_init=float(mef_alpha_init), has_mef_p2=True)
+            if use_mef_p2_pan
+            else None
+        )
+
         # Build strides & initialize head biases
         s = 256
         self.head.inplace = inplace
@@ -1162,6 +1530,9 @@ class YOLOv11(nn.Module):
         self.train()
         self.head.bias_init()
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_mef_priors"):
+                mod.reset_mef_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1174,13 +1545,31 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
-        backbone_feats = self.backbone(x)
-        neck_feats = self.neck(backbone_feats)
+        backbone_feats = self.backbone(
+            x,
+            mef_stem=self.mef_stem,
+            mef_scene_enc=self.mef_scene_enc,
+            mef_ibn=self.mef_ibn,
+            mef_lora=self.mef_lora,
+            mef_c2psa=self.mef_c2psa,
+        )
+        mef_cues = self.backbone._last_mef_cues
+        if mef_cues is None and (self.mef_p2 is not None or self.mef_pan is not None):
+            _, _, mef_cues = build_fallback_mef_cues(x)
+        neck_feats = self.neck(
+            backbone_feats,
+            mef_dysample=self.mef_dysample,
+            mef_p2=self.mef_p2,
+            mef_pan=self.mef_pan,
+            p2_hdr=self.backbone._last_p2,
+            mef_cues=mef_cues,
+        )
+        self.backbone._last_p2 = None
+        self.backbone._last_mef_cues = None
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
-        neck_feats = self.neck((p3, p4, p5))
+        _, neck_feats = self.extract_features(x)
         return self.head(neck_feats)
 
     def fuse(self):

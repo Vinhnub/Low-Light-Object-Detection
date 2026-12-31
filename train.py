@@ -348,6 +348,7 @@ def checkpoint(epoch, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "mef_cfg": getattr(model, "mef_cfg", None),
         "state_dict": eval_model.state_dict(),
         "model_state_dict": model.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -460,6 +461,13 @@ def build_model(num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_mef_stem=opt.use_mef_stem,
+        use_ibn_lora=opt.use_ibn_lora,
+        use_dysample=opt.use_dysample,
+        use_mef_c2psa=opt.use_mef_c2psa,
+        use_mef_p2_pan=opt.use_mef_p2_pan,
+        mef_alpha_init=opt.mef_alpha_init,
+        mef_lora_rank=opt.mef_lora_rank,
     )
 
     if opt.gpu_mode:
@@ -721,6 +729,11 @@ if __name__ == "__main__":
             f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
             f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
             f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
+        )
+        f.write(
+            f"mef_lora_v1: mef_stem={opt.use_mef_stem} | ibn_lora={opt.use_ibn_lora} (rank={opt.mef_lora_rank}) | "
+            f"dysample={opt.use_dysample} | mef_c2psa={opt.use_mef_c2psa} | "
+            f"mef_p2_pan={opt.use_mef_p2_pan} | alpha_init={opt.mef_alpha_init}\n"
         )
         f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
         f.write(
