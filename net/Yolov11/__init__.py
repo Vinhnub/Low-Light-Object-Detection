@@ -60,6 +60,7 @@ from .mef_lora import (
     SceneContextEncoder,
     SlimMEFPANFusion,
     SlimScaleAxialFusion,
+    SPPFContextGate,
 )
 from .utils import (
     PRETRAINED_URLS,
@@ -160,6 +161,7 @@ __all__ = [
     "DomainInvariantIBNRes",
     "SceneContextEncoder",
     "IlluminationConditionedLoRA",
+    "SPPFContextGate",
     "DySample2x",
     "ExposureAwareC2PSA",
     "MEFP2N3CrossFusion",

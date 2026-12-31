@@ -731,7 +731,7 @@ if __name__ == "__main__":
             f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
         )
         f.write(
-            f"mef_lora_v1: mef_stem={opt.use_mef_stem} | ibn_lora={opt.use_ibn_lora} (rank={opt.mef_lora_rank}) | "
+            f"mef_lora_v2: mef_stem={opt.use_mef_stem} | ibn_lora={opt.use_ibn_lora} (rank={opt.mef_lora_rank}) | "
             f"dysample={opt.use_dysample} | mef_c2psa={opt.use_mef_c2psa} | "
             f"mef_p2_pan={opt.use_mef_p2_pan} | alpha_init={opt.mef_alpha_init}\n"
         )
