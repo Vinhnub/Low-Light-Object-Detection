@@ -198,6 +198,44 @@ def option():
         help="Optional LR multiplier override applied to AdaptiveISPInputAdapter once backbone unfreezes (e.g. 1.0 to gently stabilize ISP after FrozenBNAlignment turns off; <=0 keeps --isp_lr_mult; no-op if no input_isp tier exists)",
     )
 
+    # 2b. TwinExposure-Siamese-YOLO11 Architecture Flags (100% BN-free, 100% COCO-compatible, ZERO aux losses)
+    parser.add_argument(
+        "--use_twin_siamese",
+        type=_str2bool,
+        default=False,
+        help="Enable Full-Backbone Shared-Weight Dual-Exposure Siamese Backbone (I_raw + Local Retinex HDR through L0-L10 + multi-scale convex fusion at P2/P3/P4/P5; default: False)",
+    )
+    parser.add_argument(
+        "--use_twin_ibn",
+        type=_str2bool,
+        default=False,
+        help="Enable Valid-Masked Instance-Batch Residual Normalization at Backbone->Neck boundary (P3/P4/P5; default: False)",
+    )
+    parser.add_argument(
+        "--use_twin_c2psa",
+        type=_str2bool,
+        default=False,
+        help="Enable Stream-Specific Glare-Suppressing C2PSA Adapter at L10 (default: False)",
+    )
+    parser.add_argument(
+        "--use_twin_dysample",
+        type=_str2bool,
+        default=False,
+        help="Replace FPN nn.Upsample(nearest) at L11 & L14 with DySample2x dynamic sub-pixel upsampling (default: False)",
+    )
+    parser.add_argument(
+        "--use_twin_p2_pan",
+        type=_str2bool,
+        default=False,
+        help="Enable Lossless P2_fused->N3 Pearson Cross-Attention + Slim 24ch PAN N4/N5 Fusion (default: False)",
+    )
+    parser.add_argument(
+        "--twin_alpha_init",
+        type=float,
+        default=0.1,
+        help="Initial residual scale for TwinExposure C2PSA/P2/PAN adapters (default: 0.1)",
+    )
+
     # 3. Dataset paths & Selection
     parser.add_argument(
         "--dataset",

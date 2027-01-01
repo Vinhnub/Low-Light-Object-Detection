@@ -115,12 +115,26 @@ def build_yolo_model(
     cfg: Optional[str] = None,
     modular: bool = False,
     end2end: Optional[bool] = None,
+    use_twin_siamese: bool = False,
+    use_twin_ibn: bool = False,
+    use_twin_c2psa: bool = False,
+    use_twin_dysample: bool = False,
+    use_twin_p2_pan: bool = False,
+    twin_alpha_init: float = 0.1,
 ) -> nn.Module:
     """
     Build any supported YOLOv5 / YOLOv11 / YOLOv26 model from name or YAML config.
     """
     key = normalize_model_name(model_name)
     family = get_model_family(cfg if cfg else key)
+    twin_kwargs: Dict[str, Any] = {
+        "use_twin_siamese": bool(use_twin_siamese),
+        "use_twin_ibn": bool(use_twin_ibn),
+        "use_twin_c2psa": bool(use_twin_c2psa),
+        "use_twin_dysample": bool(use_twin_dysample),
+        "use_twin_p2_pan": bool(use_twin_p2_pan),
+        "twin_alpha_init": float(twin_alpha_init),
+    }
 
     if cfg is not None and str(cfg).lower() not in {"none", ""}:
         if family == "yolov26":
@@ -129,7 +143,7 @@ def build_yolo_model(
                 kwargs["end2end"] = end2end
             return Yolov26.DetectionModel(**kwargs)
         if family == "yolov11":
-            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
+            return Yolov11.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes, **twin_kwargs)
         return Yolov5.DetectionModel(cfg=cfg, ch=in_channels, nc=num_classes)
 
     if key not in MODEL_BUILDERS:
@@ -141,6 +155,8 @@ def build_yolo_model(
     kwargs = {"num_classes": num_classes, "in_channels": in_channels, "modular": modular}
     if family == "yolov26" and end2end is not None:
         kwargs["end2end"] = end2end
+    elif family == "yolov11":
+        kwargs.update(twin_kwargs)
     return builder(**kwargs)
 
 

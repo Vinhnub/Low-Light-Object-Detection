@@ -54,6 +54,16 @@ from .common import (
     PSABlock,
     SCDown,
 )
+from .twin_exposure import (
+    DySample2x,
+    LocalRetinexHDRGenerator,
+    SiameseExposureFusion,
+    SlimTwinPANFusion,
+    TwinGlareC2PSA,
+    TwinP2N3Fusion,
+    ValidMaskedIBNRes,
+    build_fallback_twin_cues,
+)
 from .utils import (
     dist2bbox,
     fuse_conv_and_bn,
@@ -715,6 +725,31 @@ class BaseModel(nn.Module):
     def _forward_once(
         self, x: torch.Tensor, profile: bool = False, visualize: bool = False
     ):
+        twin_gen = getattr(self, "twin_gen", None)
+        twin_fuse = getattr(self, "twin_fuse", None)
+        twin_ibn = getattr(self, "twin_ibn", None)
+        twin_c2psa = getattr(self, "twin_c2psa", None)
+        twin_dysample = getattr(self, "twin_dysample", None)
+        twin_p2 = getattr(self, "twin_p2", None)
+        twin_pan = getattr(self, "twin_pan", None)
+
+        p2_src_idx = int(getattr(self, "_twin_p2_src_idx", 2))
+        neck_idx = getattr(self, "_twin_neck_idx", ())
+        need_meta = any(
+            mod is not None
+            for mod in (twin_gen, twin_fuse, twin_ibn, twin_c2psa, twin_p2, twin_pan)
+        )
+
+        twin_meta: Optional[dict] = None
+        p2_fused: Optional[torch.Tensor] = None
+        z_phys_80: Optional[torch.Tensor] = None
+        pan_p20: Optional[torch.Tensor] = None
+
+        if twin_gen is not None:
+            x, twin_meta = twin_gen(x)
+        elif need_meta:
+            twin_meta = build_fallback_twin_cues(x)
+
         y = []
         for m in self.model:
             if m.f != -1:
@@ -723,8 +758,51 @@ class BaseModel(nn.Module):
                     if isinstance(m.f, int)
                     else [x if j == -1 else y[j] for j in m.f]
                 )
-            x = m(x)
-            y.append(x if m.i in self.save else None)
+
+            key = str(m.i)
+            if twin_dysample is not None and key in twin_dysample:
+                x = twin_dysample[key](x)
+            elif isinstance(m, C2PSA) and twin_c2psa is not None and twin_meta is not None:
+                x = twin_c2psa(m, x, twin_meta["c2psa_cues_2b"])
+            else:
+                x = m(x)
+
+            # Siamese Full-Backbone Dual-Exposure Fusion:
+            #   - L2 (P2): save fused p2_fused (B), keep x at (2B) entering L3
+            #   - L4 (P3) & L6 (P4): save fused y[4]/y[6] (B) for Neck, keep x at (2B) entering L5/L7
+            #   - L10 (P5/C2PSA): fuse x from (2B) -> (B) entering Neck L11!
+            y_save_val = x
+            if m.i == p2_src_idx:
+                if twin_gen is not None and twin_fuse is not None and "2" in twin_fuse and twin_meta is not None:
+                    p2_fused = twin_fuse["2"](x, twin_meta)
+                else:
+                    p2_fused = x
+            elif twin_gen is not None and twin_fuse is not None and key in twin_fuse and twin_meta is not None:
+                fused_s = twin_fuse[key](x, twin_meta)
+                if twin_ibn is not None and key in twin_ibn:
+                    fused_s = twin_ibn[key](fused_s, twin_meta["cues_160"], twin_meta["valid_mask"])
+                if m.i == 10:
+                    x = fused_s
+                    y_save_val = fused_s
+                else:
+                    y_save_val = fused_s
+            elif twin_ibn is not None and key in twin_ibn and twin_meta is not None:
+                x = twin_ibn[key](x, twin_meta["cues_160"], twin_meta["valid_mask"])
+                y_save_val = x
+
+            if len(neck_idx) == 3 and twin_meta is not None:
+                if m.i == neck_idx[0] and twin_p2 is not None and p2_fused is not None:
+                    x, z_phys_80 = twin_p2(x, p2_fused, twin_meta["cues_160"])
+                    y_save_val = x
+                elif m.i == neck_idx[1] and twin_pan is not None and z_phys_80 is not None:
+                    pan_p40, pan_p20 = twin_pan.build_n4_n5(z_phys_80)
+                    x = twin_pan.fuse_n4(x, pan_p40, twin_meta["cues_160"])
+                    y_save_val = x
+                elif m.i == neck_idx[2] and twin_pan is not None and pan_p20 is not None:
+                    x = twin_pan.fuse_n5(x, pan_p20, twin_meta["cues_160"])
+                    y_save_val = x
+
+            y.append(y_save_val if m.i in self.save else None)
         return x
 
     def fuse(self):
@@ -771,11 +849,51 @@ class DetectionModel(BaseModel):
       - A configuration dictionary.
     """
 
+    @staticmethod
+    def _load_yaml_file(path: Union[str, Path]) -> Dict[str, Any]:
+        """Load a YOLO YAML config with a pure-stdlib fallback if PyYAML is unavailable."""
+        try:
+            import yaml
+
+            with open(path, encoding="utf-8") as f:
+                return yaml.safe_load(f)
+        except ImportError:
+            text = Path(path).read_text(encoding="utf-8")
+            data: Dict[str, Any] = {}
+            section: Optional[str] = None
+            for raw_line in text.splitlines():
+                line = raw_line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line.endswith(":") and not line.startswith("-"):
+                    section = line[:-1].strip()
+                    data[section] = [] if section in {"backbone", "head"} else {}
+                elif line.startswith("-") and section in {"backbone", "head"}:
+                    data[section].append(ast.literal_eval(line[1:].strip()))
+                elif ":" in line:
+                    k, v = [p.strip() for p in line.split(":", 1)]
+                    try:
+                        val = ast.literal_eval(v)
+                    except (ValueError, SyntaxError):
+                        val = v.strip("'\"")
+                    if section == "scales" and isinstance(data.get("scales"), dict):
+                        data["scales"][k] = val
+                    else:
+                        data[k] = val
+                        section = None
+            return data
+
     def __init__(
         self,
         cfg: Union[str, Path, Dict[str, Any]] = "yolov11s",
         ch: int = 3,
         nc: Optional[int] = None,
+        use_twin_siamese: bool = False,
+        use_twin_ibn: bool = False,
+        use_twin_c2psa: bool = False,
+        use_twin_dysample: bool = False,
+        use_twin_p2_pan: bool = False,
+        twin_alpha_init: float = 0.1,
     ):
         super().__init__()
         if isinstance(cfg, dict):
@@ -785,11 +903,8 @@ class DetectionModel(BaseModel):
             and Path(cfg).suffix in {".yaml", ".yml"}
             and Path(cfg).exists()
         ):
-            import yaml
-
             self.yaml_file = Path(cfg).name
-            with open(cfg, encoding="utf-8") as f:
-                self.yaml = yaml.safe_load(f)
+            self.yaml = self._load_yaml_file(cfg)
             if "scale" not in self.yaml:
                 for s in ("n", "s", "m", "l", "x"):
                     if f"yolo11{s}" in self.yaml_file.lower() or f"yolov11{s}" in self.yaml_file.lower():
@@ -801,13 +916,10 @@ class DetectionModel(BaseModel):
             config_file = Path(__file__).parent / "configs" / f"yolov11{variant}.yaml"
             if config_file.exists():
                 try:
-                    import yaml
-
-                    with open(config_file, encoding="utf-8") as f:
-                        self.yaml = yaml.safe_load(f)
+                    self.yaml = self._load_yaml_file(config_file)
                     if "scale" not in self.yaml:
                         self.yaml["scale"] = variant
-                except ImportError:
+                except Exception:
                     self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
             else:
                 self.yaml = get_yolov11_cfg_dict(cfg_str, nc=nc or 80)
@@ -817,11 +929,107 @@ class DetectionModel(BaseModel):
             self.yaml["nc"] = nc
 
         self.model, self.save = parse_model(copy.deepcopy(self.yaml), ch=ch)
+        self.twin_cfg: Dict[str, Any] = {
+            "use_twin_siamese": bool(use_twin_siamese),
+            "use_twin_ibn": bool(use_twin_ibn),
+            "use_twin_c2psa": bool(use_twin_c2psa),
+            "use_twin_dysample": bool(use_twin_dysample),
+            "use_twin_p2_pan": bool(use_twin_p2_pan),
+            "twin_alpha_init": float(twin_alpha_init),
+        }
+
+        def _layer_out_ch(mod: nn.Module, fallback: int) -> int:
+            if hasattr(mod, "cv2") and hasattr(mod.cv2, "conv"):
+                return int(mod.cv2.conv.out_channels)
+            if hasattr(mod, "conv"):
+                return int(mod.conv.out_channels)
+            return int(fallback)
+
+        self._twin_p2_src_idx = 2
+        p2_ch = _layer_out_ch(self.model[2], 128) if len(self.model) > 2 else 128
+        p3_ch = _layer_out_ch(self.model[4], 256) if len(self.model) > 4 else 256
+        p4_ch = _layer_out_ch(self.model[6], 256) if len(self.model) > 6 else 256
+        p5_ch = _layer_out_ch(self.model[10], 512) if len(self.model) > 10 else 512
+
+        # Pillar 1 & 2: Full-Backbone Siamese Dual-Exposure Generator & Multi-Scale Convex Fusion
+        if use_twin_siamese and ch == 3 and len(self.model) > 10:
+            self.twin_gen: Optional[LocalRetinexHDRGenerator] = LocalRetinexHDRGenerator()
+            fuse_dict: Dict[str, nn.Module] = {
+                "4": SiameseExposureFusion(p3_ch),
+                "6": SiameseExposureFusion(p4_ch),
+                "10": SiameseExposureFusion(p5_ch),
+            }
+            if use_twin_p2_pan:
+                fuse_dict["2"] = SiameseExposureFusion(p2_ch)
+            self.twin_fuse: Optional[nn.ModuleDict] = nn.ModuleDict(fuse_dict)
+        else:
+            self.twin_gen = None
+            self.twin_fuse = None
+
+        # Pillar 3: Valid-Masked IBN-Res at Backbone->Neck Boundary (P3, P4, P5)
+        self.twin_ibn: Optional[nn.ModuleDict] = (
+            nn.ModuleDict(
+                {
+                    "4": ValidMaskedIBNRes(p3_ch, alpha_init=0.05),
+                    "6": ValidMaskedIBNRes(p4_ch, alpha_init=0.05),
+                    "10": ValidMaskedIBNRes(p5_ch, alpha_init=0.05),
+                }
+            )
+            if (use_twin_ibn and len(self.model) > 10)
+            else None
+        )
+
+        # Pillar 4: Stream-Specific Glare-Suppressing C2PSA (L10)
+        c2psa_mod = next((mod for mod in self.model if isinstance(mod, C2PSA)), None)
+        if use_twin_c2psa and c2psa_mod is not None:
+            c2psa_ch = int(c2psa_mod.cv2.conv.out_channels)
+            c2psa_heads = (
+                int(c2psa_mod.m[0].attn.num_heads)
+                if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+                else max(int(c2psa_mod.c) // 64, 1)
+            )
+            self.twin_c2psa: Optional[TwinGlareC2PSA] = TwinGlareC2PSA(
+                feat_ch=c2psa_ch, num_heads=c2psa_heads, alpha_init=float(twin_alpha_init)
+            )
+        else:
+            self.twin_c2psa = None
+
+        # Pillar 5a: DySample2x replacing FPN nn.Upsample layers (L11 & L14)
+        if use_twin_dysample:
+            dys_dict: Dict[str, nn.Module] = {}
+            for idx_u, mod_u in enumerate(self.model):
+                if isinstance(mod_u, nn.Upsample) and idx_u > 0:
+                    prev_idx = mod_u.f if isinstance(mod_u.f, int) and mod_u.f >= 0 else idx_u - 1
+                    u_ch = _layer_out_ch(self.model[prev_idx], 256)
+                    dys_dict[str(idx_u)] = DySample2x(u_ch, groups=2, max_offset=0.35)
+            self.twin_dysample: Optional[nn.ModuleDict] = nn.ModuleDict(dys_dict) if dys_dict else None
+        else:
+            self.twin_dysample = None
+
+        # Pillar 5b-c: Lossless P2_fused -> N3 + Slim 24ch PAN (Detect head untouched!)
+        m = self.model[-1]
+        if isinstance(m, Detect) and isinstance(m.f, (list, tuple)) and len(m.f) == 3:
+            self._twin_neck_idx = tuple(int(i) for i in m.f)
+            neck_chs = tuple(int(m.cv2[k][0].conv.in_channels) for k in range(3))
+        else:
+            self._twin_neck_idx = ()
+            neck_chs = (128, 256, 512)
+
+        if use_twin_p2_pan and len(self._twin_neck_idx) == 3:
+            self.twin_p2: Optional[TwinP2N3Fusion] = TwinP2N3Fusion(
+                c_n3=neck_chs[0], c_p2=p2_ch, alpha_init=float(twin_alpha_init)
+            )
+            self.twin_pan: Optional[SlimTwinPANFusion] = SlimTwinPANFusion(
+                neck_channels=neck_chs, alpha_init=float(twin_alpha_init)
+            )
+        else:
+            self.twin_p2 = None
+            self.twin_pan = None
+
         self.names = [str(i) for i in range(self.yaml["nc"])]
         self.inplace = self.yaml.get("inplace", True)
 
         # Build strides
-        m = self.model[-1]
         if isinstance(m, Detect):
             s = 256
             m.inplace = self.inplace
@@ -834,18 +1042,22 @@ class DetectionModel(BaseModel):
                     out = out["one2many"]
                 return out["feats"]
 
-            self.model.eval()
+            self.eval()
             m.training = True
-            m.stride = torch.tensor(
-                [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
-            )
+            with torch.no_grad():
+                m.stride = torch.tensor(
+                    [s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))]
+                )
             self.stride = m.stride
-            self.model.train()
+            self.train()
             m.bias_init()
         else:
             self.stride = torch.tensor([32.0])
 
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_twin_priors"):
+                mod.reset_twin_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1001,7 +1213,10 @@ class YOLOv11Backbone(nn.Module):
         c = lambda x: make_divisible(min(x, max_channels) * width_multiple, 8)
         d = lambda n: max(round(n * depth_multiple), 1)
 
+        self.p2_channels = c(256)
         self.out_channels = (c(512), c(512), c(1024))
+        self._last_p2: Optional[torch.Tensor] = None
+        self._last_twin_meta: Optional[dict] = None
 
         # Layer 0: P1/2
         self.stem = Conv(in_channels, c(64), k=3, s=2)
@@ -1033,13 +1248,47 @@ class YOLOv11Backbone(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        twin_gen: Optional[LocalRetinexHDRGenerator] = None,
+        twin_fuse: Optional[nn.ModuleDict] = None,
+        twin_ibn: Optional[nn.ModuleDict] = None,
+        twin_c2psa: Optional[TwinGlareC2PSA] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x = self.stem(x)      # P1/2
-        x = self.stage1(x)    # P2/4
-        p3 = self.stage2(x)   # P3/8
-        p4 = self.stage3(p3)  # P4/16
-        p5 = self.stage4(p4)  # P5/32
+        need_meta = any(mod is not None for mod in (twin_gen, twin_fuse, twin_ibn, twin_c2psa))
+        twin_meta: Optional[dict] = None
+        if twin_gen is not None:
+            x, twin_meta = twin_gen(x)
+        elif need_meta:
+            twin_meta = build_fallback_twin_cues(x)
+
+        x = self.stem(x)      # P1/2 (2B if siamese else B)
+        p2 = self.stage1(x)   # P2/4
+        if twin_gen is not None and twin_fuse is not None and "2" in twin_fuse and twin_meta is not None:
+            self._last_p2 = twin_fuse["2"](p2, twin_meta)
+        else:
+            self._last_p2 = p2
+        self._last_twin_meta = twin_meta
+
+        p3_raw = self.stage2(p2)   # P3/8
+        p4_raw = self.stage3(p3_raw)  # P4/16
+        p5_s = self.stage4[2](self.stage4[1](self.stage4[0](p4_raw)))
+        if twin_c2psa is not None and twin_meta is not None:
+            p5_raw = twin_c2psa(self.stage4[3], p5_s, twin_meta["c2psa_cues_2b"])
+        else:
+            p5_raw = self.stage4[3](p5_s)
+
+        if twin_gen is not None and twin_fuse is not None and twin_meta is not None:
+            p3 = twin_fuse["4"](p3_raw, twin_meta)
+            p4 = twin_fuse["6"](p4_raw, twin_meta)
+            p5 = twin_fuse["10"](p5_raw, twin_meta)
+        else:
+            p3, p4, p5 = p3_raw, p4_raw, p5_raw
+
+        if twin_ibn is not None and twin_meta is not None:
+            p3 = twin_ibn["4"](p3, twin_meta["cues_160"], twin_meta["valid_mask"])
+            p4 = twin_ibn["6"](p4, twin_meta["cues_160"], twin_meta["valid_mask"])
+            p5 = twin_ibn["10"](p5, twin_meta["cues_160"], twin_meta["valid_mask"])
         return p3, p4, p5
 
 
@@ -1083,17 +1332,34 @@ class YOLOv11Neck(nn.Module):
         self.c3k2_n5 = C3k2(c4_out + c5, c5_out, n=d(2), c3k=True)  # Layer 22 (N5/32)
 
     def forward(
-        self, features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        self,
+        features: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        twin_dysample: Optional[nn.ModuleDict] = None,
+        twin_p2: Optional[TwinP2N3Fusion] = None,
+        twin_pan: Optional[SlimTwinPANFusion] = None,
+        p2_fused: Optional[torch.Tensor] = None,
+        cues_160: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         p3, p4, p5 = features
 
-        # Top-down FPN
-        f_p4 = self.c3k2_p4(torch.cat([self.upsample1(p5), p4], dim=1))
-        n3 = self.c3k2_p3(torch.cat([self.upsample2(f_p4), p3], dim=1))
+        up1 = twin_dysample["11"](p5) if (twin_dysample is not None and "11" in twin_dysample) else self.upsample1(p5)
+        f_p4 = self.c3k2_p4(torch.cat([up1, p4], dim=1))
+        up2 = twin_dysample["14"](f_p4) if (twin_dysample is not None and "14" in twin_dysample) else self.upsample2(f_p4)
+        n3 = self.c3k2_p3(torch.cat([up2, p3], dim=1))
 
-        # Bottom-up PAN
+        z_phys_80: Optional[torch.Tensor] = None
+        if twin_p2 is not None and p2_fused is not None and cues_160 is not None:
+            n3, z_phys_80 = twin_p2(n3, p2_fused, cues_160)
+
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
+        pan_p20: Optional[torch.Tensor] = None
+        if twin_pan is not None and z_phys_80 is not None and cues_160 is not None:
+            pan_p40, pan_p20 = twin_pan.build_n4_n5(z_phys_80)
+            n4 = twin_pan.fuse_n4(n4, pan_p40, cues_160)
+
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
+        if twin_pan is not None and pan_p20 is not None and cues_160 is not None:
+            n5 = twin_pan.fuse_n5(n5, pan_p20, cues_160)
 
         return [n3, n4, n5]
 
@@ -1113,6 +1379,12 @@ class YOLOv11(nn.Module):
         reg_max: int = 16,
         end2end: bool = False,
         inplace: bool = True,
+        use_twin_siamese: bool = False,
+        use_twin_ibn: bool = False,
+        use_twin_c2psa: bool = False,
+        use_twin_dysample: bool = False,
+        use_twin_p2_pan: bool = False,
+        twin_alpha_init: float = 0.1,
     ):
         super().__init__()
         variant = variant.lower().replace("yolov11", "").replace("yolo11", "")
@@ -1127,6 +1399,14 @@ class YOLOv11(nn.Module):
         self.variant = variant
         self.names = [str(i) for i in range(num_classes)]
         self.inplace = inplace
+        self.twin_cfg: Dict[str, Any] = {
+            "use_twin_siamese": bool(use_twin_siamese),
+            "use_twin_ibn": bool(use_twin_ibn),
+            "use_twin_c2psa": bool(use_twin_c2psa),
+            "use_twin_dysample": bool(use_twin_dysample),
+            "use_twin_p2_pan": bool(use_twin_p2_pan),
+            "twin_alpha_init": float(twin_alpha_init),
+        }
 
         self.backbone = YOLOv11Backbone(
             in_channels=in_channels,
@@ -1149,6 +1429,65 @@ class YOLOv11(nn.Module):
             ch=self.neck.out_channels,
         )
 
+        p2_ch = self.backbone.p2_channels
+        p3_ch, p4_ch, p5_ch = self.backbone.out_channels
+        if use_twin_siamese and in_channels == 3:
+            self.twin_gen: Optional[LocalRetinexHDRGenerator] = LocalRetinexHDRGenerator()
+            fuse_d: Dict[str, nn.Module] = {
+                "4": SiameseExposureFusion(p3_ch),
+                "6": SiameseExposureFusion(p4_ch),
+                "10": SiameseExposureFusion(p5_ch),
+            }
+            if use_twin_p2_pan:
+                fuse_d["2"] = SiameseExposureFusion(p2_ch)
+            self.twin_fuse: Optional[nn.ModuleDict] = nn.ModuleDict(fuse_d)
+        else:
+            self.twin_gen = None
+            self.twin_fuse = None
+
+        self.twin_ibn: Optional[nn.ModuleDict] = (
+            nn.ModuleDict(
+                {
+                    "4": ValidMaskedIBNRes(p3_ch, alpha_init=0.05),
+                    "6": ValidMaskedIBNRes(p4_ch, alpha_init=0.05),
+                    "10": ValidMaskedIBNRes(p5_ch, alpha_init=0.05),
+                }
+            )
+            if use_twin_ibn
+            else None
+        )
+        c2psa_mod = self.backbone.stage4[3]
+        c2psa_heads = (
+            int(c2psa_mod.m[0].attn.num_heads)
+            if len(c2psa_mod.m) > 0 and hasattr(c2psa_mod.m[0], "attn")
+            else max(int(c2psa_mod.c) // 64, 1)
+        )
+        self.twin_c2psa: Optional[TwinGlareC2PSA] = (
+            TwinGlareC2PSA(feat_ch=p5_ch, num_heads=c2psa_heads, alpha_init=float(twin_alpha_init))
+            if use_twin_c2psa
+            else None
+        )
+        self.twin_dysample: Optional[nn.ModuleDict] = (
+            nn.ModuleDict(
+                {
+                    "11": DySample2x(p5_ch, groups=2, max_offset=0.35),
+                    "14": DySample2x(self.neck.out_channels[1], groups=2, max_offset=0.35),
+                }
+            )
+            if use_twin_dysample
+            else None
+        )
+        self.twin_p2: Optional[TwinP2N3Fusion] = (
+            TwinP2N3Fusion(c_n3=self.neck.out_channels[0], c_p2=p2_ch, alpha_init=float(twin_alpha_init))
+            if use_twin_p2_pan
+            else None
+        )
+        self.twin_pan: Optional[SlimTwinPANFusion] = (
+            SlimTwinPANFusion(neck_channels=self.neck.out_channels, alpha_init=float(twin_alpha_init))
+            if use_twin_p2_pan
+            else None
+        )
+
         # Build strides & initialize head biases
         s = 256
         self.head.inplace = inplace
@@ -1162,6 +1501,9 @@ class YOLOv11(nn.Module):
         self.train()
         self.head.bias_init()
         initialize_weights(self)
+        for mod in self.modules():
+            if hasattr(mod, "reset_twin_priors"):
+                mod.reset_twin_priors()
 
     @property
     def end2end(self) -> bool:
@@ -1174,13 +1516,30 @@ class YOLOv11(nn.Module):
     def extract_features(
         self, x: torch.Tensor
     ) -> Tuple[Tuple[torch.Tensor, ...], List[torch.Tensor]]:
-        backbone_feats = self.backbone(x)
-        neck_feats = self.neck(backbone_feats)
+        backbone_feats = self.backbone(
+            x,
+            twin_gen=self.twin_gen,
+            twin_fuse=self.twin_fuse,
+            twin_ibn=self.twin_ibn,
+            twin_c2psa=self.twin_c2psa,
+        )
+        meta = self.backbone._last_twin_meta
+        if meta is None and (self.twin_p2 is not None or self.twin_pan is not None):
+            meta = build_fallback_twin_cues(x)
+        neck_feats = self.neck(
+            backbone_feats,
+            twin_dysample=self.twin_dysample,
+            twin_p2=self.twin_p2,
+            twin_pan=self.twin_pan,
+            p2_fused=self.backbone._last_p2,
+            cues_160=meta["cues_160"] if meta is not None else None,
+        )
+        self.backbone._last_p2 = None
+        self.backbone._last_twin_meta = None
         return backbone_feats, neck_feats
 
     def forward(self, x: torch.Tensor):
-        p3, p4, p5 = self.backbone(x)
-        neck_feats = self.neck((p3, p4, p5))
+        _, neck_feats = self.extract_features(x)
         return self.head(neck_feats)
 
     def fuse(self):

@@ -24,6 +24,16 @@ def _format_secondary_output(secondary):
     return type(secondary).__name__
 
 
+def _str2bool(v):
+    if isinstance(v, bool):
+        return v
+    if str(v).lower() in ("yes", "true", "t", "y", "1"):
+        return True
+    if str(v).lower() in ("no", "false", "f", "n", "0"):
+        return False
+    raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
 def benchmark_model(
     model_name: str = "yolov5n",
     num_classes: int = 12,
@@ -31,6 +41,12 @@ def benchmark_model(
     img_size: int = 640,
     warmup: int = 50,
     iters: int = 100,
+    use_twin_siamese: bool = True,
+    use_twin_ibn: bool = True,
+    use_twin_c2psa: bool = True,
+    use_twin_dysample: bool = True,
+    use_twin_p2_pan: bool = True,
+    twin_alpha_init: float = 0.1,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = build_yolo_model(
@@ -38,6 +54,12 @@ def benchmark_model(
         num_classes=num_classes,
         in_channels=3,
         modular=modular,
+        use_twin_siamese=use_twin_siamese,
+        use_twin_ibn=use_twin_ibn,
+        use_twin_c2psa=use_twin_c2psa,
+        use_twin_dysample=use_twin_dysample,
+        use_twin_p2_pan=use_twin_p2_pan,
+        twin_alpha_init=twin_alpha_init,
     ).to(device)
     x = torch.rand(1, 3, img_size, img_size, device=device)
     model.eval()
@@ -89,6 +111,12 @@ if __name__ == "__main__":
     parser.add_argument("--imgSize", type=int, default=640)
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iters", type=int, default=100)
+    parser.add_argument("--use_twin_siamese", type=_str2bool, default=True)
+    parser.add_argument("--use_twin_ibn", type=_str2bool, default=True)
+    parser.add_argument("--use_twin_c2psa", type=_str2bool, default=True)
+    parser.add_argument("--use_twin_dysample", type=_str2bool, default=True)
+    parser.add_argument("--use_twin_p2_pan", type=_str2bool, default=True)
+    parser.add_argument("--twin_alpha_init", type=float, default=0.1)
     args = parser.parse_args()
 
     models_to_run = (
@@ -102,4 +130,10 @@ if __name__ == "__main__":
             img_size=args.imgSize,
             warmup=args.warmup,
             iters=args.iters,
+            use_twin_siamese=args.use_twin_siamese,
+            use_twin_ibn=args.use_twin_ibn,
+            use_twin_c2psa=args.use_twin_c2psa,
+            use_twin_dysample=args.use_twin_dysample,
+            use_twin_p2_pan=args.use_twin_p2_pan,
+            twin_alpha_init=args.twin_alpha_init,
         )

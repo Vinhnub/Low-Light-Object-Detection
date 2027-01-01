@@ -438,6 +438,7 @@ def checkpoint(epoch: int, lr=None, tag=None):
         "epoch": epoch,
         "model_name": opt.model,
         "num_classes": len(class_names),
+        "twin_cfg": getattr(raw_m, "twin_cfg", None),
         "state_dict": eval_m.state_dict(),
         "model_state_dict": raw_m.state_dict(),
         "ema_updates": ema.updates if (ema is not None) else 0,
@@ -594,6 +595,12 @@ def build_model(local_rank: int, num_classes: int):
         cfg=cfg_path,
         modular=opt.modular,
         end2end=opt.end2end,
+        use_twin_siamese=opt.use_twin_siamese,
+        use_twin_ibn=opt.use_twin_ibn,
+        use_twin_c2psa=opt.use_twin_c2psa,
+        use_twin_dysample=opt.use_twin_dysample,
+        use_twin_p2_pan=opt.use_twin_p2_pan,
+        twin_alpha_init=opt.twin_alpha_init,
     )
 
     if opt.gpu_mode:
@@ -871,6 +878,11 @@ if __name__ == "__main__":
                 f"(freeze_bb_bn={opt.freeze_backbone_bn}, unfreeze_warmup={opt.unfreeze_warmup_epochs}, "
                 f"unfreeze_bn_mom={opt.unfreeze_bn_momentum}, bb_lr_mult={opt.backbone_lr_mult}"
                 f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
+            )
+            f.write(
+                f"twin_exposure_v1: siamese={opt.use_twin_siamese} | ibn={opt.use_twin_ibn} | "
+                f"c2psa={opt.use_twin_c2psa} | dysample={opt.use_twin_dysample} | "
+                f"p2_pan={opt.use_twin_p2_pan} | alpha_init={opt.twin_alpha_init}\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(

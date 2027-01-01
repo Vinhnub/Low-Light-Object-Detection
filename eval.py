@@ -106,6 +106,30 @@ def build_eval_model(
     model_name = (model_name or "yolov5s").lower()
     num_classes = num_classes or 12
 
+    twin_kwargs = {}
+    if isinstance(ckpt_meta, dict):
+        twin_cfg = ckpt_meta.get("twin_cfg")
+        if isinstance(twin_cfg, dict):
+            twin_kwargs = {
+                "use_twin_siamese": bool(twin_cfg.get("use_twin_siamese", False)),
+                "use_twin_ibn": bool(twin_cfg.get("use_twin_ibn", False)),
+                "use_twin_c2psa": bool(twin_cfg.get("use_twin_c2psa", False)),
+                "use_twin_dysample": bool(twin_cfg.get("use_twin_dysample", False)),
+                "use_twin_p2_pan": bool(twin_cfg.get("use_twin_p2_pan", False)),
+                "twin_alpha_init": float(twin_cfg.get("twin_alpha_init", 0.1)),
+            }
+        else:
+            sd = ckpt_meta.get("state_dict") if isinstance(ckpt_meta.get("state_dict"), dict) else {}
+            keys = list(sd.keys())
+            if any(k.startswith("twin_") for k in keys):
+                twin_kwargs = {
+                    "use_twin_siamese": any(k.startswith("twin_gen.") or k.startswith("twin_fuse.") for k in keys),
+                    "use_twin_ibn": any(k.startswith("twin_ibn.") for k in keys),
+                    "use_twin_c2psa": any(k.startswith("twin_c2psa.") for k in keys),
+                    "use_twin_dysample": any(k.startswith("twin_dysample.") for k in keys),
+                    "use_twin_p2_pan": any(k.startswith("twin_p2.") or k.startswith("twin_pan.") for k in keys),
+                }
+
     cfg_path = cfg if (cfg and os.path.exists(cfg)) else None
     model = build_yolo_model(
         model_name=model_name,
@@ -113,6 +137,7 @@ def build_eval_model(
         in_channels=3,
         cfg=cfg_path,
         modular=modular,
+        **twin_kwargs,
     )
 
     load_yolo_checkpoint(model, weights_path, model_name=model_name, verbose=True)

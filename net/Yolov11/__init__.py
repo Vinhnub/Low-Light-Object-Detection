@@ -49,6 +49,17 @@ from .common import (
     TransformerLayer,
     autopad,
 )
+from .twin_exposure import (
+    DySample2x,
+    LayerNorm2d,
+    LocalRetinexHDRGenerator,
+    SiameseExposureFusion,
+    SlimTwinPANFusion,
+    SlimTwinScaleFusion,
+    TwinGlareC2PSA,
+    TwinP2N3Fusion,
+    ValidMaskedIBNRes,
+)
 from .utils import (
     PRETRAINED_URLS,
     ModelEMA,
@@ -142,6 +153,16 @@ __all__ = [
     "TransformerLayer",
     "TransformerBlock",
     "C3TR",
+    # TwinExposure-Siamese-YOLO11 modules
+    "LayerNorm2d",
+    "LocalRetinexHDRGenerator",
+    "SiameseExposureFusion",
+    "ValidMaskedIBNRes",
+    "TwinGlareC2PSA",
+    "DySample2x",
+    "TwinP2N3Fusion",
+    "SlimTwinScaleFusion",
+    "SlimTwinPANFusion",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",
