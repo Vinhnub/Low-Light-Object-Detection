@@ -1,35 +1,37 @@
 """
-MEF-GDNeck: 2-Stage Low-Light Gather-and-Distribute Neck (`LowGDHub` + `HighGDHub`)
-for MEF-LoRA-YOLO11 (`net.Yolov11.mef_gdneck`).
+MEF-GDNeck v2: 2-Stage Low-Light Gather-and-Distribute Neck (`LowGDHub` + `HighGDHub`)
+with Multi-Directional Axial Strips, Dual Avg+Max Salient-Peak FAM, BiFPN `B4->N4` / `B5->N5`
+Skips, and Higher-Bandwidth Exposure-FiLM `P2_HDR` Sub-Pixel Packing (`net.Yolov11.mef_gdneck`).
 
-Architecture Topology Shift (Gold-YOLO NeurIPS 2023 + BiFPN CVPR 2020 adapted for Low-Light
-Object Detection within ExDark's strict anti-overfit parameter budget, 0 new BatchNorm layers,
-100% COCO pretrained key compatibility `493/499`, ZERO auxiliary losses, ZERO training tricks):
+Pure Architecture Upgrade on top of `MEF-GDNeck v1` (`77.61% @50 / 79.12% P / 49.73% 50:95`
+all-time repo `@50` record under 100% fair 50ep `YOLOv11s` — 0 new BatchNorm layers,
+100% COCO pretrained key compatibility `493/499`, ~9.68M params, ZERO auxiliary losses,
+ZERO training tricks):
 
-  1. `LowGDHub` (~82K params, BN-free, aligned at `80x80`):
-     - `Low-FAM`: Gathers ALL 4 backbone scales `[P2_HDR (lossless 2x2 PixelUnshuffle), B3, B4, B5]`
-       plus 7ch multi-exposure SNR/glare physics `mef_cues` into one unified `80x80` space,
-       sharing the projected `b5_low (24ch @ 20x20)` tensor with `HighGDHub`.
-     - `Low-IFM`: Large-kernel `DWConv 5x5` residual fusion produces `G_low (64ch @ 80x80)`.
-     - `Low-Inject`:
-         * Distributes `G_low` directly into top-down `F4 (L13, 40x40)` via calibrated `fan_out`
-           `GDScaleInject` so `F4` receives `P2_HDR + B3` detail BEFORE upsampling to `N3` and
-           BEFORE entering `N4`.
-         * Distributes `G_low` directly into `N3 (L16, 80x80)` via `GDPearsonN3Inject`
-           (Z-standardized 4-head Pearson Cross-Attention, calm `std=0.02` reliability gate,
-           100% pure-additive `N3 + alpha_n3 * out_attn`).
+  1. `LowGDHub` v2 (~87K params, BN-free, aligned at `80x80`):
+     - Wider lossless 2x2 `P2_HDR` sub-pixel packing (`128 -> 24 -> PixelUnshuffle(2) 96 -> 32ch`)
+       modulated by a lightweight Exposure-SNR FiLM gate so faint low-contrast dark silhouettes
+       are preserved without losing Recall (`+50%` pre-unshuffle bandwidth over v1).
+     - `Low-FAM`: Gathers `[P2_HDR_FiLM(32), B3(24), B4(24), B5(24), mef_cues(7)]` at `80x80` and
+       passes `b4_low (24ch @ 40x40)` + `b5_low (24ch @ 20x20)` directly downstream as BiFPN skips!
+     - `Low-IFM`: Multi-directional spatial fusion (`DWConv 3x3 + DWConv 1x7 + DWConv 7x1`,
+       variance-normalized by `1/sqrt(3)`) captures long horizontal/vertical dark object contours
+       (`Table`, `Motorbike`, `Boat`, `Chair`) with fewer weights than isotropic `DWConv 5x5`.
+     - `Low-Inject`: Distributes `G_low` to `F4 (L13, 40x40)` via `Axial GDScaleInject (1x7 + 7x1)`
+       and to `N3 (L16, 80x80)` via pure-additive `GDPearsonN3Inject` (calm `std=0.02` gate).
 
-  2. `HighGDHub` (~64K params, BN-free, aligned at `20x20`):
-     - `High-FAM`: Gathers refreshed `[N3_out (with P2_HDR!), F4_out, shared B5_low, mef_cues_20]`
-       at `20x20` (`400` spatial tokens).
-     - `High-IFM`: Global `20x20` 4-Head Glare-Aware Multi-Scale Transformer (`dim=48`, DW3x3
-       positional encoding, explicit `-softplus(beta_gl) * M_glare` glare-sink suppression,
-       scene-conditioned ConvFFN) enabling long-range cross-scale reasoning (e.g., lit Cup/Bottle
-       in `N3_out` disambiguating a pitch-black Table in `N4/N5`).
+  2. `HighGDHub` v2 (~73K params, BN-free, aligned at `20x20`):
+     - `High-FAM`: Uses **Dual Salient-Peak + Context Pooling (`0.5*AvgPool + 0.5*MaxPool`)** on
+       `N3_out (80^2 -> 20^2)` and `F4_out (40^2 -> 20^2)` so sparse high-SNR dark edges and small
+       contextual objects (`Cup/Bottle` on `Table`, `People` on `Motorbike`) survive downsampling.
+     - `High-IFM`: Global `20x20` 4-Head Glare-Aware Multi-Scale Transformer with explicit
+       photometric key prior `beta_key * tanh(phys_key(cues_20)) - softplus(beta_gl) * M_glare`
+       + DW3x3 positional encoding + scene-conditioned ConvFFN.
      - `High-Inject`:
-         * Distributes `[bilinear(G_high), avg_pool(G_low)]` directly into `N4 (L19, 40x40)` via
-           calibrated `fan_out` `GDScaleInject` (both global cross-scale context & fine `P2_HDR` detail).
-         * Distributes `G_high` directly into `N5 (L22, 20x20)` via calibrated `fan_out` `GDScaleInject`.
+         * `N4 (L19, 40x40)` receives `[bilinear(G_high), dual_pool(G_low), b4_low (BiFPN skip!)]`
+           through `Axial GDScaleInject (3x3 + 1x7 + 7x1, fan_out calibrated)`.
+         * `N5 (L22, 20x20)` receives `[G_high, b5_low (BiFPN skip!)]` through
+           `Axial GDScaleInject (3x3 + 1x5 + 5x1, fan_out calibrated)`.
 """
 
 import math
@@ -41,12 +43,22 @@ import torch.nn.functional as F
 
 from .mef_lora import LayerNorm2d
 
+_INV_SQRT3 = 1.0 / math.sqrt(3.0)
+
+
+def _dual_pool2d(x: torch.Tensor, target_hw: Tuple[int, int]) -> torch.Tensor:
+    """0-param Salient-Peak + Context downsampling: 0.5 * AvgPool + 0.5 * MaxPool."""
+    if x.shape[-2:] == target_hw:
+        return x
+    return 0.5 * F.adaptive_avg_pool2d(x, target_hw) + 0.5 * F.adaptive_max_pool2d(x, target_hw)
+
 
 class GDScaleInject(nn.Module):
     """
-    Calibrated BN-free Gather-and-Distribute scale injector for `F4 (40^2)`, `N4 (40^2)`, `N5 (20^2)`.
-    Uses `mode="fan_out"` norm calibration on `proj_out` and `spatial_gate` so perturbation
-    amplitude stays strictly independent of output width `C` (preventing Val->Test overfit).
+    Calibrated BN-free Multi-Directional Axial Gather-and-Distribute injector (`F4`, `N4`, `N5`).
+    Combines local `3x3` + horizontal `1xK` + vertical `Kx1` depthwise strips (variance-normalized
+    by `1/sqrt(3)`) with `mode="fan_out"` projection calibration so elongated dark silhouettes
+    (`Table`, `Motorbike`, `Chair`, `Boat`) stay sharp while preventing Val->Test overfit.
     """
 
     def __init__(
@@ -55,6 +67,7 @@ class GDScaleInject(nn.Module):
         in_hub_ch: int,
         mid_ch: int = 32,
         cue_ch: int = 7,
+        strip_kernel: int = 7,
         alpha_init: float = 0.1,
     ):
         super().__init__()
@@ -63,19 +76,39 @@ class GDScaleInject(nn.Module):
         self.in_hub_ch = int(in_hub_ch)
         self.mid_ch = int(mid_ch)
         self.cue_ch = int(cue_ch)
+        self.strip_kernel = max(3, int(strip_kernel))
         self.alpha_init = float(alpha_init)
+        pad = self.strip_kernel // 2
         gn = 8 if self.mid_ch % 8 == 0 else (4 if self.mid_ch % 4 == 0 else 1)
 
-        self.ctx_mix = nn.Sequential(
-            nn.Conv2d(
-                self.in_hub_ch,
-                self.in_hub_ch,
-                kernel_size=3,
-                padding=1,
-                groups=self.in_hub_ch,
-                padding_mode="replicate",
-                bias=False,
-            ),
+        self.dw_local = nn.Conv2d(
+            self.in_hub_ch,
+            self.in_hub_ch,
+            kernel_size=3,
+            padding=1,
+            groups=self.in_hub_ch,
+            padding_mode="replicate",
+            bias=False,
+        )
+        self.dw_h = nn.Conv2d(
+            self.in_hub_ch,
+            self.in_hub_ch,
+            kernel_size=(1, self.strip_kernel),
+            padding=(0, pad),
+            groups=self.in_hub_ch,
+            padding_mode="replicate",
+            bias=False,
+        )
+        self.dw_v = nn.Conv2d(
+            self.in_hub_ch,
+            self.in_hub_ch,
+            kernel_size=(self.strip_kernel, 1),
+            padding=(pad, 0),
+            groups=self.in_hub_ch,
+            padding_mode="replicate",
+            bias=False,
+        )
+        self.ctx_pw = nn.Sequential(
             nn.Conv2d(self.in_hub_ch, self.mid_ch, kernel_size=1, bias=False),
             nn.GroupNorm(gn, self.mid_ch),
             nn.SiLU(inplace=True),
@@ -107,11 +140,12 @@ class GDScaleInject(nn.Module):
         h = hub_feat.to(dtype=dtype)
         if h.shape[-2:] != target_hw:
             if h.shape[-2] > target_hw[0] or h.shape[-1] > target_hw[1]:
-                h = F.adaptive_avg_pool2d(h, target_hw)
+                h = _dual_pool2d(h, target_hw)
             else:
                 h = F.interpolate(h, size=target_hw, mode="bilinear", align_corners=False)
 
-        ctx = self.ctx_mix(h)
+        h_ms = (self.dw_local(h) + self.dw_h(h) + self.dw_v(h)) * _INV_SQRT3
+        ctx = self.ctx_pw(h_ms)
         cues_s = F.adaptive_avg_pool2d(mef_cues_160, target_hw).to(dtype=dtype)
         g_raw = self.spatial_gate(
             torch.cat(
@@ -282,10 +316,11 @@ class GDPearsonN3Inject(nn.Module):
 
 class LowGDHub(nn.Module):
     """
-    Stage-1 Low-Stage Gather-and-Distribute Hub (`80x80`, ~82K params, BN-free).
-      - `gather(p2_hdr, b3, b4, b5, mef_cues_160)` -> `(g_low (B, 64, 80, 80), b5_low (B, 24, 20, 20))`
-      - `inject_f4(f4, g_low, mef_cues_160)` -> enhanced `F4 (40x40)`
-      - `inject_n3(n3, g_low, mef_cues_160)` -> enhanced `N3 (80x80)`
+    Stage-1 Low-Stage Gather-and-Distribute Hub v2 (`80x80`, ~87K params, BN-free).
+      - `gather(p2_hdr, b3, b4, b5, mef_cues_160)` ->
+          `(g_low (B, 64, 80, 80), b4_low (B, 24, 40, 40), b5_low (B, 24, 20, 20))`
+      - `inject_f4(f4, g_low, mef_cues_160)` -> enhanced `F4 (40x40)` (Axial `1x7 + 7x1`)
+      - `inject_n3(n3, g_low, mef_cues_160)` -> enhanced `N3 (80x80)` (Pure-additive Pearson)
     """
 
     def __init__(
@@ -296,6 +331,8 @@ class LowGDHub(nn.Module):
         c_b5: int = 512,
         c_f4: int = 256,
         c_n3: int = 128,
+        p2_pre_ch: int = 24,
+        p2_branch_ch: int = 32,
         branch_ch: int = 24,
         hub_ch: int = 64,
         cue_ch: int = 7,
@@ -303,18 +340,29 @@ class LowGDHub(nn.Module):
     ):
         super().__init__()
         self.is_new_module = True
+        self.p2_pre_ch = int(p2_pre_ch)
+        self.p2_branch_ch = int(p2_branch_ch)
         self.branch_ch = int(branch_ch)
         self.hub_ch = int(hub_ch)
+        gn_p2 = 8 if self.p2_branch_ch % 8 == 0 else 4
         gn_b = 4 if self.branch_ch % 4 == 0 else 1
         gn_h = 8 if self.hub_ch % 8 == 0 else 4
 
-        # Lossless 2x2 sub-pixel P2_HDR packing in only ~3.6K params (16x leaner than 512->128!)
-        self.p2_pre = nn.Conv2d(int(c_p2), 16, kernel_size=1, bias=False)
+        # Higher-bandwidth lossless 2x2 sub-pixel P2_HDR packing (128 -> 24 -> unshuffle 96 -> 32ch)
+        self.p2_pre = nn.Conv2d(int(c_p2), self.p2_pre_ch, kernel_size=1, bias=False)
         self.p2_proj = nn.Sequential(
-            nn.Conv2d(64, self.branch_ch, kernel_size=1, bias=False),
-            nn.GroupNorm(gn_b, self.branch_ch),
+            nn.Conv2d(self.p2_pre_ch * 4, self.p2_branch_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_p2, self.p2_branch_ch),
             nn.SiLU(inplace=True),
         )
+        # Exposure-SNR FiLM on P2_HDR sub-pixel edges (boosts dark edges, damps glare noise)
+        self.p2_film = nn.Sequential(
+            nn.Conv2d(int(cue_ch), 16, kernel_size=3, padding=1, padding_mode="replicate", bias=False),
+            nn.GroupNorm(4, 16),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(16, self.p2_branch_ch * 2, kernel_size=1, bias=True),
+        )
+
         self.b3_proj = nn.Sequential(
             nn.Conv2d(int(c_b3), self.branch_ch, kernel_size=1, bias=False),
             nn.GroupNorm(gn_b, self.branch_ch),
@@ -331,34 +379,38 @@ class LowGDHub(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        # Low-IFM: Multi-scale fusion + large-kernel DWConv 5x5 residual refinement
-        in_fuse_ch = 4 * self.branch_ch + int(cue_ch)
+        # Low-IFM v2: Multi-directional Axial (3x3 + 1x7 + 7x1) residual refinement
+        in_fuse_ch = self.p2_branch_ch + 3 * self.branch_ch + int(cue_ch)
         self.ifm_in = nn.Sequential(
             nn.Conv2d(in_fuse_ch, self.hub_ch, kernel_size=1, bias=False),
             nn.GroupNorm(gn_h, self.hub_ch),
             nn.SiLU(inplace=True),
         )
-        self.ifm_res = nn.Sequential(
-            nn.Conv2d(
-                self.hub_ch,
-                self.hub_ch,
-                kernel_size=5,
-                padding=2,
-                groups=self.hub_ch,
-                padding_mode="replicate",
-                bias=False,
-            ),
+        self.ifm_dw3 = nn.Conv2d(
+            self.hub_ch, self.hub_ch, kernel_size=3, padding=1,
+            groups=self.hub_ch, padding_mode="replicate", bias=False,
+        )
+        self.ifm_dwh = nn.Conv2d(
+            self.hub_ch, self.hub_ch, kernel_size=(1, 7), padding=(0, 3),
+            groups=self.hub_ch, padding_mode="replicate", bias=False,
+        )
+        self.ifm_dwv = nn.Conv2d(
+            self.hub_ch, self.hub_ch, kernel_size=(7, 1), padding=(3, 0),
+            groups=self.hub_ch, padding_mode="replicate", bias=False,
+        )
+        self.ifm_pw = nn.Sequential(
             nn.Conv2d(self.hub_ch, self.hub_ch, kernel_size=1, bias=False),
             nn.GroupNorm(gn_h, self.hub_ch),
             nn.SiLU(inplace=True),
         )
 
-        # Distribution endpoints: F4 (L13, 40x40) & N3 (L16, 80x80)
+        # Distribution endpoints: F4 (L13, 40x40, Axial 1x7+7x1) & N3 (L16, 80x80, Pearson)
         self.f4_inject = GDScaleInject(
             feat_ch=int(c_f4),
             in_hub_ch=self.hub_ch,
             mid_ch=32,
             cue_ch=int(cue_ch),
+            strip_kernel=7,
             alpha_init=float(alpha_init),
         )
         self.n3_inject = GDPearsonN3Inject(
@@ -369,8 +421,12 @@ class LowGDHub(nn.Module):
             inner_dim=64,
             alpha_init=float(alpha_init),
         )
+        self.reset_mef_priors()
 
     def reset_mef_priors(self) -> None:
+        # Near-identity FiLM init -> zero disruption at Step 0 + live Step-0 gradients!
+        nn.init.normal_(self.p2_film[3].weight, mean=0.0, std=1e-2)
+        nn.init.zeros_(self.p2_film[3].bias)
         self.f4_inject.reset_mef_priors()
         self.n3_inject.reset_mef_priors()
 
@@ -381,9 +437,11 @@ class LowGDHub(nn.Module):
         b4: torch.Tensor,
         b5: torch.Tensor,
         mef_cues_160: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         target_hw = b3.shape[-2:]
         dtype = b3.dtype
+
+        cues_80 = F.adaptive_avg_pool2d(mef_cues_160, target_hw).to(dtype=dtype)
 
         p2_c = self.p2_pre(p2_hdr.to(dtype=dtype))
         if p2_c.shape[-2] == target_hw[0] * 2 and p2_c.shape[-1] == target_hw[1] * 2:
@@ -394,18 +452,21 @@ class LowGDHub(nn.Module):
             )
             p2_80 = F.pixel_unshuffle(p2_res, 2)
         f_p2 = self.p2_proj(p2_80)
+        p2_s, p2_b = self.p2_film(cues_80).chunk(2, dim=1)
+        f_p2 = f_p2 * (1.0 + 0.5 * torch.tanh(p2_s)) + 0.25 * p2_b
 
         f_b3 = self.b3_proj(b3)
-        f_b4 = F.interpolate(self.b4_proj(b4), size=target_hw, mode="bilinear", align_corners=False)
+
+        b4_low = self.b4_proj(b4)
+        f_b4 = F.interpolate(b4_low, size=target_hw, mode="bilinear", align_corners=False)
 
         b5_low = self.b5_proj(b5)
         f_b5 = F.interpolate(b5_low, size=target_hw, mode="bilinear", align_corners=False)
 
-        cues_80 = F.adaptive_avg_pool2d(mef_cues_160, target_hw).to(dtype=dtype)
-
         g0 = self.ifm_in(torch.cat((f_p2, f_b3, f_b4, f_b5, cues_80), dim=1))
-        g_low = g0 + self.ifm_res(g0)
-        return g_low, b5_low
+        g_ms = (self.ifm_dw3(g0) + self.ifm_dwh(g0) + self.ifm_dwv(g0)) * _INV_SQRT3
+        g_low = g0 + self.ifm_pw(g_ms)
+        return g_low, b4_low, b5_low
 
     def inject_f4(
         self, f4: torch.Tensor, g_low: torch.Tensor, mef_cues_160: torch.Tensor
@@ -420,16 +481,17 @@ class LowGDHub(nn.Module):
 
 class HighIFMTransformerBlock(nn.Module):
     """
-    Global `20x20` 4-Head Glare-Aware Multi-Scale Transformer Block (~17.6K params, BN-free).
+    Global `20x20` 4-Head Photometric-Key & Glare-Aware Multi-Scale Transformer (~17.6K params).
     Operates over `400` tokens (`20x20`) gathered from `[N3_out, F4_out, B5_low, mef_cues_20]`
-    with depthwise positional encoding, explicit glare-sink key suppression, and scene-conditioned
-    ConvFFN so distant dark objects share global cross-scale scene context before `N4` & `N5`.
+    with DW3x3 positional encoding, explicit photometric key routing + glare-sink key suppression,
+    and scene-conditioned ConvFFN.
     """
 
     def __init__(
         self,
         dim: int = 48,
         num_heads: int = 4,
+        cue_ch: int = 7,
         scene_dim: int = 24,
     ):
         super().__init__()
@@ -451,7 +513,10 @@ class HighIFMTransformerBlock(nn.Module):
             padding_mode="replicate",
             bias=False,
         )
-        self.beta_gl_raw = nn.Parameter(torch.full((self.num_heads,), -1.4))
+        # Lightweight 36-param photometric key reliability prior + explicit glare-sink penalty
+        self.phys_key = nn.Conv2d(int(cue_ch), self.num_heads, kernel_size=1, bias=True)
+        self.beta_key = nn.Parameter(torch.full((self.num_heads,), 0.1))
+        self.beta_gl_raw = nn.Parameter(torch.full((self.num_heads,), -1.0))
         self.attn_proj = nn.Conv2d(self.dim, self.dim, kernel_size=1, bias=True)
 
         self.norm2 = LayerNorm2d(self.dim)
@@ -472,7 +537,10 @@ class HighIFMTransformerBlock(nn.Module):
         self.reset_mef_priors()
 
     def reset_mef_priors(self) -> None:
-        self.beta_gl_raw.data.fill_(-1.4)
+        nn.init.kaiming_normal_(self.phys_key.weight, mode="fan_out", nonlinearity="linear")
+        nn.init.zeros_(self.phys_key.bias)
+        self.beta_key.data.fill_(0.1)
+        self.beta_gl_raw.data.fill_(-1.0)
         nn.init.normal_(self.scene_cond.weight, mean=0.0, std=1e-2)
         nn.init.zeros_(self.scene_cond.bias)
         nn.init.zeros_(self.attn_proj.bias)
@@ -481,7 +549,7 @@ class HighIFMTransformerBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        m_glare_20: torch.Tensor,
+        cues_20: torch.Tensor,
         z_emb: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         b, c, h, w = x.shape
@@ -491,6 +559,8 @@ class HighIFMTransformerBlock(nn.Module):
         x1 = self.norm1(x)
         q, k, v = self.qkv(x1).chunk(3, dim=1)
         v_pe = self.pe(v)
+        key_raw = self.phys_key(cues_20.to(dtype=dtype))
+        m_glare_20 = cues_20[:, 4:5]
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             nh, hd = self.num_heads, self.head_dim
@@ -499,11 +569,13 @@ class HighIFMTransformerBlock(nn.Module):
             vh = v.float().view(b, nh, hd, n)
 
             logits = (qh.transpose(-2, -1) @ kh) * self.scale  # (B, nh, N, N)
-            gl_bias = (
-                -F.softplus(self.beta_gl_raw.float()).view(1, nh, 1, 1)
+            key_bias = (
+                self.beta_key.float().view(1, nh, 1, 1)
+                * torch.tanh(key_raw.float().reshape(b, nh, 1, n))
+                - F.softplus(self.beta_gl_raw.float()).view(1, nh, 1, 1)
                 * m_glare_20.float().reshape(b, 1, 1, n)
             )
-            attn = F.softmax(logits + gl_bias, dim=-1)
+            attn = F.softmax(logits + key_bias, dim=-1)
             out_a = (vh @ attn.transpose(-2, -1)).view(b, c, h, w)
 
         x = x + self.attn_proj(out_a.to(dtype=dtype) + v_pe)
@@ -520,10 +592,13 @@ class HighIFMTransformerBlock(nn.Module):
 
 class HighGDHub(nn.Module):
     """
-    Stage-2 High-Stage Gather-and-Distribute Hub (`20x20`, ~64K params, BN-free).
+    Stage-2 High-Stage Gather-and-Distribute Hub v2 (`20x20`, ~73K params, BN-free).
       - `gather_and_reason(n3_out, f4_out, b5_low, mef_cues_160, z_emb)` -> `g_high (B, 48, 20, 20)`
-      - `inject_n4(n4, g_high, g_low, mef_cues_160)` -> enhanced `N4 (40x40)`
-      - `inject_n5(n5, g_high, mef_cues_160)` -> enhanced `N5 (20x20)`
+        using Dual Avg+Max Salient-Peak FAM + Photometric-Key Glare-Aware Transformer.
+      - `inject_n4(n4, g_high, g_low, b4_low, mef_cues_160)` -> enhanced `N4 (40x40)`
+        (BiFPN `b4_low` skip + `G_high` + dual-pooled `G_low`, Axial `1x7 + 7x1`).
+      - `inject_n5(n5, g_high, b5_low, mef_cues_160)` -> enhanced `N5 (20x20)`
+        (BiFPN `b5_low` skip + `G_high`, Axial `1x5 + 5x1`).
     """
 
     def __init__(
@@ -532,6 +607,7 @@ class HighGDHub(nn.Module):
         c_f4: int = 256,
         c_n4: int = 256,
         c_n5: int = 512,
+        b4_branch_ch: int = 24,
         b5_branch_ch: int = 24,
         low_hub_ch: int = 64,
         high_ch: int = 48,
@@ -564,22 +640,25 @@ class HighGDHub(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.high_ifm = HighIFMTransformerBlock(
-            dim=self.high_ch, num_heads=4, scene_dim=int(scene_dim)
+            dim=self.high_ch, num_heads=4, cue_ch=int(cue_ch), scene_dim=int(scene_dim)
         )
 
-        # Distribution endpoints: N4 (receives G_high + G_low!) & N5 (receives G_high)
+        # Distribution endpoints: N4 (G_high + G_low + BiFPN B4_low, Axial 1x7+7x1)
+        #                         N5 (G_high + BiFPN B5_low, Axial 1x5+5x1)
         self.n4_inject = GDScaleInject(
             feat_ch=int(c_n4),
-            in_hub_ch=self.high_ch + int(low_hub_ch),
+            in_hub_ch=self.high_ch + int(low_hub_ch) + int(b4_branch_ch),
             mid_ch=32,
             cue_ch=int(cue_ch),
+            strip_kernel=7,
             alpha_init=float(alpha_init),
         )
         self.n5_inject = GDScaleInject(
             feat_ch=int(c_n5),
-            in_hub_ch=self.high_ch,
+            in_hub_ch=self.high_ch + int(b5_branch_ch),
             mid_ch=32,
             cue_ch=int(cue_ch),
+            strip_kernel=5,
             alpha_init=float(alpha_init),
         )
 
@@ -599,34 +678,46 @@ class HighGDHub(nn.Module):
         target_hw = b5_low.shape[-2:]
         dtype = b5_low.dtype
 
-        f_n3 = self.n3_proj(F.adaptive_avg_pool2d(n3_out.to(dtype=dtype), target_hw))
-        f_f4 = self.f4_proj(F.adaptive_avg_pool2d(f4_out.to(dtype=dtype), target_hw))
+        f_n3 = self.n3_proj(_dual_pool2d(n3_out.to(dtype=dtype), target_hw))
+        f_f4 = self.f4_proj(_dual_pool2d(f4_out.to(dtype=dtype), target_hw))
         cues_20 = F.adaptive_avg_pool2d(mef_cues_160, target_hw).to(dtype=dtype)
-        m_glare_20 = cues_20[:, 4:5]
 
         h_in = self.fam_fuse(torch.cat((f_n3, f_f4, b5_low, cues_20), dim=1))
-        return self.high_ifm(h_in, m_glare_20=m_glare_20, z_emb=z_emb)
+        return self.high_ifm(h_in, cues_20=cues_20, z_emb=z_emb)
 
     def inject_n4(
         self,
         n4: torch.Tensor,
         g_high: torch.Tensor,
         g_low: torch.Tensor,
+        b4_low: torch.Tensor,
         mef_cues_160: torch.Tensor,
     ) -> torch.Tensor:
         target_hw = n4.shape[-2:]
         dtype = n4.dtype
         gh_40 = F.interpolate(g_high.to(dtype=dtype), size=target_hw, mode="bilinear", align_corners=False)
-        gl_40 = F.adaptive_avg_pool2d(g_low.to(dtype=dtype), target_hw)
-        return self.n4_inject(n4, torch.cat((gh_40, gl_40), dim=1), mef_cues_160)
+        gl_40 = _dual_pool2d(g_low.to(dtype=dtype), target_hw)
+        b4_40 = b4_low.to(dtype=dtype)
+        if b4_40.shape[-2:] != target_hw:
+            b4_40 = F.interpolate(b4_40, size=target_hw, mode="bilinear", align_corners=False)
+        return self.n4_inject(n4, torch.cat((gh_40, gl_40, b4_40), dim=1), mef_cues_160)
 
     def inject_n5(
         self,
         n5: torch.Tensor,
         g_high: torch.Tensor,
+        b5_low: torch.Tensor,
         mef_cues_160: torch.Tensor,
     ) -> torch.Tensor:
-        return self.n5_inject(n5, g_high, mef_cues_160)
+        target_hw = n5.shape[-2:]
+        dtype = n5.dtype
+        gh_20 = g_high.to(dtype=dtype)
+        if gh_20.shape[-2:] != target_hw:
+            gh_20 = F.interpolate(gh_20, size=target_hw, mode="bilinear", align_corners=False)
+        b5_20 = b5_low.to(dtype=dtype)
+        if b5_20.shape[-2:] != target_hw:
+            b5_20 = F.interpolate(b5_20, size=target_hw, mode="bilinear", align_corners=False)
+        return self.n5_inject(n5, torch.cat((gh_20, b5_20), dim=1), mef_cues_160)
 
 
 __all__ = [

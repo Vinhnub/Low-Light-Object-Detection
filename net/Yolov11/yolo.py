@@ -761,6 +761,7 @@ class BaseModel(nn.Module):
         z_mef_80: Optional[torch.Tensor] = None
         pan_p20: Optional[torch.Tensor] = None
         g_low: Optional[torch.Tensor] = None
+        b4_low: Optional[torch.Tensor] = None
         b5_low: Optional[torch.Tensor] = None
         g_high: Optional[torch.Tensor] = None
 
@@ -803,7 +804,7 @@ class BaseModel(nn.Module):
                 x = mef_ibn[key](x, mef_cues, valid_mask)
 
             if m.i == b5_src_idx and mef_gd_low is not None and p2_hdr is not None and mef_cues is not None:
-                g_low, b5_low = mef_gd_low.gather(p2_hdr, y[b3_src_idx], y[b4_src_idx], x, mef_cues)
+                g_low, b4_low, b5_low = mef_gd_low.gather(p2_hdr, y[b3_src_idx], y[b4_src_idx], x, mef_cues)
 
             if m.i == f4_src_idx and mef_gd_low is not None and g_low is not None and mef_cues is not None:
                 x = mef_gd_low.inject_f4(x, g_low, mef_cues)
@@ -819,14 +820,25 @@ class BaseModel(nn.Module):
                     elif mef_p2 is not None and p2_hdr is not None and mef_cues is not None:
                         x, z_mef_80 = mef_p2(x, p2_hdr, mef_cues)
                 elif m.i == neck_idx[1]:
-                    if mef_gd_high is not None and g_high is not None and g_low is not None and mef_cues is not None:
-                        x = mef_gd_high.inject_n4(x, g_high, g_low, mef_cues)
+                    if (
+                        mef_gd_high is not None
+                        and g_high is not None
+                        and g_low is not None
+                        and b4_low is not None
+                        and mef_cues is not None
+                    ):
+                        x = mef_gd_high.inject_n4(x, g_high, g_low, b4_low, mef_cues)
                     elif mef_pan is not None and mef_cues is not None:
                         pan_p40, pan_p20 = mef_pan.build_n4_n5(z_mef_80, mef_cues, x.dtype)
                         x = mef_pan.fuse_n4(x, pan_p40, mef_cues)
                 elif m.i == neck_idx[2]:
-                    if mef_gd_high is not None and g_high is not None and mef_cues is not None:
-                        x = mef_gd_high.inject_n5(x, g_high, mef_cues)
+                    if (
+                        mef_gd_high is not None
+                        and g_high is not None
+                        and b5_low is not None
+                        and mef_cues is not None
+                    ):
+                        x = mef_gd_high.inject_n5(x, g_high, b5_low, mef_cues)
                     elif mef_pan is not None and pan_p20 is not None and mef_cues is not None:
                         x = mef_pan.fuse_n5(x, pan_p20, mef_cues)
 
@@ -1446,9 +1458,10 @@ class YOLOv11Neck(nn.Module):
         p3, p4, p5 = features
 
         g_low: Optional[torch.Tensor] = None
+        b4_low: Optional[torch.Tensor] = None
         b5_low: Optional[torch.Tensor] = None
         if mef_gd_low is not None and p2_hdr is not None and mef_cues is not None:
-            g_low, b5_low = mef_gd_low.gather(p2_hdr, p3, p4, p5, mef_cues)
+            g_low, b4_low, b5_low = mef_gd_low.gather(p2_hdr, p3, p4, p5, mef_cues)
 
         # Top-down FPN (with optional DySample2x replacing nearest upsampling)
         up1 = mef_dysample["11"](p5) if (mef_dysample is not None and "11" in mef_dysample) else self.upsample1(p5)
@@ -1470,15 +1483,26 @@ class YOLOv11Neck(nn.Module):
         # Bottom-up PAN
         n4 = self.c3k2_n4(torch.cat([self.down_p3(n3), f_p4], dim=1))
         pan_p20: Optional[torch.Tensor] = None
-        if mef_gd_high is not None and g_high is not None and g_low is not None and mef_cues is not None:
-            n4 = mef_gd_high.inject_n4(n4, g_high, g_low, mef_cues)
+        if (
+            mef_gd_high is not None
+            and g_high is not None
+            and g_low is not None
+            and b4_low is not None
+            and mef_cues is not None
+        ):
+            n4 = mef_gd_high.inject_n4(n4, g_high, g_low, b4_low, mef_cues)
         elif mef_pan is not None and mef_cues is not None:
             pan_p40, pan_p20 = mef_pan.build_n4_n5(z_mef_80, mef_cues, n4.dtype)
             n4 = mef_pan.fuse_n4(n4, pan_p40, mef_cues)
 
         n5 = self.c3k2_n5(torch.cat([self.down_p4(n4), p5], dim=1))
-        if mef_gd_high is not None and g_high is not None and mef_cues is not None:
-            n5 = mef_gd_high.inject_n5(n5, g_high, mef_cues)
+        if (
+            mef_gd_high is not None
+            and g_high is not None
+            and b5_low is not None
+            and mef_cues is not None
+        ):
+            n5 = mef_gd_high.inject_n5(n5, g_high, b5_low, mef_cues)
         elif mef_pan is not None and pan_p20 is not None and mef_cues is not None:
             n5 = mef_pan.fuse_n5(n5, pan_p20, mef_cues)
 
