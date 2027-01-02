@@ -248,6 +248,68 @@ def option():
         help="Low-rank bottleneck dimension for Inside-Backbone Dark-DyLoRA adapters (default: 24)",
     )
 
+    # 2b. Training-Only Generalization Regularizers (0 inference overhead: L2-SP & EMA Consistency)
+    parser.add_argument(
+        "--l2sp_weight",
+        type=float,
+        default=0.0,
+        help="Decoupled L2-SP elastic weight anchoring unfrozen pretrained Backbone to COCO init (0.0 disables, 5.0 recommended)",
+    )
+    parser.add_argument(
+        "--use_ema_consist",
+        type=_str2bool,
+        default=False,
+        help="Enable EMA Illumination-Invariant Feature & Confidence-Gated Logit Consistency self-distillation (default: False)",
+    )
+    parser.add_argument(
+        "--consist_feat_weight",
+        type=float,
+        default=1.0,
+        help="Weight for foreground-focused multi-scale cosine feature consistency on [N3, N4, N5] (default: 1.0)",
+    )
+    parser.add_argument(
+        "--consist_cls_weight",
+        type=float,
+        default=1.0,
+        help="Weight for confidence-gated Bernoulli KL logit consistency from EMA Teacher (default: 1.0)",
+    )
+    parser.add_argument(
+        "--consist_warmup_epochs",
+        type=int,
+        default=10,
+        help="Initial epochs before activating EMA illumination consistency (default: 10)",
+    )
+    parser.add_argument(
+        "--consist_ramp_epochs",
+        type=int,
+        default=10,
+        help="Linear ramp duration (epochs) after warmup for EMA consistency (default: 10)",
+    )
+    parser.add_argument(
+        "--consist_cls_tau",
+        type=float,
+        default=0.20,
+        help="Minimum Teacher confidence max_c(p_t) to supervise Student classification logits (default: 0.20)",
+    )
+    parser.add_argument(
+        "--consist_teacher_k_min",
+        type=float,
+        default=0.35,
+        help="Lower bound of gentle Naka-Rushton lift gain k for EMA Teacher view (default: 0.35)",
+    )
+    parser.add_argument(
+        "--consist_teacher_k_max",
+        type=float,
+        default=1.20,
+        help="Upper bound of gentle Naka-Rushton lift gain k for EMA Teacher view (default: 1.20)",
+    )
+    parser.add_argument(
+        "--consist_student_noise",
+        type=float,
+        default=0.012,
+        help="Max std of mild dark-weighted sensor noise on Student view when consistency is active (default: 0.012)",
+    )
+
     # 3. Dataset paths & Selection
     parser.add_argument(
         "--dataset",

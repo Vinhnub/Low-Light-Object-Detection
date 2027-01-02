@@ -10,6 +10,7 @@ import warnings
 warnings.filterwarnings("ignore", message=".*Grad strides do not match bucket view strides.*")
 
 import random
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from data.options import option
 from data.scheduler import *
 from data.util import DARKFACE_CLASSES, EXDARK_CLASSES, xywhn2xyxy
 from eval import eval
+from loss.consistency import EMADarkConsistencyLoss, L2SPAnchor
 from loss.losses import *
 from measure import VOC_CLASSES, metrics
 from net import (
@@ -300,8 +302,15 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
     device = torch.device(f"cuda:{local_rank}" if (opt.gpu_mode and torch.cuda.is_available()) else "cpu")
     loss_items_acc = torch.zeros(3, device=device)
     loss_items_last10 = torch.zeros(3, device=device)
+    cons_feat_acc = 0.0
+    cons_cls_acc = 0.0
     pic_cnt = 0
     pic_last_10 = 0
+    consist_active = (
+        consist_fn is not None
+        and ema is not None
+        and consist_fn.schedule_scale(epoch) > 0.0
+    )
 
     train_len = len(training_data_loader)
     iter_cnt = 0
@@ -334,66 +343,105 @@ def train(epoch: int, local_rank: int, backbone_frozen: bool = False):
         if imgs.dtype == torch.uint8:
             imgs = imgs.float().div_(255.0)
 
-        # Random gamma illumination curve
-        if opt.gamma:
+        # Build Student (and optional pixel-aligned clean EMA Teacher) views
+        imgs_teacher = None
+        if consist_fn is not None:
+            imgs, imgs_teacher = consist_fn.make_views(
+                imgs,
+                apply_gamma=opt.gamma,
+                start_gamma=opt.start_gamma,
+                end_gamma=opt.end_gamma,
+                consist_active=consist_active,
+            )
+        elif opt.gamma:
             gamma = random.randint(opt.start_gamma, opt.end_gamma) / 100.0
             imgs = imgs.clamp(1e-6, 1.0) ** gamma
 
         optimizer.zero_grad(set_to_none=True)
+        cf_val, cc_val = 0.0, 0.0
 
         if opt.amp and opt.gpu_mode:
             with torch.amp.autocast("cuda"):
+                teacher_preds = None
+                if consist_active and imgs_teacher is not None:
+                    with torch.no_grad():
+                        teacher_preds = ema.ema(imgs_teacher)
                 preds = model(imgs)
                 loss, loss_items = criterion(preds, targets)
+                if consist_active and teacher_preds is not None:
+                    l_cons, cf_val, cc_val = consist_fn(preds, teacher_preds, targets, epoch)
+                    loss = loss + l_cons * imgs.shape[0]
                 # Nhân với world_size để bù lại việc DDP lấy trung bình gradient giữa các GPU
                 loss = loss * get_world_size()
             scaler.scale(loss).backward()
             if opt.grad_clip:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
+            scale_before = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
+            if l2sp_anchor is not None and l2sp_anchor.active and scaler.get_scale() >= scale_before:
+                l2sp_anchor.step(optimizer, backbone_frozen=backbone_frozen)
         else:
+            teacher_preds = None
+            if consist_active and imgs_teacher is not None:
+                with torch.no_grad():
+                    teacher_preds = ema.ema(imgs_teacher)
             preds = model(imgs)
             loss, loss_items = criterion(preds, targets)
+            if consist_active and teacher_preds is not None:
+                l_cons, cf_val, cc_val = consist_fn(preds, teacher_preds, targets, epoch)
+                loss = loss + l_cons * imgs.shape[0]
             loss = loss * get_world_size()
             loss.backward()
             if opt.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0, norm_type=2)
             optimizer.step()
+            if l2sp_anchor is not None and l2sp_anchor.active:
+                l2sp_anchor.step(optimizer, backbone_frozen=backbone_frozen)
 
         if ema is not None:
             ema.update(model)
 
         loss_items_acc += loss_items
         loss_items_last10 += loss_items
+        cons_feat_acc += cf_val
+        cons_cls_acc += cc_val
         iter_cnt += 1
         pic_cnt += 1
         pic_last_10 += 1
 
         if is_master() and hasattr(data_iterator, "set_postfix") and (iter_cnt % 10 == 0 or iter_cnt == train_len):
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / pic_cnt).detach().cpu().tolist()
-            data_iterator.set_postfix(
-                {
-                    "Total": f"{lbox_avg + lobj_avg + lcls_avg:.4f}",
-                    "Box": f"{lbox_avg:.4f}",
-                    aux_label: f"{lobj_avg:.4f}",
-                    "Cls": f"{lcls_avg:.4f}",
-                    "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
-                }
-            )
+            postfix = {
+                "Total": f"{lbox_avg + lobj_avg + lcls_avg:.4f}",
+                "Box": f"{lbox_avg:.4f}",
+                aux_label: f"{lobj_avg:.4f}",
+                "Cls": f"{lcls_avg:.4f}",
+                "lr": f"{optimizer.param_groups[0]['lr']:.6f}",
+            }
+            if consist_active:
+                postfix["Cons"] = f"{(cons_feat_acc + cons_cls_acc) / pic_cnt:.4f}"
+            data_iterator.set_postfix(postfix)
 
         if iter_cnt == train_len and is_master():
             lbox_avg, lobj_avg, lcls_avg = (loss_items_acc / max(1, pic_cnt)).detach().cpu().tolist()
             last10_avg = (loss_items_last10.sum() / max(1, pic_last_10)).item()
+            cons_str = (
+                f" | Cons: {(cons_feat_acc + cons_cls_acc) / max(1, pic_cnt):.4f} "
+                f"(F={cons_feat_acc / max(1, pic_cnt):.4f}, C={cons_cls_acc / max(1, pic_cnt):.4f})"
+                if consist_active
+                else ""
+            )
             print(
-                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f} || lr={:.8f}.".format(
+                "===> Epoch[{}]: Total Loss: {:.4f} || Box: {:.4f} | {}: {:.4f} | Cls: {:.4f}{} || lr={:.8f}.".format(
                     epoch,
                     last10_avg,
                     lbox_avg,
                     aux_label,
                     lobj_avg,
                     lcls_avg,
+                    cons_str,
                     optimizer.param_groups[0]["lr"],
                 )
             )
@@ -810,6 +858,32 @@ if __name__ == "__main__":
     criterion = init_loss()
     scaler = torch.amp.GradScaler("cuda", enabled=(opt.amp and opt.gpu_mode))
     ema = ModelEMA(model) if opt.ema else None
+    l2sp_anchor = L2SPAnchor(model, l2sp_weight=opt.l2sp_weight) if opt.l2sp_weight > 0.0 else None
+    if l2sp_anchor is not None and l2sp_anchor.active and is_master():
+        print(
+            f"===> [L2-SP] Anchored {len(l2sp_anchor.anchors)} pretrained Backbone Conv/Linear tensors "
+            f"to COCO init (l2sp_weight={opt.l2sp_weight})."
+        )
+    consist_fn = (
+        EMADarkConsistencyLoss(
+            feat_weight=opt.consist_feat_weight,
+            cls_weight=opt.consist_cls_weight,
+            warmup_epochs=opt.consist_warmup_epochs,
+            ramp_epochs=opt.consist_ramp_epochs,
+            cls_tau=opt.consist_cls_tau,
+            teacher_k_min=opt.consist_teacher_k_min,
+            teacher_k_max=opt.consist_teacher_k_max,
+            student_noise_std=opt.consist_student_noise,
+        )
+        if (opt.use_ema_consist and ema is not None)
+        else None
+    )
+    if consist_fn is not None and is_master():
+        print(
+            f"===> [EMA Consistency] Enabled (feat_w={opt.consist_feat_weight}, cls_w={opt.consist_cls_weight}, "
+            f"warmup={opt.consist_warmup_epochs} ep, ramp={opt.consist_ramp_epochs} ep, tau={opt.consist_cls_tau}, "
+            f"k=[{opt.consist_teacher_k_min}, {opt.consist_teacher_k_max}], noise={opt.consist_student_noise})."
+        )
     if (
         ema is not None
         and checkpoint_data is not None
@@ -882,9 +956,14 @@ if __name__ == "__main__":
                 f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
             )
             f.write(
-                f"mef_lora_v1: mef_stem={opt.use_mef_stem} | ibn_lora={opt.use_ibn_lora} (rank={opt.mef_lora_rank}) | "
+                f"mef_arch: mef_stem={opt.use_mef_stem} | ibn_lora={opt.use_ibn_lora} (rank={opt.mef_lora_rank}) | "
                 f"dysample={opt.use_dysample} | mef_c2psa={opt.use_mef_c2psa} | "
-                f"mef_p2_pan={opt.use_mef_p2_pan} | alpha_init={opt.mef_alpha_init}\n"
+                f"mef_gdneck={opt.use_mef_gdneck} | mef_p2_pan={opt.use_mef_p2_pan} | alpha_init={opt.mef_alpha_init}\n"
+            )
+            f.write(
+                f"regularizers: l2sp_weight={opt.l2sp_weight} | use_ema_consist={opt.use_ema_consist} "
+                f"(feat_w={opt.consist_feat_weight}, cls_w={opt.consist_cls_weight}, "
+                f"warmup={opt.consist_warmup_epochs}, ramp={opt.consist_ramp_epochs}, tau={opt.consist_cls_tau})\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
@@ -1068,6 +1147,7 @@ if __name__ == "__main__":
                         f"{cur_p:.4f} | {cur_r:.4f} | {cur_map50:.4f} | {cur_map75:.4f} | "
                         f"{cur_map50_95:.4f} | {current_lr:.8f} | {note_str} |\n"
                     )
+                shutil.copy2(metrics_md_path, os.path.join(opt.save_folder, "metrics.md"))
 
             if dist.is_initialized():
                 dist.barrier()
@@ -1124,6 +1204,7 @@ if __name__ == "__main__":
                     f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                     f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
                 )
+            shutil.copy2(metrics_md_path, os.path.join(opt.save_folder, "metrics.md"))
 
     if dist.is_initialized():
         dist.barrier()
