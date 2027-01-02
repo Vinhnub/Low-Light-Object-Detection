@@ -466,6 +466,7 @@ def build_model(num_classes: int):
         use_dysample=opt.use_dysample,
         use_mef_c2psa=opt.use_mef_c2psa,
         use_mef_p2_pan=opt.use_mef_p2_pan,
+        use_mef_gdneck=opt.use_mef_gdneck,
         mef_alpha_init=opt.mef_alpha_init,
         mef_lora_rank=opt.mef_lora_rank,
     )

@@ -120,6 +120,7 @@ def build_yolo_model(
     use_dysample: bool = False,
     use_mef_c2psa: bool = False,
     use_mef_p2_pan: bool = False,
+    use_mef_gdneck: bool = False,
     mef_alpha_init: float = 0.1,
     mef_lora_rank: int = 24,
 ) -> nn.Module:
@@ -134,6 +135,7 @@ def build_yolo_model(
         "use_dysample": bool(use_dysample),
         "use_mef_c2psa": bool(use_mef_c2psa),
         "use_mef_p2_pan": bool(use_mef_p2_pan),
+        "use_mef_gdneck": bool(use_mef_gdneck),
         "mef_alpha_init": float(mef_alpha_init),
         "mef_lora_rank": int(mef_lora_rank),
     }

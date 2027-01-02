@@ -45,7 +45,8 @@ def benchmark_model(
     use_ibn_lora: bool = True,
     use_dysample: bool = True,
     use_mef_c2psa: bool = True,
-    use_mef_p2_pan: bool = True,
+    use_mef_p2_pan: bool = False,
+    use_mef_gdneck: bool = True,
     mef_alpha_init: float = 0.1,
     mef_lora_rank: int = 24,
 ) -> None:
@@ -60,6 +61,7 @@ def benchmark_model(
         use_dysample=use_dysample,
         use_mef_c2psa=use_mef_c2psa,
         use_mef_p2_pan=use_mef_p2_pan,
+        use_mef_gdneck=use_mef_gdneck,
         mef_alpha_init=mef_alpha_init,
         mef_lora_rank=mef_lora_rank,
     ).to(device)
@@ -117,7 +119,8 @@ if __name__ == "__main__":
     parser.add_argument("--use_ibn_lora", type=_str2bool, default=True)
     parser.add_argument("--use_dysample", type=_str2bool, default=True)
     parser.add_argument("--use_mef_c2psa", type=_str2bool, default=True)
-    parser.add_argument("--use_mef_p2_pan", type=_str2bool, default=True)
+    parser.add_argument("--use_mef_p2_pan", type=_str2bool, default=False)
+    parser.add_argument("--use_mef_gdneck", type=_str2bool, default=True)
     parser.add_argument("--mef_alpha_init", type=float, default=0.1)
     parser.add_argument("--mef_lora_rank", type=int, default=24)
     args = parser.parse_args()
@@ -138,6 +141,7 @@ if __name__ == "__main__":
             use_dysample=args.use_dysample,
             use_mef_c2psa=args.use_mef_c2psa,
             use_mef_p2_pan=args.use_mef_p2_pan,
+            use_mef_gdneck=args.use_mef_gdneck,
             mef_alpha_init=args.mef_alpha_init,
             mef_lora_rank=args.mef_lora_rank,
         )

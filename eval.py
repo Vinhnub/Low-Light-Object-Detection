@@ -116,6 +116,7 @@ def build_eval_model(
                 "use_dysample": bool(mef_cfg.get("use_dysample", False)),
                 "use_mef_c2psa": bool(mef_cfg.get("use_mef_c2psa", False)),
                 "use_mef_p2_pan": bool(mef_cfg.get("use_mef_p2_pan", False)),
+                "use_mef_gdneck": bool(mef_cfg.get("use_mef_gdneck", False)),
                 "mef_alpha_init": float(mef_cfg.get("mef_alpha_init", 0.1)),
                 "mef_lora_rank": int(mef_cfg.get("mef_lora_rank", 24)),
             }
@@ -134,6 +135,7 @@ def build_eval_model(
                     "use_dysample": any(k.startswith("mef_dysample.") for k in keys),
                     "use_mef_c2psa": any(k.startswith("mef_c2psa.") for k in keys),
                     "use_mef_p2_pan": any(k.startswith("mef_p2.") or k.startswith("mef_pan.") for k in keys),
+                    "use_mef_gdneck": any(k.startswith("mef_gd_low.") or k.startswith("mef_gd_high.") for k in keys),
                     "mef_lora_rank": lora_rank,
                 }
 

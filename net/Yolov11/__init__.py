@@ -49,6 +49,13 @@ from .common import (
     TransformerLayer,
     autopad,
 )
+from .mef_gdneck import (
+    GDPearsonN3Inject,
+    GDScaleInject,
+    HighGDHub,
+    HighIFMTransformerBlock,
+    LowGDHub,
+)
 from .mef_lora import (
     DomainInvariantIBNRes,
     DySample2x,
@@ -165,6 +172,12 @@ __all__ = [
     "MEFP2N3CrossFusion",
     "SlimScaleAxialFusion",
     "SlimMEFPANFusion",
+    # MEF-GDNeck modules
+    "GDScaleInject",
+    "GDPearsonN3Inject",
+    "LowGDHub",
+    "HighIFMTransformerBlock",
+    "HighGDHub",
     # Heads & Models
     "YOLOV11_SCALES",
     "get_yolov11_cfg_dict",

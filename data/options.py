@@ -230,6 +230,12 @@ def option():
         help="Enable Lossless P2_HDR->N3 Pearson Cross-Attention + Slim 24ch PAN N4/N5 Fusion (default: False)",
     )
     parser.add_argument(
+        "--use_mef_gdneck",
+        type=_str2bool,
+        default=False,
+        help="Enable 2-Stage Low-Light Gather-and-Distribute Neck (LowGDHub + HighGDHub Global Transformer, replaces use_mef_p2_pan; default: False)",
+    )
+    parser.add_argument(
         "--mef_alpha_init",
         type=float,
         default=0.1,
