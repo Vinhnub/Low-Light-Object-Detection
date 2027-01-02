@@ -10,6 +10,7 @@ import warnings
 warnings.filterwarnings("ignore", message=".*Grad strides do not match bucket view strides.*")
 
 import random
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -882,9 +883,9 @@ if __name__ == "__main__":
                 f"{f', unfreeze_isp_mult={opt.unfreeze_isp_lr_mult}' if opt.unfreeze_isp_lr_mult > 0 else ''})\n"
             )
             f.write(
-                f"mef_lora_v1: mef_stem={opt.use_mef_stem} | ibn_lora={opt.use_ibn_lora} (rank={opt.mef_lora_rank}) | "
+                f"mef_arch: mef_stem={opt.use_mef_stem} | ibn_lora={opt.use_ibn_lora} (rank={opt.mef_lora_rank}) | "
                 f"dysample={opt.use_dysample} | mef_c2psa={opt.use_mef_c2psa} | "
-                f"mef_p2_pan={opt.use_mef_p2_pan} | alpha_init={opt.mef_alpha_init}\n"
+                f"mef_gdneck={opt.use_mef_gdneck} | mef_p2_pan={opt.use_mef_p2_pan} | alpha_init={opt.mef_alpha_init}\n"
             )
             f.write(f"mosaic: {opt.mosaic} | gamma: {opt.gamma}\n\n")
             f.write(
@@ -1068,6 +1069,7 @@ if __name__ == "__main__":
                         f"{cur_p:.4f} | {cur_r:.4f} | {cur_map50:.4f} | {cur_map75:.4f} | "
                         f"{cur_map50_95:.4f} | {current_lr:.8f} | {note_str} |\n"
                     )
+                shutil.copy2(metrics_md_path, os.path.join(opt.save_folder, "metrics.md"))
 
             if dist.is_initialized():
                 dist.barrier()
@@ -1124,6 +1126,7 @@ if __name__ == "__main__":
                     f"**{t_p:.4f}** | **{t_r:.4f}** | **{t_map50:.4f}** | **{t_map75:.4f}** | "
                     f"**{t_map50_95:.4f}** | - | `{os.path.basename(final_ckpt)}` |\n"
                 )
+            shutil.copy2(metrics_md_path, os.path.join(opt.save_folder, "metrics.md"))
 
     if dist.is_initialized():
         dist.barrier()
